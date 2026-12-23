@@ -12,20 +12,33 @@
 //! [`crate::cudaglsink`], a `glTexSubImage2D` for [`crate::glsink`]).
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
 
 use khronos_egl as egl;
 use smithay_client_toolkit::reexports::client::{protocol::wl_surface, Connection, Proxy};
 use wayland_egl::WlEglSurface;
 
-use crate::display_aspect::{display_size, letterbox, picture_point_in, ViewportRectangle};
+use crate::clock::wait_to_present;
+use crate::display_aspect::{
+    display_size, letterbox, picture_point_in, ViewportRectangle, FORCE_ASPECT_RATIO_NAME,
+};
 use crate::glnv12::{GlMode, GlState};
 use crate::waylandwindow::run_window;
-use crate::windowworker::{WindowParams, WindowRenderer, WorkerChannels, WorkerCmd};
-use g2g_core::{Colorimetry, G2gError, HardwareError, PixelAspect};
-use smithay_client_toolkit::reexports::calloop::channel::Channel;
+use crate::windowworker::{
+    present_on_worker, WindowParams, WindowRenderer, WorkerChannels, WorkerCmd,
+};
+use crate::worker_ready::{admit_frame, Handshake};
+use g2g_core::element::PresentationStats;
+use g2g_core::metrics::LatencyHistogram;
+use g2g_core::{
+    Caps, Colorimetry, Dim, FrameTiming, G2gError, HardwareError, PipelinePacket, PixelAspect,
+    PresentationPacer, PropError, PropValue, RawVideoFormat,
+};
+use smithay_client_toolkit::reexports::calloop::channel::{channel, Channel, Sender};
 
 const EGL_PLATFORM_WAYLAND_KHR: egl::Enum = 0x31D8;
 
@@ -70,6 +83,37 @@ pub(crate) struct GlVideo {
 }
 
 impl GlVideo {
+    pub(crate) fn from_caps(caps: &Caps) -> Result<Self, G2gError> {
+        let &Caps::RawVideo {
+            format,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            colorimetry,
+            pixel_aspect,
+            ..
+        } = caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        let mode = match format {
+            RawVideoFormat::Nv12 => GlMode::Nv12,
+            RawVideoFormat::Rgba8 => GlMode::Rgba,
+            _ => return Err(G2gError::CapsMismatch),
+        };
+        // NV12 chroma is subsampled: odd geometry has no well-defined plane.
+        let odd_chroma = mode == GlMode::Nv12 && (width % 2 != 0 || height % 2 != 0);
+        if width == 0 || height == 0 || odd_chroma {
+            return Err(G2gError::CapsMismatch);
+        }
+        Ok(Self {
+            width,
+            height,
+            mode,
+            colorimetry,
+            pixel_aspect,
+        })
+    }
+
     pub(crate) fn window_size(self, force_aspect: bool) -> (u32, u32) {
         if force_aspect {
             display_size(self.width, self.height, self.pixel_aspect)
@@ -114,10 +158,190 @@ pub(crate) fn open_cuda_display(
     Ok(display)
 }
 
+// The window, its worker thread and the pacing of a GL sink that hands over frames of type `F`.
+pub(crate) struct GlWindow<F> {
+    pub(crate) title: String,
+    pub(crate) app_id: String,
+    pub(crate) pacer: PresentationPacer,
+    pub(crate) latency: Arc<LatencyHistogram>,
+    cmd_tx: Option<Sender<WorkerCmd<F>>>,
+    startup: Option<Arc<Handshake>>,
+    worker: Option<JoinHandle<()>>,
+    video: Option<GlVideo>,
+    force_aspect: Arc<AtomicBool>,
+    frames_presented: Arc<AtomicU64>,
+    window_closed: Arc<AtomicBool>,
+}
+
+impl<F> core::fmt::Debug for GlWindow<F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GlWindow")
+            .field("title", &self.title)
+            .field("video", &self.video)
+            .field("frames_presented", &self.frames_presented())
+            .finish()
+    }
+}
+
+impl<F> Drop for GlWindow<F> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl<F> GlWindow<F> {
+    pub(crate) fn new(app_id: &str) -> Self {
+        Self {
+            title: String::from("glass2glass"),
+            app_id: String::from(app_id),
+            pacer: PresentationPacer::for_video_sink(),
+            latency: Arc::new(LatencyHistogram::new()),
+            cmd_tx: None,
+            startup: None,
+            worker: None,
+            video: None,
+            force_aspect: Arc::new(AtomicBool::new(true)),
+            frames_presented: Arc::default(),
+            window_closed: Arc::default(),
+        }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.worker.is_some()
+    }
+
+    pub(crate) fn frames_presented(&self) -> u64 {
+        self.frames_presented.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stats(&self) -> PresentationStats {
+        PresentationStats {
+            presented: self.frames_presented(),
+            dropped: 0,
+            late_dropped: self.pacer.late_dropped(),
+        }
+    }
+
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        if name == FORCE_ASPECT_RATIO_NAME {
+            let force = value.as_bool().ok_or(PropError::Type)?;
+            self.force_aspect.store(force, Ordering::Relaxed);
+            return Ok(());
+        }
+        self.pacer
+            .set_property(name, value)
+            .unwrap_or(Err(PropError::Unknown))
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        if name == FORCE_ASPECT_RATIO_NAME {
+            return Some(PropValue::Bool(self.force_aspect.load(Ordering::Relaxed)));
+        }
+        self.pacer.get_property(name)
+    }
+
+    pub(crate) fn open<P: FramePresenter<Frame = F> + Send>(
+        &mut self,
+        video: GlVideo,
+        worker_name: &'static str,
+        presenter: P,
+    ) -> Result<(), G2gError>
+    where
+        F: Send + 'static,
+    {
+        // The worker owns the textures, shader and window. Reopen it when their caps change.
+        if self.is_open() {
+            if self.video == Some(video) {
+                return Ok(());
+            }
+            self.close();
+        }
+
+        let (tx, rx) = channel();
+        let force_aspect = Arc::clone(&self.force_aspect);
+        let (width, height) = video.window_size(force_aspect.load(Ordering::Relaxed));
+        let params = WindowParams {
+            width,
+            height,
+            title: self.title.clone(),
+            app_id: self.app_id.clone(),
+            fullscreen: false,
+            log_tag: worker_name,
+            keyboard_grab: false,
+        };
+        let startup = Arc::new(Handshake::new());
+        let failed = Arc::clone(&startup);
+        let channels = WorkerChannels {
+            rx,
+            presented: Arc::clone(&self.frames_presented),
+            latency: Arc::clone(&self.latency),
+            ready: Arc::clone(&startup),
+            window_closed: Arc::clone(&self.window_closed),
+            input: None,
+            cursor_shapes: None,
+            clipboard: None,
+        };
+
+        let worker = thread::Builder::new()
+            .name(String::from(worker_name))
+            .spawn(move || {
+                if let Err(e) = run_gl_window(presenter, video, force_aspect, params, channels) {
+                    std::eprintln!("{worker_name} worker error: {e:?}");
+                    failed.fail(alloc::format!("{e:?}"));
+                }
+            })
+            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+
+        self.startup = Some(startup);
+        self.cmd_tx = Some(tx);
+        self.worker = Some(worker);
+        self.video = Some(video);
+        Ok(())
+    }
+
+    // false for a frame that arrives while the window opens, too late or outside the segment
+    pub(crate) async fn is_due(
+        &mut self,
+        timing: &FrameTiming,
+        element: &'static str,
+    ) -> Result<bool, G2gError> {
+        if !admit_frame(&mut self.startup, &self.pacer, element)? {
+            return Ok(false);
+        }
+        let presented = self.frames_presented();
+        Ok(wait_to_present(self.pacer.judge(timing, presented)).await)
+    }
+
+    // returns once the worker has presented the frame
+    pub(crate) async fn present(&self, frame: F, arrival_ns: u64) -> Result<(), G2gError> {
+        let tx = self.cmd_tx.as_ref().ok_or(G2gError::NotConfigured)?;
+        present_on_worker(tx, frame, arrival_ns, &self.window_closed).await
+    }
+
+    pub(crate) fn receive_event(&mut self, event: PipelinePacket) {
+        match event {
+            PipelinePacket::CapsChanged(caps) => self.pacer.adopt_framerate(&caps),
+            PipelinePacket::Segment(segment) => self.pacer.set_segment(segment),
+            PipelinePacket::Flush => self.pacer.flush(),
+            PipelinePacket::Eos => self.close(),
+            _ => {}
+        }
+    }
+
+    fn close(&mut self) {
+        if let Some(tx) = self.cmd_tx.take() {
+            let _ = tx.send(WorkerCmd::Shutdown);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 /// Open the GL window and run the shared present loop until the sink sends
 /// `Shutdown` (or the compositor closes the window). Runs on the sink's worker
 /// thread and returns when the loop exits.
-pub(crate) fn run_gl_window<P: FramePresenter>(
+fn run_gl_window<P: FramePresenter>(
     presenter: P,
     video: GlVideo,
     force_aspect: Arc<AtomicBool>,
@@ -192,10 +416,6 @@ impl<P: FramePresenter> WindowRenderer for GlRenderer<P> {
         )
     }
 }
-
-// =================================================================
-// EGL on a Wayland surface
-// =================================================================
 
 // =================================================================
 // EGL on a Wayland surface

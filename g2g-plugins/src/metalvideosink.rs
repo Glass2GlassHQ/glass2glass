@@ -54,7 +54,7 @@ use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::{
     AsyncElement, BusHandle, Caps, CapsConstraint, ClockCandidate, ClockPriority, ClockSync,
     ConfigureOutcome, DomainSet, ElementMetadata, G2gError, HardwareError, MemoryDomain,
-    MemoryDomainKind, OutputSink, PadTemplate, PadTemplates, PipelineClock, PipelinePacket,
+    MemoryDomainKind, MonotonicClock, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
     PresentationPacer, PropError, PropValue, PropertySpec, RawVideoFormat, MAX_LATENESS_PROPERTY,
     PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
 };
@@ -726,14 +726,6 @@ fn display_input(caps: &Caps) -> Result<DisplayInput, G2gError> {
     Ok(input)
 }
 
-#[derive(Debug)]
-struct MetalClock;
-impl PipelineClock for MetalClock {
-    fn now_ns(&self) -> u64 {
-        g2g_core::metrics::monotonic_ns()
-    }
-}
-
 impl AsyncElement for MetalVideoSink {
     fn latency(&self) -> g2g_core::LatencyReport {
         self.pacer.latency()
@@ -747,7 +739,7 @@ impl AsyncElement for MetalVideoSink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            alloc::sync::Arc::new(MetalClock),
+            alloc::sync::Arc::new(MonotonicClock),
         ))
     }
 

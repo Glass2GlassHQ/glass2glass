@@ -48,31 +48,24 @@
 
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::thread::{self, JoinHandle};
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use smithay_client_toolkit::reexports::calloop::channel::{channel, Sender as CalloopSender};
-
-use crate::clock::wait_to_present;
-use crate::display_aspect::{FORCE_ASPECT_RATIO_NAME, FORCE_ASPECT_RATIO_PROPERTY};
-use crate::glnv12::{GlMode, GlState};
-use crate::glwindow::{run_gl_window, FramePresenter, GlVideo};
-use crate::windowworker::{present_on_worker, WindowParams, WorkerChannels, WorkerCmd};
-use crate::worker_ready::{admit_frame, Handshake};
+use crate::display_aspect::FORCE_ASPECT_RATIO_PROPERTY;
+use crate::glnv12::GlState;
+use crate::glwindow::{FramePresenter, GlVideo, GlWindow};
+use crate::videofx::any_geometry;
 use g2g_core::element::{PresentationStats, QosMessage};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
-use g2g_core::metrics::{monotonic_ns, LatencyHistogram, LatencySnapshot};
+use g2g_core::metrics::LatencySnapshot;
 use g2g_core::{
     AsyncElement, BusHandle, Caps, CapsConstraint, CapsSet, ClockCandidate, ClockPriority,
-    ClockSync, ConfigureOutcome, Dim, ElementMetadata, Frame, G2gError, HardwareError, OutputSink,
-    PadTemplate, PadTemplates, PipelineClock, PipelinePacket, PresentationPacer, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, MAX_LATENESS_PROPERTY,
-    PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
+    ClockSync, ConfigureOutcome, ElementMetadata, Frame, G2gError, MonotonicClock, OutputSink,
+    PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    RawVideoFormat, MAX_LATENESS_PROPERTY, PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY,
+    SYNC_PROPERTY,
 };
 
 /// Worker thread name, also the prefix on the worker's error lines.
@@ -91,34 +84,9 @@ const WORKER_NAME: &str = "g2g-glsink";
 ///     .with_title("g2g preview")
 ///     .with_max_lateness_ns(20_000_000);
 /// ```
+#[derive(Debug)]
 pub struct GlSink {
-    title: String,
-    app_id: String,
-    cmd_tx: Option<CalloopSender<WorkerCmd<Vec<u8>>>>,
-    window_startup: Option<Arc<Handshake>>,
-    worker: Option<JoinHandle<()>>,
-    video: Option<GlVideo>,
-    force_aspect: Arc<AtomicBool>,
-    frames_presented: Arc<AtomicU64>,
-    window_closed: Arc<AtomicBool>,
-    latency: Arc<LatencyHistogram>,
-    /// PTS pacing + QoS late-drop, on top of the worker's swap-paced ack: idle
-    /// until the runner hands over a clock, and the default lateness bound never
-    /// drops.
-    pacer: PresentationPacer,
-}
-
-impl core::fmt::Debug for GlSink {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("GlSink")
-            .field("title", &self.title)
-            .field("video", &self.video)
-            .field(
-                "frames_presented",
-                &self.frames_presented.load(Ordering::Relaxed),
-            )
-            .finish()
-    }
+    window: GlWindow<Vec<u8>>,
 }
 
 impl Default for GlSink {
@@ -130,27 +98,17 @@ impl Default for GlSink {
 impl GlSink {
     pub fn new() -> Self {
         Self {
-            title: String::from("glass2glass"),
-            app_id: String::from("io.glass2glass.GlSink"),
-            cmd_tx: None,
-            window_startup: None,
-            worker: None,
-            video: None,
-            force_aspect: Arc::new(AtomicBool::new(true)),
-            frames_presented: Arc::new(AtomicU64::new(0)),
-            window_closed: Arc::default(),
-            latency: Arc::new(LatencyHistogram::new()),
-            pacer: PresentationPacer::for_video_sink(),
+            window: GlWindow::new("io.glass2glass.GlSink"),
         }
     }
 
     pub fn with_title<S: Into<String>>(mut self, title: S) -> Self {
-        self.title = title.into();
+        self.window.title = title.into();
         self
     }
 
     pub fn with_app_id<S: Into<String>>(mut self, app_id: S) -> Self {
-        self.app_id = app_id.into();
+        self.window.app_id = app_id.into();
         self
     }
 
@@ -158,7 +116,7 @@ impl GlSink {
     /// end by more than `ns` is dropped instead of presented late, so the
     /// sink catches up. The default is 5 ms, `u64::MAX` never drops.
     pub fn with_max_lateness_ns(mut self, ns: u64) -> Self {
-        self.pacer.set_max_lateness_ns(ns);
+        self.window.pacer.set_max_lateness_ns(ns);
         self
     }
 
@@ -166,55 +124,30 @@ impl GlSink {
     /// present, on top of the per-drop reports. `0` (the default) reports only
     /// drops.
     pub fn with_qos_interval_ns(mut self, ns: u64) -> Self {
-        self.pacer.set_report_interval_ns(ns);
+        self.window.pacer.set_report_interval_ns(ns);
         self
     }
 
     /// Attach the pipeline bus so QoS reports reach the application.
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
-        self.pacer.set_bus(bus);
+        self.window.pacer.set_bus(bus);
         self
     }
 
     /// Frames dropped by QoS late-drop (past their deadline beyond the bound).
     pub fn late_dropped(&self) -> u64 {
-        self.pacer.late_dropped()
+        self.window.pacer.late_dropped()
     }
 
     pub fn frames_presented(&self) -> u64 {
-        self.frames_presented.load(Ordering::Relaxed)
+        self.window.frames_presented()
     }
 
     /// Glass-to-glass latency snapshot: source-side `arrival_ns` to the
     /// `eglSwapBuffers` that presents the frame. Untimed pipelines report
     /// `count = 0`.
     pub fn latency_snapshot(&self) -> LatencySnapshot {
-        self.latency.snapshot()
-    }
-
-    fn shutdown(&mut self) {
-        if let Some(tx) = self.cmd_tx.take() {
-            let _ = tx.send(WorkerCmd::Shutdown);
-        }
-        if let Some(join) = self.worker.take() {
-            let _ = join.join();
-        }
-    }
-}
-
-impl Drop for GlSink {
-    fn drop(&mut self) {
-        self.shutdown();
-    }
-}
-
-/// Monotonic clock the sink offers, matching the source-side `arrival_ns` epoch
-/// so the latency histogram is meaningful.
-#[derive(Debug)]
-struct GlClock;
-impl PipelineClock for GlClock {
-    fn now_ns(&self) -> u64 {
-        monotonic_ns()
+        self.window.latency.snapshot()
     }
 }
 
@@ -226,18 +159,6 @@ fn accepted_caps() -> CapsSet {
     ]))
 }
 
-fn any_geometry(format: RawVideoFormat) -> Caps {
-    Caps::RawVideo {
-        format,
-        width: Dim::Any,
-        height: Dim::Any,
-        framerate: Rate::Any,
-        interlace: g2g_core::Interlace::Any,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-        pixel_aspect: g2g_core::PixelAspect::Any,
-    }
-}
-
 impl PadTemplates for GlSink {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([PadTemplate::sink(accepted_caps())])
@@ -246,7 +167,7 @@ impl PadTemplates for GlSink {
 
 impl AsyncElement for GlSink {
     fn latency(&self) -> g2g_core::LatencyReport {
-        self.pacer.latency()
+        self.window.pacer.latency()
     }
 
     type ProcessFuture<'a>
@@ -263,7 +184,7 @@ impl AsyncElement for GlSink {
     fn provide_clock(&self) -> Option<ClockCandidate> {
         Some(ClockCandidate::new(
             ClockPriority::Provider,
-            alloc::sync::Arc::new(GlClock),
+            alloc::sync::Arc::new(MonotonicClock),
         ))
     }
 
@@ -284,21 +205,17 @@ impl AsyncElement for GlSink {
     /// Adopt the elected clock + base time so frames present at their PTS
     /// deadline rather than as fast as the EGL swap allows.
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.pacer.set_clock_sync(sync);
+        self.window.pacer.set_clock_sync(sync);
     }
 
     /// Relay a late drop upstream: the runner forwards it onto the incoming
     /// link, where the producer can shed load.
     fn take_qos(&mut self) -> Option<QosMessage> {
-        self.pacer.take_qos()
+        self.window.pacer.take_qos()
     }
 
     fn presentation_stats(&self) -> Option<PresentationStats> {
-        Some(PresentationStats {
-            presented: self.frames_presented(),
-            dropped: 0,
-            late_dropped: self.late_dropped(),
-        })
+        Some(self.window.stats())
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -325,126 +242,31 @@ impl AsyncElement for GlSink {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if name == FORCE_ASPECT_RATIO_NAME {
-            let force = value.as_bool().ok_or(PropError::Type)?;
-            self.force_aspect.store(force, Ordering::Relaxed);
-            return Ok(());
-        }
         match name {
             "title" => {
-                self.title = value.as_str().ok_or(PropError::Type)?.into();
+                self.window.title = value.as_str().ok_or(PropError::Type)?.into();
                 Ok(())
             }
             "app-id" => {
-                self.app_id = value.as_str().ok_or(PropError::Type)?.into();
+                self.window.app_id = value.as_str().ok_or(PropError::Type)?.into();
                 Ok(())
             }
-            _ => self
-                .pacer
-                .set_property(name, &value)
-                .unwrap_or(Err(PropError::Unknown)),
+            _ => self.window.set_property(name, &value),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if name == FORCE_ASPECT_RATIO_NAME {
-            return Some(PropValue::Bool(self.force_aspect.load(Ordering::Relaxed)));
-        }
         match name {
-            "title" => Some(PropValue::Str(self.title.clone())),
-            "app-id" => Some(PropValue::Str(self.app_id.clone())),
-            _ => self.pacer.get_property(name),
+            "title" => Some(PropValue::Str(self.window.title.clone())),
+            "app-id" => Some(PropValue::Str(self.window.app_id.clone())),
+            _ => self.window.get_property(name),
         }
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.pacer.adopt_framerate(absolute_caps);
-        let (format, w, h, colorimetry, pixel_aspect) = match absolute_caps {
-            Caps::RawVideo {
-                format,
-                width: Dim::Fixed(w),
-                height: Dim::Fixed(h),
-                colorimetry,
-                pixel_aspect,
-                ..
-            } => (*format, *w, *h, *colorimetry, *pixel_aspect),
-            _ => return Err(G2gError::CapsMismatch),
-        };
-        let mode = match format {
-            RawVideoFormat::Nv12 => GlMode::Nv12,
-            RawVideoFormat::Rgba8 => GlMode::Rgba,
-            _ => return Err(G2gError::CapsMismatch),
-        };
-        // NV12 chroma is subsampled: odd geometry has no well-defined plane.
-        if mode == GlMode::Nv12 && (w % 2 != 0 || h % 2 != 0) {
-            return Err(G2gError::CapsMismatch);
-        }
-        if w == 0 || h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-
-        let video = GlVideo {
-            width: w,
-            height: h,
-            mode,
-            colorimetry,
-            pixel_aspect,
-        };
-        // The worker owns the textures, shader and window. Reopen it when their caps change.
-        if self.worker.is_some() {
-            if self.video == Some(video) {
-                return Ok(ConfigureOutcome::Accepted);
-            }
-            self.shutdown();
-        }
-
-        let (tx, rx) = channel::<WorkerCmd<Vec<u8>>>();
-        let presented = Arc::clone(&self.frames_presented);
-        let window_closed = Arc::clone(&self.window_closed);
-        let latency = Arc::clone(&self.latency);
-        let force_aspect = Arc::clone(&self.force_aspect);
-        let (width, height) = video.window_size(force_aspect.load(Ordering::Relaxed));
-        let params = WindowParams {
-            width,
-            height,
-            title: self.title.clone(),
-            app_id: self.app_id.clone(),
-            fullscreen: false,
-            log_tag: WORKER_NAME,
-            #[cfg(target_os = "linux")]
-            keyboard_grab: false,
-        };
-
-        let ready = Arc::new(Handshake::new());
-        let ready_for_worker = Arc::clone(&ready);
-        let failed = Arc::clone(&ready);
-
-        let join = thread::Builder::new()
-            .name(String::from(WORKER_NAME))
-            .spawn(move || {
-                let channels = WorkerChannels {
-                    rx,
-                    presented,
-                    latency,
-                    ready: ready_for_worker,
-                    window_closed,
-                    input: None,
-                    cursor_shapes: None,
-                    clipboard: None,
-                };
-                let presenter = SystemPresenter;
-                if let Err(e) = run_gl_window(presenter, video, force_aspect, params, channels) {
-                    std::eprintln!("{WORKER_NAME} worker error: {e:?}");
-                    failed.fail(alloc::format!("{e:?}"));
-                }
-            })
-            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
-
-        self.window_startup = Some(ready);
-
-        self.cmd_tx = Some(tx);
-        self.worker = Some(join);
-        self.video = Some(video);
+        self.window.pacer.adopt_framerate(absolute_caps);
+        let video = GlVideo::from_caps(absolute_caps)?;
+        self.window.open(video, WORKER_NAME, SystemPresenter)?;
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -454,52 +276,19 @@ impl AsyncElement for GlSink {
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if let PipelinePacket::CapsChanged(caps) = &packet {
-                self.pacer.adopt_framerate(caps);
+            let Frame { domain, timing, .. } = match packet {
+                PipelinePacket::DataFrame(frame) => frame,
+                event => {
+                    self.window.receive_event(event);
+                    return Ok(());
+                }
+            };
+            let element = g2g_core::log::short_type_name::<Self>();
+            let slice = domain.require_system_slice(element)?;
+            if !self.window.is_due(&timing, element).await? {
+                return Ok(());
             }
-            match packet {
-                PipelinePacket::DataFrame(Frame { domain, timing, .. }) => {
-                    let slice =
-                        domain.require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if !admit_frame(
-                        &mut self.window_startup,
-                        &self.pacer,
-                        g2g_core::log::short_type_name::<Self>(),
-                    )? {
-                        return Ok(());
-                    }
-                    // PTS pacing: hold the frame until its deadline on the elected
-                    // clock, or drop it when it is already too late (the QoS
-                    // bound) or outside the segment. Unpaced without a clock:
-                    // present as fast as the swap allows.
-                    let presented = self.frames_presented.load(Ordering::Relaxed);
-                    if !wait_to_present(self.pacer.judge(&timing, presented)).await {
-                        return Ok(());
-                    }
-                    let tx = self.cmd_tx.as_ref().ok_or(G2gError::NotConfigured)?;
-                    // Block until the worker presents this frame.
-                    present_on_worker(tx, slice.to_vec(), timing.arrival_ns, &self.window_closed)
-                        .await?;
-                    Ok(())
-                }
-                PipelinePacket::CapsChanged(_) => Ok(()),
-                // Track the playback segment so PTS maps to running time
-                // (correct across a seek), and re-anchor after a seek flush.
-                PipelinePacket::Segment(seg) => {
-                    self.pacer.set_segment(seg);
-                    Ok(())
-                }
-                PipelinePacket::Flush => {
-                    self.pacer.flush();
-                    Ok(())
-                }
-                PipelinePacket::Eos => {
-                    self.shutdown();
-                    Ok(())
-                }
-                // future PipelinePacket variants: no-op (terminal sink).
-                _ => Ok(()),
-            }
+            self.window.present(slice.to_vec(), timing.arrival_ns).await
         })
     }
 }
@@ -519,7 +308,9 @@ impl FramePresenter for SystemPresenter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use g2g_core::{Colorimetry, VideoCodec};
+    use crate::display_aspect::FORCE_ASPECT_RATIO_NAME;
+    use crate::glnv12::GlMode;
+    use g2g_core::{Colorimetry, Dim, Rate, VideoCodec};
 
     fn caps(format: RawVideoFormat, w: u32, h: u32) -> Caps {
         Caps::RawVideo {
@@ -636,7 +427,7 @@ mod tests {
                 .err(),
             Some(G2gError::CapsMismatch)
         );
-        assert!(sink.worker.is_none());
+        assert!(!sink.window.is_open());
     }
 
     #[test]

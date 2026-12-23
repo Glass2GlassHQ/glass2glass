@@ -1044,10 +1044,28 @@ struct PlaneCopy {
     height: usize,
 }
 
-/// Packed NV12 buffer size in bytes for a `width` x `height` frame. Used by
-/// `CudaGlSink` to size its allocation proposal.
+/// Packed NV12 buffer size in bytes for a `width` x `height` frame.
 pub fn nv12_byte_size(width: u32, height: u32) -> usize {
     crate::pixel::frame_byte_size(RawVideoFormat::Nv12, width, height)
+}
+
+// one frame is on the display thread and one on the runner link while the decoder writes the next
+#[cfg(any(feature = "cuda-gl", feature = "cuda-kms"))]
+pub(crate) const DISPLAY_POOL_BUFFERS: usize = 3;
+// the common CUDA and NVENC surface alignment
+#[cfg(any(feature = "cuda-gl", feature = "cuda-kms"))]
+pub(crate) const DISPLAY_BUFFER_ALIGNMENT: usize = 256;
+
+#[cfg(any(feature = "cuda-gl", feature = "cuda-kms"))]
+pub(crate) fn nv12_display_allocation(caps: &Caps) -> Option<AllocationParams> {
+    let (&Dim::Fixed(width), &Dim::Fixed(height), _) = caps.dims()? else {
+        return None;
+    };
+    Some(AllocationParams::cuda(
+        nv12_byte_size(width, height),
+        DISPLAY_POOL_BUFFERS,
+        DISPLAY_BUFFER_ALIGNMENT,
+    ))
 }
 
 /// The two plane copies (luma, then interleaved chroma) and the total packed
