@@ -384,9 +384,11 @@ fn demuxes_each_fixture_to_the_streams_ffprobe_reports() {
             "{name}: audio caps"
         );
 
-        // Video pts advance by the probed frame period.
+        // Video pts advance by the probed frame period in presentation order.
         let period = probe.frame_period_ns(VIDEO_INDEX);
-        for (i, timing) in sink.timings[VIDEO_INDEX].iter().enumerate() {
+        let mut shown = sink.timings[VIDEO_INDEX].clone();
+        shown.sort_by_key(|timing| timing.pts_ns);
+        for (i, timing) in shown.iter().enumerate() {
             assert_eq!(
                 timing.pts_ns,
                 i as u64 * period,
