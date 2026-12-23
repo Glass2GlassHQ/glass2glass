@@ -1351,6 +1351,15 @@ That domain, an `OwnedWgpuTexture` whose `wgpu::Texture` lives in a
 of the decode-side CUDA and D3D11 texture domains: the rendered frame stays on the
 GPU with no readback, so a GPU sink presents it directly.
 
+## Barcodes
+
+`zxing` (feature `zxing`) posts `BusMessage::Barcode` for a barcode it reads in a
+frame, and passes the frame on. The reader is the pure-Rust `rxing` crate. Type
+names, properties and values are gst's. As in gst, one frame posts one barcode at
+most. `attach-frame=true` adds a copy of the picture with its caps, and `try-rotate`
+also reads the picture turned by 90 degrees. It reads the luma plane of YUV, and RGB
+is converted to luma first.
+
 ## The GPU sink
 
 `g2g-plugins::wgpusink::WgpuSink` (`wgpu-sink`) is that consumer. It presents a

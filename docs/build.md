@@ -113,6 +113,7 @@ cargo check -p g2g-plugins --no-default-features
 | `ColorDetect` (dominant color of each picture, posted on the bus) | `colordetect` | none |
 | `Jpeg2000Dec` / `Jpeg2000Enc` (`jpeg2000dec`, `jpeg2000enc`, pure Rust) | `jpeg2000` | none |
 | `QrOverlay` / `DebugQrOverlay` (a text or a description of each frame as a QR code on the video) | `qroverlay` | none |
+| `Zxing` (reads barcodes and posts them on the bus) | `zxing` | none |
 | `AnalyticsOverlay` (CPU) / `VelloAnalyticsOverlay` (GPU) (detection boxes, segmentation masks, ROIs) / `WgpuSink` | `analytics`, `vello-overlay`, `wgpu-sink` | wgpu (GPU variants) |
 | `H264SeiInserter` / `H265SeiInserter` (write a frame's SEI user data metadata into its access unit) | `metadata` | none |
 | `Tracker` (ByteTrack: a persistent track id on each detection) | `analytics` | none |

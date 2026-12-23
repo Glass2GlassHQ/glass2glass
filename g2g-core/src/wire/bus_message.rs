@@ -6,8 +6,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::tags::{get_tags, put_tags};
-use super::{get_opt_u16, put_opt_u16, Reader, WireError, Writer};
-use crate::bus::{BusMessage, SourceRestartReason, SourceRestartStatus};
+use super::{get_caps, get_opt_u16, put_caps, put_opt_u16, Reader, WireError, Writer};
+use crate::bus::{BusMessage, PostedFrame, SourceRestartReason, SourceRestartStatus};
 use crate::error::{G2gError, HardwareError, HttpTransportFailure, NetworkFailure};
 use crate::runtime::FallbackSourceRole;
 
@@ -28,6 +28,7 @@ const BUS_CUSTOM: u8 = 13;
 const BUS_VIDEO_COMPARE: u8 = 14;
 const BUS_COLOR_DETECT: u8 = 15;
 const BUS_AV_WAIT_STATUS: u8 = 16;
+const BUS_BARCODE: u8 = 17;
 
 pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
     let mut w = Writer::with_capacity(32);
@@ -179,6 +180,24 @@ pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
             w.bool(*dropping);
             w.u64(*running_time_ns);
         }
+        BusMessage::Barcode {
+            element,
+            pts_ns,
+            symbology,
+            symbol,
+            frame,
+        } => {
+            w.u8(BUS_BARCODE);
+            w.str(element);
+            w.u64(*pts_ns);
+            w.str(symbology);
+            w.str(symbol);
+            w.bool(frame.is_some());
+            if let Some(frame) = frame {
+                put_caps(&mut w, &frame.caps);
+                w.bytes(&frame.bytes);
+            }
+        }
         _ => return Err(WireError::BadTag),
     }
     Ok(w.buf)
@@ -255,6 +274,19 @@ pub fn decode_bus_message(bytes: &[u8]) -> Result<BusMessage, WireError> {
             element: r.str()?,
             dropping: r.bool()?,
             running_time_ns: r.u64()?,
+        },
+        BUS_BARCODE => BusMessage::Barcode {
+            element: r.str()?,
+            pts_ns: r.u64()?,
+            symbology: r.str()?,
+            symbol: r.str()?,
+            frame: match r.bool()? {
+                false => None,
+                true => Some(PostedFrame {
+                    caps: get_caps(&mut r)?,
+                    bytes: r.bytes()?.into(),
+                }),
+            },
         },
         _ => return Err(WireError::BadTag),
     };
@@ -556,6 +588,27 @@ mod tests {
             pts_ns: 6,
             distances: Vec::from([0.0, 12.0]),
         });
+        let picture = PostedFrame {
+            caps: crate::Caps::CompressedVideo {
+                codec: crate::caps::VideoCodec::Png,
+                width: crate::Dim::Fixed(1),
+                height: crate::Dim::Fixed(1),
+                framerate: crate::Rate::Any,
+                colorimetry: crate::Colorimetry::UNKNOWN,
+                pixel_aspect: crate::PixelAspect::Any,
+                alignment: crate::BitstreamAlignment::Unspecified,
+            },
+            bytes: Vec::from([1, 2, 3]).into(),
+        };
+        for frame in [None, Some(picture)] {
+            roundtrip(BusMessage::Barcode {
+                element: "zxing".into(),
+                pts_ns: 8,
+                symbology: "EAN-13".into(),
+                symbol: "4006381333931".into(),
+                frame,
+            });
+        }
         roundtrip(BusMessage::ColorDetect {
             element: "detect".into(),
             pts_ns: 7,

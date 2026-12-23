@@ -645,6 +645,8 @@ pub mod videoscale;
 pub mod wavenc;
 pub mod wavparse;
 pub mod zebrastripe;
+#[cfg(feature = "zxing")]
+pub mod zxing;
 // AIFF / AU PCM containers, the APEv2 tag reader, and the wire conversion and
 // mux loop they share.
 pub mod aiff;

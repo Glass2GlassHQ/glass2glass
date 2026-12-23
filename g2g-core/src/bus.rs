@@ -322,6 +322,32 @@ pub enum BusMessage {
         dropping: bool,
         running_time_ns: u64,
     },
+    // gst zxing's `barcode` element message
+    Barcode {
+        element: alloc::string::String,
+        pts_ns: u64,
+        // the kind of barcode under gst's name for it, such as `QRCode` or `EAN-13`
+        symbology: alloc::string::String,
+        symbol: alloc::string::String,
+        // the picture the barcode is in, when the element was told to attach it
+        frame: Option<PostedFrame>,
+    },
+}
+
+// a whole system memory picture on the bus, gst's `GstSample`
+#[derive(Clone, PartialEq)]
+pub struct PostedFrame {
+    pub caps: crate::Caps,
+    pub bytes: alloc::sync::Arc<[u8]>,
+}
+
+impl core::fmt::Debug for PostedFrame {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PostedFrame")
+            .field("caps", &self.caps)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 /// What a restarting source is doing, gst `fallbacksrc`'s `status`.

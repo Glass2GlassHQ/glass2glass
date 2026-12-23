@@ -3755,6 +3755,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "jsongstparse" => "json-lines";
         "qroverlay" => "qroverlay";
         "debugqroverlay" => "qroverlay";
+        "zxing" => "zxing";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
         "dav2ddec" => "dav2d";
@@ -4201,6 +4202,10 @@ fn register_feature_gated(reg: &mut Registry) {
         "debugqroverlay",
         || Box::new(crate::qroverlay::DebugQrOverlay::new()),
     ));
+    #[cfg(feature = "zxing")]
+    reg.register_launch(LaunchFactory::of::<crate::zxing::Zxing>("zxing", || {
+        Box::new(crate::zxing::Zxing::new())
+    }));
     #[cfg(feature = "hqdn3d")]
     reg.register_launch(LaunchFactory::of::<crate::hqdn3d::Hqdn3d>("hqdn3d", || {
         Box::new(crate::hqdn3d::Hqdn3d::new())
