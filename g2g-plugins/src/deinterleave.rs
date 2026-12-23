@@ -410,10 +410,10 @@ impl AsyncElement for Deinterleave {
                     self.emitted += 1;
                     out.push(PipelinePacket::DataFrame(out_frame)).await?;
                 }
-                // The input's own caps arrive here; the mono output caps are
-                // re-derived from them and re-announced above.
+                // the runner sends this element's own mono output caps here
                 PipelinePacket::CapsChanged(caps) => {
-                    self.input = Some(self.accept_for_channel(&caps)?);
+                    out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
+                    self.last_caps = Some(caps);
                 }
                 PipelinePacket::Flush => {
                     self.last_caps = None;
