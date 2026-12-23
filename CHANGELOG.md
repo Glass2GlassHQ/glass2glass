@@ -6,6 +6,10 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3051: `tsdemux`, `deinterlace`, `videorate` and `scaletempo` send the frames they hold before a new segment.
+- M3050: `audioconvert` ahead of an encoder takes a mono stream in another sample format.
+- M3049: `mpegpsdemux` reads the program stream map, for H.264 video and AAC audio.
+- M3048: `audioconvert` and `encodebin` keep the channel count of a source that only the decoder knows.
 - M3043: `rganalysis` measures ReplayGain track and album gain and peak and posts them as tags.
 - M3038: `pulsesink` keeps its clock on real time on PipeWire, and a pause corks the stream.
 - M3037: the H.264, H.265, AV1, MPEG-1/2, MPEG-4 and VC-1 parsers send the picture they hold before a new segment.
