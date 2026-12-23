@@ -7,6 +7,7 @@ use core::pin::Pin;
 use core::ptr::NonNull;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use g2g_core::time::ticks_to_ns;
@@ -14,7 +15,7 @@ use g2g_core::{
     pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet,
     ChannelLayout, ChannelPosition, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError,
     HardwareError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec,
+    PropValue, PropertySpec, Segment,
 };
 
 use crate::mhas::{MhasAccessUnit, MhasFramer, MPEGH_SAMPLES_PER_ACCESS_UNIT};
@@ -92,6 +93,9 @@ fn check(code: core::ffi::c_int) -> Result<(), G2gError> {
 
 // mpeghdec renders up to 24 speakers and holds up to 3072 samples per channel between calls
 const MAX_OUTPUT_SAMPLES: usize = 24 * 3072;
+
+// mpeghdec restarts, and drops the samples it still has, on timestamps further apart than this
+const LONGEST_CONTINUOUS_STEP_NS: u64 = 200_000_000;
 
 #[derive(Debug)]
 struct Decoder {
@@ -293,6 +297,12 @@ fn is_mhac_box(data: &[u8]) -> bool {
     data.get(4..8) == Some(b"mhaC")
 }
 
+struct WaitingSegment {
+    segment: Segment,
+    // `None` until the first access unit behind the segment reaches the decoder
+    first_pts_ns: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct MpeghDec {
     settings: MpeghDecSettings,
@@ -301,6 +311,12 @@ pub struct MpeghDec {
     framer: MhasFramer,
     // the pts of the next access unit of a stream that carries none
     next_untimed_pts_ns: u64,
+    // `None` when the decoder has no samples to output
+    last_decoded_pts_ns: Option<u64>,
+    // behind samples the decoder has not output yet
+    waiting_segments: VecDeque<WaitingSegment>,
+    // the framer's unfinished access unit began ahead of the newest waiting segment
+    unfinished_unit_precedes_segment: bool,
     output: PcmOutput,
 }
 
@@ -328,63 +344,94 @@ impl MpeghDec {
         Ok(self.decoder.as_mut().expect("opened above"))
     }
 
-    fn decode_access_unit(
+    async fn decode_access_unit(
         &mut self,
         access_unit: MhasAccessUnit,
-    ) -> Result<Vec<DecodedBlock>, G2gError> {
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let jumps = access_unit.pts_ns.is_some_and(|pts_ns| {
+            self.last_decoded_pts_ns
+                .is_some_and(|last| pts_ns.wrapping_sub(last) > LONGEST_CONTINUOUS_STEP_NS)
+        });
+        let precedes_segment = core::mem::take(&mut self.unfinished_unit_precedes_segment);
+        if jumps {
+            self.finish_held_samples(out).await?;
+        }
         let pts_ns = access_unit.pts_ns.unwrap_or(self.next_untimed_pts_ns);
+        if !precedes_segment {
+            for waiting in &mut self.waiting_segments {
+                waiting.first_pts_ns.get_or_insert(pts_ns);
+            }
+        }
         let decoder = self.opened_decoder()?;
         decoder.process(&access_unit.data, pts_ns)?;
         let blocks = decoder.take_samples()?;
+        self.last_decoded_pts_ns = Some(pts_ns);
         if let Some(last) = blocks.last() {
             self.next_untimed_pts_ns =
                 last.pts_ns + ticks_to_ns(MPEGH_SAMPLES_PER_ACCESS_UNIT, last.sample_rate);
         }
-        Ok(blocks)
+        self.push_blocks(blocks, out).await
     }
 
-    fn decode_frame(
+    async fn decode_frame(
         &mut self,
         data: &[u8],
         pts_ns: Option<u64>,
-    ) -> Result<Vec<DecodedBlock>, G2gError> {
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
         match self.input_format {
             Some(AudioFormat::MpeghRaw) if is_mhac_box(data) => {
                 let record = mha_config_record(&data[8..]).ok_or(G2gError::CapsMismatch)?;
-                self.opened_decoder()?.set_mha_config(record.config)?;
-                Ok(Vec::new())
+                // mpeghdecoder_setMhaConfig drops the samples the decoder still has
+                self.finish_held_samples(out).await?;
+                self.opened_decoder()?.set_mha_config(record.config)
             }
             Some(AudioFormat::MpeghRaw) => {
                 if self.decoder.is_none() {
                     // mha1 access units decode only after the mhaC that leads them
                     return Err(G2gError::NotConfigured);
                 }
-                self.decode_access_unit(MhasAccessUnit {
+                let access_unit = MhasAccessUnit {
                     data: data.to_vec(),
                     pts_ns,
-                })
+                };
+                self.decode_access_unit(access_unit, out).await
             }
             Some(AudioFormat::MpeghMhas) => {
-                let mut blocks = Vec::new();
                 for access_unit in self.framer.push(data, pts_ns)? {
-                    blocks.extend(self.decode_access_unit(access_unit)?);
+                    self.decode_access_unit(access_unit, out).await?;
                 }
-                Ok(blocks)
+                Ok(())
             }
             _ => Err(G2gError::NotConfigured),
         }
     }
 
-    fn drain(&mut self) -> Result<Vec<DecodedBlock>, G2gError> {
-        let mut blocks = Vec::new();
-        if let Some(access_unit) = self.framer.finish() {
-            blocks.extend(self.decode_access_unit(access_unit)?);
-        }
-        if let Some(decoder) = self.decoder.as_mut() {
+    async fn finish_held_samples(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.last_decoded_pts_ns.take().is_some() {
+            let decoder = self.opened_decoder()?;
             decoder.flush_and_get()?;
-            blocks.extend(decoder.take_samples()?);
+            let blocks = decoder.take_samples()?;
+            // mpeghdecoder_flushAndGet leaves an end timestamp queued, which times the next access unit wrong
+            decoder.flush()?;
+            self.push_blocks(blocks, out).await?;
         }
-        Ok(blocks)
+        self.push_waiting_segments(out).await
+    }
+
+    async fn push_waiting_segments(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        while let Some(waiting) = self.waiting_segments.pop_front() {
+            self.output.forward_segment(waiting.segment, out).await?;
+        }
+        Ok(())
+    }
+
+    async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if let Some(access_unit) = self.framer.finish() {
+            self.decode_access_unit(access_unit, out).await?;
+        }
+        self.finish_held_samples(out).await
     }
 
     fn to_pcm(&self, block: DecodedBlock) -> Result<(FrameTiming, DecodedPcm), G2gError> {
@@ -427,6 +474,13 @@ impl MpeghDec {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         for block in blocks {
+            while let Some(waiting) = self.waiting_segments.pop_front_if(|waiting| {
+                waiting
+                    .first_pts_ns
+                    .is_some_and(|first_pts_ns| block.pts_ns >= first_pts_ns)
+            }) {
+                self.output.forward_segment(waiting.segment, out).await?;
+            }
             let (timing, decoded) = self.to_pcm(block)?;
             self.output.push(timing, decoded, out).await?;
         }
@@ -481,6 +535,7 @@ impl AsyncElement for MpeghDec {
         let format = mpegh_input(absolute_caps).ok_or(G2gError::CapsMismatch)?;
         if self.input_format != Some(format) {
             self.decoder = None;
+            self.last_decoded_pts_ns = None;
             self.framer.clear();
             self.input_format = Some(format);
         }
@@ -507,19 +562,18 @@ impl AsyncElement for MpeghDec {
                     let data = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let blocks = self.decode_frame(data, frame.timing.pts())?;
-                    self.push_blocks(blocks, out).await?;
+                    self.decode_frame(data, frame.timing.pts(), out).await?;
                 }
-                PipelinePacket::Eos => {
-                    let blocks = self.drain()?;
-                    self.push_blocks(blocks, out).await?;
-                }
+                PipelinePacket::Eos => self.drain(out).await?,
                 PipelinePacket::Flush => {
                     if let Some(decoder) = self.decoder.as_mut() {
                         decoder.flush()?;
                     }
                     self.framer.clear();
                     self.next_untimed_pts_ns = 0;
+                    self.last_decoded_pts_ns = None;
+                    self.unfinished_unit_precedes_segment = false;
+                    self.push_waiting_segments(out).await?;
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::CapsChanged(caps) => match &caps {
@@ -532,7 +586,15 @@ impl AsyncElement for MpeghDec {
                     _ => return Err(G2gError::CapsMismatch),
                 },
                 PipelinePacket::Segment(segment) => {
-                    self.output.forward_segment(segment, out).await?;
+                    self.unfinished_unit_precedes_segment = self.framer.has_unfinished_unit();
+                    if self.last_decoded_pts_ns.is_none() && !self.unfinished_unit_precedes_segment
+                    {
+                        return self.output.forward_segment(segment, out).await;
+                    }
+                    self.waiting_segments.push_back(WaitingSegment {
+                        segment,
+                        first_pts_ns: None,
+                    });
                 }
                 other => {
                     out.push(other).await?;

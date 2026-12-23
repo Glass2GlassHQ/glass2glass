@@ -50,9 +50,6 @@ impl Pace {
     }
 }
 
-// mpeghdec sends on a Segment ahead of the samples it still has from before it
-const SAMPLES_IN_DECODER_NS: u64 = 1_000_000_000;
-
 impl AdaptiveTimeline {
     pub(crate) fn new(shared_origin: Option<SharedOrigin>) -> Self {
         Self {
@@ -135,27 +132,19 @@ impl AdaptiveTimeline {
         let start_ns = media_start_ns.saturating_add(position_ns - presentation_start_ns);
         let base_ns = pace.running_ns(position_ns);
         let rate = self.next_rate.take().unwrap_or(pace.rate);
-        let rate_changes = rate != pace.rate;
-        if rate_changes {
+        if rate != pace.rate {
             self.pace = Some(Pace {
                 presentation_ns: position_ns,
                 running_ns: base_ns,
                 rate,
             });
         }
-        let before_ns = match rate_changes && !discontinuity {
-            true => SAMPLES_IN_DECODER_NS
-                .min(start_ns)
-                .min(position_ns)
-                .min((base_ns as f64 * rate) as u64),
-            false => 0,
-        };
         Some(Segment {
             rate,
-            base: base_ns.saturating_sub((before_ns as f64 / rate) as u64),
-            start: start_ns - before_ns,
+            base: base_ns,
+            start: start_ns,
             position: start_ns,
-            time: stream_time_ns(position_ns - before_ns),
+            time: stream_time_ns(position_ns),
             ..Segment::new()
         })
     }

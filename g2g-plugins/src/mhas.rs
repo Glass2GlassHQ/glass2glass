@@ -121,6 +121,11 @@ impl MhasFramer {
         })
     }
 
+    #[cfg(feature = "mpegh")]
+    pub(crate) fn has_unfinished_unit(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
         self.buffer_timestamps.clear();

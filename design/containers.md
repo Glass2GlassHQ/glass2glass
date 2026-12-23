@@ -3846,9 +3846,8 @@ presentation deadline on the pipeline clock. The encoder's time comes from the
 removes the difference over that segment, within `PlaybackRate@min` and `@max`, or
 0.96 to 1.04 when the MPD has none, and sends a `Segment` with that rate. Sinks pace video by it,
 and audio needs a `scaletempo` behind its decoder, which stretches across the rate
-change without losing samples. The new `Segment` starts up to one second before its media, because
-`mpeghdec` passes it on ahead of the samples it has not output yet. `tsdemux`, the
-parsers, the other decoders, `deinterlace`, `videorate` and `scaletempo` send what they
+change without losing samples. The new `Segment` starts where its media does. `tsdemux`, the
+parsers, the decoders, `deinterlace`, `videorate` and `scaletempo` send what they
 hold ahead of it (`m3051_held_frames_segment`). The rate goes above 1
 only while segments arrive at least 100 ms before they are due, so a target the
 download cannot meet does not stall playback. A seek ends it for the rest of the run

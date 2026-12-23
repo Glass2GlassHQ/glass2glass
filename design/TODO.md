@@ -508,9 +508,6 @@ unless it says otherwise.
 - **Playlists:** in `uriplaylistbin`, items whose codecs differ, items with their
   audio in a separate source (HLS renditions, MPDs), `cache` / `cache-dir`, and
   `current-iteration` / `current-uri-index` while it plays.
-- **Segments:** `mpeghdec` passes a new segment on ahead of the samples it still
-  holds. Send them first, then drop `SAMPLES_IN_DECODER_NS` from `adaptiveseek.rs`,
-  which starts a rate change's segment one second early for it.
 - **Segments:** `vtdecode` orders the pictures it holds by timestamp alone, so at
   a segment that goes back in time the newer pictures leave first. Order them
   the way `HeldPictures` does.
