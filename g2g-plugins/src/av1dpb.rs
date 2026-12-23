@@ -243,15 +243,12 @@ pub struct Av1Picture<'s> {
     pub(crate) op: Av1Op<'s>,
 }
 
-#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 pub(crate) const MISSING_AV1_SEQUENCE_HEADER: StreamRefused =
     StreamRefused("AV1 frame before the first sequence header");
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 const MALFORMED_AV1_SEQUENCE_HEADER: StreamRefused = StreamRefused("malformed AV1 sequence header");
-#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 pub(crate) const MISSING_AV1_REFERENCE: StreamRefused =
     StreamRefused("AV1 frame names a reference frame the stream never sent");
-#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 // what a lost or corrupt packet leaves behind, which the next keyframe repairs
 pub(crate) const AV1_DAMAGE_REFUSALS: [StreamRefused; 4] = [
     MALFORMED_AV1_FRAME_HEADER,
@@ -340,18 +337,20 @@ impl Av1References {
         &mut self,
         payload: &[u8],
         seq: &Av1SequenceHeader,
-    ) -> Option<usize> {
-        let fh = parse_av1_frame_header(payload, seq, &self.ref_frames())?;
+    ) -> Result<usize, StreamRefused> {
+        let fh = parse_av1_frame_header(payload, seq, &self.ref_frames())
+            .ok_or(MALFORMED_AV1_FRAME_HEADER)?;
         let slot = self
             .frame_slots
             .get(usize::from(fh.frame_to_show_map_idx))
             .copied()
-            .flatten()?;
+            .flatten()
+            .ok_or(MISSING_AV1_REFERENCE)?;
         // Showing a stored KEY_FRAME refreshes every reference slot to it.
         if fh.frame_type == AV1_FRAME_TYPE_KEY {
             self.frame_slots = [Some(slot); AV1_NUM_REF_FRAMES];
         }
-        Some(slot)
+        Ok(slot)
     }
 
     /// Build the reference-frame context the frame-header parse needs from the
@@ -387,29 +386,40 @@ impl Av1References {
         &self,
         frame: &Av1CodedFrame<'_>,
         seq: &Av1SequenceHeader,
-    ) -> Option<Av1FrameHeader> {
-        let mut fh = parse_av1_frame_header(frame.header(), seq, &self.ref_frames())?;
+    ) -> Result<Av1FrameHeader, StreamRefused> {
+        let mut fh = parse_av1_frame_header(frame.header(), seq, &self.ref_frames())
+            .ok_or(MALFORMED_AV1_FRAME_HEADER)?;
         // Resolve film grain: an `update_grain == 0` frame copies its params from a
         // reference frame. Resolve against the stored per-slot grain so the params
         // are complete for synthesis and for a later frame that copies from this one.
         if fh.film_grain.apply_grain && !fh.film_grain.update_grain {
-            fh.film_grain = self.copied_film_grain(&fh.film_grain)?;
+            fh.film_grain = self
+                .copied_film_grain(&fh.film_grain)
+                .ok_or(MISSING_AV1_REFERENCE)?;
         }
         // A coded frame carries tile data, so it can never be a show_existing_frame
         // (that is a bare OBU_FRAME_HEADER, routed to `show_existing_slot`).
-        (!fh.show_existing_frame).then_some(fh)
+        (!fh.show_existing_frame)
+            .then_some(fh)
+            .ok_or(MALFORMED_AV1_FRAME_HEADER)
     }
 
-    pub(crate) fn begin_frame(&self, fh: &Av1FrameHeader) -> Option<Av1PictureSlots> {
+    pub(crate) fn begin_frame(
+        &self,
+        fh: &Av1FrameHeader,
+    ) -> Result<Av1PictureSlots, StreamRefused> {
         // The slot for this frame: one not currently a reference.
-        let target = (0..self.states.len()).find(|&slot| !self.holds(slot))?;
+        let target = (0..self.states.len())
+            .find(|&slot| !self.holds(slot))
+            .ok_or(MALFORMED_AV1_FRAME_HEADER)?;
         let mut name_slots = [None; AV1_REFS_PER_FRAME];
         if !fh.frame_is_intra {
             for (name_slot, &idx) in name_slots.iter_mut().zip(&fh.ref_frame_idx) {
-                *name_slot = self.frame_slots[idx as usize];
+                let slot = self.frame_slots[idx as usize].ok_or(MISSING_AV1_REFERENCE)?;
+                *name_slot = Some(slot);
             }
         }
-        Some(Av1PictureSlots {
+        Ok(Av1PictureSlots {
             target,
             name_slots,
             state: Av1SlotState {

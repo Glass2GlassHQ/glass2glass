@@ -53,7 +53,6 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFIN
 use crate::annexb::START_CODE_PREFIX;
 use crate::av1dpb::{
     Av1Op, Av1Picture, Av1PictureSlots, Av1References, MALFORMED_AV1_FRAME_HEADER,
-    MISSING_AV1_REFERENCE,
 };
 use crate::av1frameheader::{
     av1_tile_layout, Av1FrameHeader, Av1SequenceHeader, AV1_NUM_REF_FRAMES,
@@ -1033,9 +1032,7 @@ impl D3D12Codec for Av1 {
         let seq = &picture.sequence;
         let frame = match &picture.op {
             Av1Op::ShowExisting { payload, output } => {
-                let slot = references
-                    .show_existing_slot(payload, seq)
-                    .ok_or(MISSING_AV1_REFERENCE)?;
+                let slot = references.show_existing_slot(payload, seq)?;
                 if !output {
                     return Ok(D3D12Work::Skip);
                 }
@@ -1047,9 +1044,7 @@ impl D3D12Codec for Av1 {
             }
             Av1Op::Decode { frame, .. } => frame,
         };
-        let header = references
-            .parse_frame_header(frame, seq)
-            .ok_or(MALFORMED_AV1_FRAME_HEADER)?;
+        let header = references.parse_frame_header(frame, seq)?;
         let larger_than_sequence = header.upscaled_width > seq.max_frame_width_minus_1 + 1
             || header.frame_height > seq.max_frame_height_minus_1 + 1;
         if larger_than_sequence {
@@ -1057,12 +1052,7 @@ impl D3D12Codec for Av1 {
                 "AV1 frames larger than their sequence header allows",
             ));
         }
-        let slots = references
-            .begin_frame(&header)
-            .ok_or(MALFORMED_AV1_FRAME_HEADER)?;
-        if !header.frame_is_intra && slots.name_slots.contains(&None) {
-            return Err(MISSING_AV1_REFERENCE);
-        }
+        let slots = references.begin_frame(&header)?;
         let (units, tile_groups) = frame
             .bitstream_layout(header.header_byte_len)
             .ok_or(MALFORMED_AV1_FRAME_HEADER)?;

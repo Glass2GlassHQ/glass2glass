@@ -1147,7 +1147,7 @@ fn to_std_h265_vps(
 
 use crate::av1dpb::{
     av1_operating_point_obus, av1_operations, Av1CodedFrame, Av1Op, Av1PictureSlots, Av1References,
-    Av1SlotState,
+    Av1SlotState, AV1_DAMAGE_REFUSALS, MALFORMED_AV1_FRAME_HEADER,
 };
 use crate::av1frameheader::{av1_relative_dist, av1_tile_layout, AV1_NUM_REF_FRAMES};
 pub use crate::av1frameheader::{
@@ -9427,8 +9427,7 @@ fn av1_scan_ops<'s>(
     stream: &'s [u8],
     seq: &Av1SequenceHeader,
 ) -> Result<(alloc::vec::Vec<Av1Op<'s>>, bool), VulkanVideoError> {
-    let ops =
-        av1_operations(av1_obus(stream), seq).map_err(|_| VulkanVideoError::UnsupportedStream)?;
+    let ops = av1_operations(av1_obus(stream), seq)?;
     if ops.is_empty() {
         return Err(VulkanVideoError::NoDecodableSlice);
     }
@@ -9572,7 +9571,7 @@ impl Av1DpbDecoder {
                     }
                 }
                 Av1Op::ShowExisting { payload, output } => {
-                    let phys = self.show_existing_slot(payload)?;
+                    let phys = self.references.show_existing_slot(payload, &self.seq)?;
                     if !output {
                         continue;
                     }
@@ -9655,7 +9654,7 @@ impl Av1DpbDecoder {
                     }
                 }
                 Av1Op::ShowExisting { payload, output } => {
-                    let phys = self.show_existing_slot(payload)?;
+                    let phys = self.references.show_existing_slot(payload, &self.seq)?;
                     if !output {
                         continue;
                     }
@@ -9677,12 +9676,6 @@ impl Av1DpbDecoder {
             }
         }
         Ok(out)
-    }
-
-    fn show_existing_slot(&mut self, payload: &[u8]) -> Result<usize, VulkanVideoError> {
-        self.references
-            .show_existing_slot(payload, &self.seq)
-            .ok_or(VulkanVideoError::UnsupportedStream)
     }
 
     /// Collect the frame OBU payloads (decoding order) of operating point 0 for the
@@ -9721,10 +9714,7 @@ impl Av1DpbDecoder {
         frame: &Av1CodedFrame<'_>,
         to_system: bool,
     ) -> Result<Option<(usize, Av1FrameHeader)>, VulkanVideoError> {
-        let fh = self
-            .references
-            .parse_frame_header(frame, &self.seq)
-            .ok_or(VulkanVideoError::UnsupportedStream)?;
+        let fh = self.references.parse_frame_header(frame, &self.seq)?;
         // a frame can be coded smaller than its sequence's maximum size
         let (min_width, min_height) = self.smallest_frame_extent;
         if fh.frame_width < min_width || fh.frame_height < min_height {
@@ -9737,10 +9727,7 @@ impl Av1DpbDecoder {
             return Err(VulkanVideoError::UnsupportedStream);
         }
 
-        let slots = self
-            .references
-            .begin_frame(&fh)
-            .ok_or(VulkanVideoError::UnsupportedStream)?;
+        let slots = self.references.begin_frame(&fh)?;
         // OrderHints[refName] for the picture info (0 = intra/unused).
         let mut order_hints = [0u8; AV1_NUM_REF_FRAMES];
         for (hint, slot) in order_hints[1..].iter_mut().zip(slots.name_slots) {
@@ -9760,9 +9747,9 @@ impl Av1DpbDecoder {
         // and the per-tile offsets + sizes come from the tile-group size prefixes.
         let (bitstream_units, tile_groups) = frame
             .bitstream_layout(fh.header_byte_len)
-            .ok_or(VulkanVideoError::UnsupportedStream)?;
+            .ok_or(MALFORMED_AV1_FRAME_HEADER)?;
         let (tile_offsets, tile_sizes) =
-            av1_tile_layout(&tile_groups, &fh.tile).ok_or(VulkanVideoError::UnsupportedStream)?;
+            av1_tile_layout(&tile_groups, &fh.tile).ok_or(MALFORMED_AV1_FRAME_HEADER)?;
 
         self.submit_decode_av1(
             &slots,
@@ -12209,6 +12196,7 @@ fn is_stream_damage(error: &VulkanVideoError) -> bool {
     H265_DAMAGE_REFUSALS
         .iter()
         .chain(&crate::h264dpb::H264_DAMAGE_REFUSALS)
+        .chain(&AV1_DAMAGE_REFUSALS)
         .any(|&refused| *error == VulkanVideoError::from(refused))
 }
 
@@ -12496,8 +12484,12 @@ impl AsyncElement for VulkanVideoDec {
                             {
                                 Ok(t) => t,
                                 Err(VulkanVideoError::NoDecodableSlice) => alloc::vec::Vec::new(),
-                                Err(e) => return Err(decode_refused(e)),
+                                Err(error) => {
+                                    self.input_stamps.take(src_timing.pts_ns);
+                                    return self.decode_failed(error, out).await;
+                                }
                             };
+                            self.recovery.decoded();
                             let paired = textures.into_iter().map(|t| (src_timing, t)).collect();
                             self.emit_textures(paired, out).await?;
                         } else {
@@ -12575,8 +12567,12 @@ impl AsyncElement for VulkanVideoDec {
                         {
                             Ok(f) => f,
                             Err(VulkanVideoError::NoDecodableSlice) => alloc::vec::Vec::new(),
-                            Err(e) => return Err(decode_refused(e)),
+                            Err(error) => {
+                                self.input_stamps.take(src_timing.pts_ns);
+                                return self.decode_failed(error, out).await;
+                            }
                         };
+                        self.recovery.decoded();
                         for _ in 0..decoded.len() {
                             self.pending_timings.push_back(src_timing);
                         }
