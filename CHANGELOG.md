@@ -6,6 +6,79 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3326: the RTP timestamps of the WebRTC senders go on over a loop.
+- M3321: `matroskamux` writes a video track's clean aperture.
+- M3320: `matroskamux` writes the frame rate and picture durations.
+- M3319: muxers time the Opus packets ahead of a stream's first timestamp.
+- M3318: `mp4mux` keeps the time of Opus and FLAC sound ahead of video that starts later.
+- M3317: fragmented `mp4mux` gives Opus and FLAC packets the length they state.
+- M3316: `mp4mux` times the first Opus packet right when the sample rate is not known yet.
+- M3315: decode times of reordered Matroska video are right at a variable frame rate.
+- M3314: decode times for MPEG-4 Part 2 B-frames read from Matroska.
+- M3313: `avimux` keeps late starts and gaps in the picture, and the frame rate of reordered video.
+- M3312: `avimux` writes the MP3 and AC-3 block size that readers time the sound by.
+- M3308: a seek into the last unit of a file plays it in the demuxers.
+- M3307: MP4 composition offsets are checked against the declared media duration.
+- M3306: MPEG-1 and MPEG-2 in MOV are typed.
+- M3305: a program stream seek starts at an audio frame with a timestamp.
+- M3304: `gdppay` takes a segment that starts ahead of stream time 0.
+- M3303: demuxers open at the earliest track's start behind a source that is not live.
+- M3302: MP4 seeks count from the file's earliest track, linked or not.
+- M3301: AC-3 and E-AC-3 in MOV play with the config in a wave box.
+- M3300: `avidemux` sends an MPEG-4 layer header stored only in the `strf`.
+- M3299: `oggdemux` keeps late starts and gaps.
+- M3298: `decodebin` plays VP9 in MP4.
+- M3297: `avidemux` gives reordered video its display times.
+- M3296: `playbin` and a named `decodebin` refuse an MXF without a readable track.
+- M3293: a seek into the last frame of a FLAC file plays it.
+- M3292: `flacparse` keeps the frame ahead of a repeated header.
+- M3291: `jpeg2000parse` passes over markers without a segment.
+- M3290: BMP, TIFF and DPX files of any size decode, and `playbin` finds their type by content.
+- M3289: an empty packet does not end the ffmpeg decoders.
+- M3288: `lamemp3enc` links while the channel count is open.
+- M3287: `h266parse` starts a picture at its picture header NAL.
+- M3286: `av1parse` sends the units ahead of bytes that are no OBU.
+- M3285: a year out of range in an HTTP `Date` header is refused.
+- M3284: `vobsubdec` ignores an `.idx` size above 4096 a side.
+- M3283: `pnmdec` reads an ASCII picture once, however many buffers it spans.
+- M3282: bytes behind a PNG, WebP, EXR or PNM image no longer lose it.
+- M3281: an EXR file without a header is refused instead of read forever.
+- M3279: `videocompare` passes gaps on, and segments behind the frames it holds.
+- M3278: `ccextract` ends its caption where the stream loops.
+- M3277: `rtpmp4gpay ! rtpmp4gdepay` work in one line.
+- M3276: `webrtcdsp` sends its last period ahead of a new segment, a gap or new caps.
+- M3275: `framemerge` sends segments and gaps in their place among the frames.
+- M3274: `st2038combiner` and `st2038ancmux` work over loops and seeks.
+- M3273: RTP timestamps go on over a loop, by running time.
+- M3272: `dav1ddec`, `rav1ddec` and `dav2ddec` give each picture the keyframe flag and duration of its unit.
+- M3271: `gifdec` takes the timestamps of its input after a loop and after a gap.
+- M3270: `dvbsubdec`, `pgsdec` and `vobsubdec` send an empty canvas after a seek or a loop.
+- M3269: `teletextdec` sends the page on screen when the stream loops.
+- M3268: `adpcmdec` takes new timestamps after a loop and after a gap.
+- M3267: `livesync` plays every pass of a short loop.
+- M3266: `svtav2enc` sends its held pictures ahead of a gap and a new segment.
+- M3265: repeated caps restart no encoder or audio effect, and `av1enc` keeps the pictures it holds.
+- M3263: an element added to a running graph reports its poll time to a visit recorder.
+- M3256: both MoQ drafts share the subgroup decoder and the pair encoder.
+- M3255: the ST 2110 elements share their sockets and properties.
+- M3254: the WHIP and WHEP elements share their endpoint settings.
+- M3253: `RtspServerSrc` and `RtspServerSrcN` share their settings.
+- M3250: `av1parse` and `av2parse` share the cut into temporal units.
+- M3249: one `xs:dateTime` parser, which refuses a zone like `+-5:00`.
+- M3248: `wavenc` writes a header for an empty stream.
+- M3247: every WebRTC sink prefers an H.264 payload type with packetization mode 1.
+- M3246: v2 plugins get `finish_timeline` and `reset_timeline`.
+- M3245: `edlsrc` opens files with `%` in the name, and `file://localhost/` URIs play.
+- M3244: `mp4demux` and `matroskademux` keep a stream chosen before the header arrives.
+- M3243: video transforms and overlays keep colorimetry, pixel aspect ratio and scan structure, still image codecs the pixel aspect ratio.
+- M3240: opening decode times for reordered video that joins a live muxer late.
+- M3239: muxers place the frames behind a later segment by running time.
+- M3237: `funnel` sends one flush for a seek and drops what it queued before it.
+- M3236: `smpte` keeps the pictures it has queued at new caps and sends the caps in their place.
+- M3235: two fan-ins fed by the same sources no longer pause the source the other one waits for.
+- M3234: fan-ins queue at most 32 pictures for one input, and video goes on beside text that sends nothing for a second.
+- M3233: a fan-in counts a gap when it decides that an input flushed alone.
+- M3232: `audiomixer` mixes by running time and allocates nothing for the distance to a far timestamp.
 - M3231: `vulkanvideodec` sends a gap behind the pictures it holds.
 - M3230: `vulkanvideodec` refuses 10-bit and 4:4:4 H.264.
 - M3229: `d3d12h264dec` keeps pictures in order when a stream jumps back to an H.264 recovery point.
