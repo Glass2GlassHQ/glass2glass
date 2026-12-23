@@ -20,6 +20,8 @@ use alloc::vec::Vec;
 
 use g2g_core::{Tag, TagList};
 
+use crate::replaygain::written_replay_gain;
+
 /// The three bytes an ID3v2 tag opens with.
 pub(crate) const ID3V2_MAGIC: [u8; 3] = *b"ID3";
 /// ID3v2 header: magic, major version, revision, flags, 4 syncsafe size bytes.
@@ -242,6 +244,8 @@ fn frame_size(bytes: &[u8], version: u8) -> usize {
     }
 }
 
+const USER_TEXT_FRAME: &[u8; 4] = b"TXXX";
+
 /// Map one ID3v2 text or picture frame to a [`Tag`], or `None` when the frame
 /// is not one this reads or its text is empty. A frame with a typed [`Tag`] variant becomes
 /// that variant; the rest keep their frame id as the key.
@@ -249,7 +253,7 @@ fn frame_to_tag(id: &[u8], data: &[u8]) -> Option<Tag> {
     if id == b"APIC" {
         return picture_frame_tag(data);
     }
-    if id == b"TXXX" {
+    if id == USER_TEXT_FRAME {
         return user_text_frame_tag(data);
     }
     let text = decode_text(data)?;
@@ -342,8 +346,8 @@ fn tag_frame_id(tag: &Tag) -> Option<&'static [u8; 4]> {
 }
 
 /// Write a complete ID3v2 tag (header plus one frame per writable tag) in
-/// major `version`, 2.3 or 2.4. Tags with no frame id are dropped: an ID3v2 tag
-/// has no verbatim key/value slot to put them in.
+/// major `version`, 2.3 or 2.4. A ReplayGain tag is a `TXXX` frame, as ffmpeg
+/// writes it. Other tags with no frame id are dropped.
 pub(crate) fn write_id3v2(tags: &TagList, version: u8) -> Vec<u8> {
     let mut frames = Vec::new();
     let mut picture_count = 0;
@@ -357,12 +361,15 @@ pub(crate) fn write_id3v2(tags: &TagList, version: u8) -> Vec<u8> {
                 picture_count += 1;
                 (b"APIC", picture)
             }
-            _ => {
-                let Some(id) = tag_frame_id(tag) else {
-                    continue;
-                };
-                (id, encode_text(&tag.value_string(), version))
-            }
+            _ => match (written_replay_gain(tag), tag_frame_id(tag)) {
+                // the description, terminated, then the value
+                (Some((key, value)), _) => (
+                    USER_TEXT_FRAME,
+                    encode_text(&alloc::format!("{key}\0{value}"), version),
+                ),
+                (None, Some(id)) => (id, encode_text(&tag.value_string(), version)),
+                (None, None) => continue,
+            },
         };
         if data.len() > SYNCSAFE_MAX.saturating_sub(frames.len() + ID3V2_FRAME_HEADER_LEN) {
             continue;
@@ -824,8 +831,8 @@ mod tests {
         let written: TagList = [
             Tag::Language("eng".into()),
             Tag::Other {
-                key: "REPLAYGAIN_TRACK_GAIN".into(),
-                value: "-3.2 dB".into(),
+                key: "MOOD".into(),
+                value: "calm".into(),
             },
         ]
         .into_iter()

@@ -1255,6 +1255,13 @@ the file's existing picture blocks, while changing text tags alone preserves the
 `flactag`, `vorbistag`, `id3v2mux` and `apev2mux` write the tags of the stream too,
 under the ones their `tags` property sets.
 
+`mp4mux` writes a ReplayGain tag as a `----` item under `com.apple.iTunes` with the
+key in lowercase, `replaygain_track_gain`, the spelling gst's `qtdemux` reads.
+`id3v2mux` writes it as a `TXXX` frame with the key in uppercase, as ffmpeg does. A
+gain without a unit gets ` dB`, and a value that is no number is not written. The MP4
+demuxers read the item back as `Tag::Other` under the uppercase key, so a remux into
+any container keeps the tag.
+
 ### oggmux
 
 `oggmux` is `g2g-plugins::ogg::OggPageWriter` plus the `OggMuxN` element, the

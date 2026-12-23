@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use alloc::format;
+use alloc::string::String;
+
 use g2g_core::{Tag, TagList};
 
 // the spellings FLAC, Vorbis and APE files use, gst's names differ in case and separator only
@@ -26,7 +29,8 @@ pub(crate) fn is_same_key(key: &str, wanted: &str) -> bool {
             .all(|(have, want)| have.eq_ignore_ascii_case(&want) || (have == b'-' && want == b'_'))
 }
 
-pub(crate) fn is_replay_gain_tag(tag: &Tag) -> bool {
+// the spelling FLAC, Vorbis, APE and ID3 files use for a ReplayGain tag, `None` for any other tag
+pub(crate) fn replay_gain_key(tag: &Tag) -> Option<&'static str> {
     let key = tag.key();
     [
         TRACK_GAIN,
@@ -35,24 +39,49 @@ pub(crate) fn is_replay_gain_tag(tag: &Tag) -> bool {
         ALBUM_PEAK,
         REFERENCE_LEVEL,
     ]
-    .iter()
-    .any(|wanted| is_same_key(&key, wanted))
+    .into_iter()
+    .find(|wanted| is_same_key(&key, wanted))
+}
+
+pub(crate) fn is_replay_gain_tag(tag: &Tag) -> bool {
+    replay_gain_key(tag).is_some()
+}
+
+// the key and text a container writes, `None` for any other tag and for a value that is no number
+pub(crate) fn written_replay_gain(tag: &Tag) -> Option<(&'static str, String)> {
+    let key = replay_gain_key(tag)?;
+    let value = tag.value_string();
+    let value = value.trim();
+    let number = without_unit(value);
+    finite_number(number)?;
+    let is_peak = [TRACK_PEAK, ALBUM_PEAK].contains(&key);
+    let lacks_unit = !is_peak && number.len() == value.len();
+    let text = match lacks_unit {
+        true => format!("{number} {DECIBEL_SUFFIX}"),
+        false => String::from(value),
+    };
+    Some((key, text))
 }
 
 // a gain is written with its unit, `-6.54 dB`, and a peak without
+fn without_unit(value: &str) -> &str {
+    let number_len = value.len().saturating_sub(DECIBEL_SUFFIX.len());
+    match value.split_at_checked(number_len) {
+        Some((number, unit)) if unit.eq_ignore_ascii_case(DECIBEL_SUFFIX) => number.trim_end(),
+        _ => value,
+    }
+}
+
+fn finite_number(text: &str) -> Option<f64> {
+    text.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
 pub(crate) fn tag_number(tags: &TagList, wanted: &str) -> Option<f64> {
     let tag = tags
         .tags()
         .iter()
         .find(|tag| is_same_key(&tag.key(), wanted))?;
-    let value = tag.value_string();
-    let value = value.trim();
-    let number_len = value.len().saturating_sub(DECIBEL_SUFFIX.len());
-    let number = match value.split_at_checked(number_len) {
-        Some((number, unit)) if unit.eq_ignore_ascii_case(DECIBEL_SUFFIX) => number.trim_end(),
-        _ => value,
-    };
-    number.parse::<f64>().ok().filter(|n| n.is_finite())
+    finite_number(without_unit(tag.value_string().trim()))
 }
 
 #[cfg(test)]

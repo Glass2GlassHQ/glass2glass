@@ -15,6 +15,7 @@ use g2g_core::{Chapter, G2gError, Tag, TagList, VideoCodec};
 
 use crate::bereader::{be_u16, be_u32, be_u64};
 use crate::dolbyvision::{DolbyVisionConfig, SupplementalCodec};
+use crate::replaygain::{replay_gain_key, written_replay_gain};
 
 /// Unity 3x3 transform matrix (16.16 / 2.30 fixed point) for `tkhd`/`mvhd`.
 pub(crate) const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000];
@@ -960,13 +961,18 @@ fn be_int(value: &[u8]) -> Option<u64> {
 
 /// A freeform (`----`) item as a [`Tag::Freeform`]: a `mean` full box (the
 /// reverse-DNS namespace, e.g. `com.apple.iTunes`), a `name` full box (the key)
-/// and a UTF-8 `data` box. `None` when any part is missing or not UTF-8.
+/// and a UTF-8 `data` box. A ReplayGain item becomes a [`Tag::Other`] under the
+/// key other containers use. `None` when any part is missing or not UTF-8.
 fn freeform_tag(item: &[u8]) -> Option<Tag> {
     let (namespace, key) = freeform_name(item)?;
-    Some(Tag::Freeform {
+    let tag = Tag::Freeform {
         namespace: String::from(namespace),
         key: String::from(key),
         value: ilst_text(item)?,
+    };
+    Some(match replay_gain_key(&tag) {
+        Some(key) => Tag::from_key_value(key, &tag.value_string()),
+        None => tag,
     })
 }
 
@@ -1025,7 +1031,8 @@ fn itunes_tag(kind: &[u8; 4], value: &str) -> Tag {
 /// `meta` box names the `mdir` handler; a typed tag writes its `©`-prefixed text
 /// atom, a [`Tag::Number`] its integer atom, and a [`Tag::Freeform`] a `----`
 /// item. JPEG and PNG images share one `covr` item. `Tag::Language` (an MP4
-/// track field) and `Tag::Other` (no namespace to write a `----` under) are skipped.
+/// track field) and `Tag::Other` (no namespace to write a `----` under) are
+/// skipped, except a ReplayGain tag, which is a `----` item.
 /// `chapters` are written alongside as a Nero `chpl` list; pass `&[]`
 /// for a per-track `udta`, which has no chapter slot.
 pub(crate) fn udta_with_tags(tags: &TagList, chapters: &[Chapter]) -> Option<Vec<u8>> {
@@ -1129,6 +1136,8 @@ fn chpl_title(title: &str) -> &str {
 /// atom (`track-number` + `track-count`) collapse into the one atom that carries
 /// both, written where the first of them appears.
 fn ilst_items(tags: &TagList) -> Vec<u8> {
+    // rsgain writes this namespace, and gst's qtdemux reads it with the names in lowercase
+    const REPLAY_GAIN_NAMESPACE: &str = "com.apple.iTunes";
     let number_of = |wanted: &str| {
         tags.tags().iter().find_map(|t| match t {
             Tag::Number { key, value } if key == wanted => Some(*value),
@@ -1145,6 +1154,11 @@ fn ilst_items(tags: &TagList) -> Vec<u8> {
     let mut out = Vec::new();
     let mut pairs_written: Vec<&[u8; 4]> = Vec::new();
     for t in tags.tags() {
+        if let Some((key, value)) = written_replay_gain(t) {
+            let name = key.to_ascii_lowercase();
+            out.extend_from_slice(&freeform_item(REPLAY_GAIN_NAMESPACE, &name, &value));
+            continue;
+        }
         match t {
             Tag::Image { .. } => {
                 if let Some(mut pictures) = cover_art.next() {
