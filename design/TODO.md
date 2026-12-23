@@ -67,6 +67,8 @@ The design is [gamestream.md](gamestream.md).
   macOS device paths). Get the device-tagged `Hardware` rows into CI by wiring a
   runner that has the hardware: a `Hardware` row can only come from a run on the
   device, so a runner without a GPU or a camera will never produce one.
+- `m681_mcp` does not compile with `tooling-json,multi-thread` alone, since `base64` comes
+  only with features such as `mcp`.
 
 ## Release binaries
 
@@ -208,6 +210,7 @@ libraries installed.
 
 - Run `CudaKmsSink` from a bare VT with DRM master and verify the in-tree
   `// VERIFY:` points.
+- `WgpuToCuda::new` leaks the exported Vulkan image when the CUDA import fails.
 
 ## Heterogeneous devices
 
