@@ -79,7 +79,12 @@ const KNOWN: &[Known<Scenario>] = &[
     known("adpcmenc", Scenario::CapsChange, Every, NewBug),
     known("adpcmenc", Scenario::SegmentBack, Every, NewBug),
     known("adpcmenc", Scenario::Gap, Every, NewBug),
-    known("aiffmux", Scenario::CapsChange, Every, NewBug),
+    known(
+        "aiffmux",
+        Scenario::CapsChange,
+        Every,
+        Deliberate(RefusesNewCaps),
+    ),
     known(
         "aiffmux",
         Scenario::FlushingSeek,
@@ -160,7 +165,12 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known("avenc_aac", Scenario::Gap, Every, NewBug),
     known("avenc_aac", Scenario::LoweredSegment, Every, NewBug),
-    known("avimux", Scenario::CapsChange, Every, NewBug),
+    known(
+        "avimux",
+        Scenario::CapsChange,
+        Every,
+        Deliberate(RefusesNewCaps),
+    ),
     known(
         "avimux",
         Scenario::FlushingSeek,

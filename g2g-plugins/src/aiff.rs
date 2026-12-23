@@ -41,6 +41,7 @@ use crate::audiocontainer::{
     STREAMING_SIZE,
 };
 use crate::bereader::{be_u16, be_u32};
+use crate::mux::refused_input_because;
 use crate::pcmendian::PcmWire;
 use crate::riff::read_fourcc;
 
@@ -522,6 +523,13 @@ impl AsyncElement for AiffMux {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        if self.inner.holds_samples_of_other_caps(absolute_caps) {
+            return Err(refused_input_because(
+                g2g_core::log::short_type_name::<Self>(),
+                absolute_caps,
+                "an AIFF file has one format, channel count and rate",
+            ));
+        }
         self.inner.configure(absolute_caps, &AIFF_CONTAINER)
     }
 

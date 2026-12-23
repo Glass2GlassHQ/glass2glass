@@ -483,7 +483,6 @@ pub(crate) fn vorbis_headers(headers: &[Vec<u8>]) -> Option<VorbisHeaders<'_>> {
 }
 
 // demuxers leave channels or rate as any until parsed, and filling one in is no change
-#[cfg(feature = "std")]
 pub(crate) fn audio_layout_changed(old: AudioTrackParams, new: AudioTrackParams) -> bool {
     let channels_changed =
         ![old.channels, new.channels].contains(&ANY_CHANNELS) && old.channels != new.channels;

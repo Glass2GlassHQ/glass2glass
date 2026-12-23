@@ -34,7 +34,10 @@ use g2g_core::{
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 
 use crate::avi::{AviWriteStream, AviWriter};
-use crate::mux::{audio_track_params, refused_input, refused_input_because};
+use crate::mux::{
+    audio_layout_changed, audio_track_params, refused_input, refused_input_because,
+    AudioTrackParams,
+};
 use g2g_core::log::short_type_name;
 
 fn output_caps() -> Caps {
@@ -88,6 +91,52 @@ fn with_audio_params(
         channels: params.channels,
         sample_rate: params.sample_rate,
     })
+}
+
+// whether one `strf` describes both
+fn share_stream_format(written: &AviWriteStream, next: &AviWriteStream) -> bool {
+    match (written, next) {
+        (
+            AviWriteStream::Video {
+                codec,
+                width,
+                height,
+            },
+            AviWriteStream::Video {
+                codec: next_codec,
+                width: next_width,
+                height: next_height,
+            },
+        ) => {
+            let resized = (width, height) != (next_width, next_height)
+                && ![*next_width, *next_height].contains(&GEOMETRY_UNKNOWN);
+            // h.264 samples carry their parameter sets in band
+            codec == next_codec && (!resized || *codec == VideoCodec::H264)
+        }
+        (
+            AviWriteStream::Audio {
+                format,
+                channels,
+                sample_rate,
+            },
+            AviWriteStream::Audio {
+                format: next_format,
+                channels: next_channels,
+                sample_rate: next_sample_rate,
+            },
+        ) => {
+            let written_layout = AudioTrackParams {
+                channels: *channels,
+                sample_rate: *sample_rate,
+            };
+            let next_layout = AudioTrackParams {
+                channels: *next_channels,
+                sample_rate: *next_sample_rate,
+            };
+            format == next_format && !audio_layout_changed(written_layout, next_layout)
+        }
+        _ => false,
+    }
 }
 
 /// The stream an input pad's caps describe, or `None` for a media type AVI
@@ -231,7 +280,19 @@ impl AsyncElement for AviMux {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.stream = Some(write_stream_for(absolute_caps).ok_or(G2gError::CapsMismatch)?);
+        let stream = write_stream_for(absolute_caps).ok_or(G2gError::CapsMismatch)?;
+        match &self.stream {
+            Some(written) if self.writer.is_some() => {
+                if !share_stream_format(written, &stream) {
+                    return Err(refused_input_because(
+                        short_type_name::<Self>(),
+                        absolute_caps,
+                        "an AVI stream keeps the caps of its first frame",
+                    ));
+                }
+            }
+            _ => self.stream = Some(stream),
+        }
         Ok(ConfigureOutcome::Accepted)
     }
 

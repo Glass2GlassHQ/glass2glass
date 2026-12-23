@@ -297,7 +297,9 @@ Uncompressed audio files sit next to WAVE. `ByteStreamEncoding::Aiff` is EA IFF
 chunk, and `ByteStreamEncoding::Au` is the Sun / NeXT `.snd` header. Both carry
 multi-byte PCM big-endian. `aiffparse` and `auparse` swap to the little-endian
 `AudioFormat` the rest of the graph uses, and `aiffmux` and `avmux_au` swap
-back. The parsers time each buffer by the samples ahead of it in the file. `typefind` and `filesrc` type them by magic or extension: `aiff`, `aif`,
+back. The parsers time each buffer by the samples ahead of it in the file. `aiffmux` refuses
+a new format, channel count or rate once it has samples, since the file has one header,
+and `avimux` with one input does the same. `typefind` and `filesrc` type them by magic or extension: `aiff`, `aif`,
 `aifc`, `au`, `snd`.
 
 ## MPEG-TS

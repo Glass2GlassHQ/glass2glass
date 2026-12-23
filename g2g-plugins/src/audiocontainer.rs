@@ -206,6 +206,21 @@ impl PcmMux {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    // the samples held until `Eos` share one header, which has one format, channel count and rate
+    pub(crate) fn holds_samples_of_other_caps(&self, caps: &Caps) -> bool {
+        let Caps::Audio {
+            format,
+            channels,
+            sample_rate,
+            ..
+        } = caps
+        else {
+            return false;
+        };
+        !self.pending.is_empty()
+            && self.input != Some((*format, u16::from(*channels), *sample_rate))
+    }
+
     pub(crate) fn intercept(upstream: &Caps, container: &PcmContainer) -> Result<Caps, G2gError> {
         match upstream {
             Caps::Audio { format, .. } if (container.supported)(*format) => Ok(upstream.clone()),
