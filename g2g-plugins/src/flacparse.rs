@@ -242,6 +242,30 @@ impl FlacParse {
         Ok(())
     }
 
+    // false while the header is still arriving
+    async fn take_header(&mut self, out: &mut dyn OutputSink) -> Result<bool, G2gError> {
+        let Some(header_len) = complete_header_len(&self.buf, &mut self.header_scanned_to)? else {
+            return Ok(false);
+        };
+        let caps_before = self.info.map(|_| self.flac_caps());
+        self.info = Some(parse_streaminfo(&self.buf[..header_len]).ok_or(G2gError::CapsMismatch)?);
+        let caps = self.flac_caps();
+        if caps_before.as_ref() != Some(&caps) {
+            out.push(PipelinePacket::CapsChanged(caps)).await?;
+        }
+        let tags = header_tags(&self.buf[..header_len])?;
+        if tags != self.tags {
+            self.tags = tags;
+            if let Some(tags) = announced(self.tags.clone(), TagScope::Stream, self.bus.as_ref()) {
+                out.push(tags).await?;
+            }
+        }
+        let header: Vec<u8> = self.buf.drain(..header_len).collect();
+        self.headers_sent += 1;
+        self.emit(header, out).await?;
+        Ok(true)
+    }
+
     /// Consume as much of `buf` as is settled: the header once its last
     /// metadata block is complete, then every frame whose end (the next
     /// validated sync) has arrived.
@@ -251,35 +275,20 @@ impl FlacParse {
         if !skipped.payload_reached {
             return Ok(());
         }
-        // A chained Ogg link or a re-read after a flush re-sends the header in-band.
-        while self.headers_sent == 0 || self.buf.starts_with(b"fLaC") {
-            let Some(header_len) = complete_header_len(&self.buf, &mut self.header_scanned_to)?
-            else {
-                return Ok(()); // header still arriving
-            };
-            let caps_before = self.info.map(|_| self.flac_caps());
-            self.info =
-                Some(parse_streaminfo(&self.buf[..header_len]).ok_or(G2gError::CapsMismatch)?);
-            let caps = self.flac_caps();
-            if caps_before.as_ref() != Some(&caps) {
-                out.push(PipelinePacket::CapsChanged(caps)).await?;
-            }
-            let tags = header_tags(&self.buf[..header_len])?;
-            if tags != self.tags {
-                self.tags = tags;
-                if let Some(tags) =
-                    announced(self.tags.clone(), TagScope::Stream, self.bus.as_ref())
-                {
-                    out.push(tags).await?;
-                }
-            }
-            let header: Vec<u8> = self.buf.drain(..header_len).collect();
-            self.headers_sent += 1;
-            self.emit(header, out).await?;
+        if self.headers_sent == 0 && !self.take_header(out).await? {
+            return Ok(());
         }
         // Frames: buf starts at the current frame's sync; emit each frame whose
         // end (the next validated sync) is in the buffer.
         loop {
+            // A chained Ogg link or a re-read after a flush re-sends the header in-band,
+            // and ffmpeg's FLV muxer writes it again behind the last frame.
+            if self.buf.starts_with(FLAC_MARKER) {
+                if !self.take_header(out).await? {
+                    return Ok(());
+                }
+                continue;
+            }
             if parse_frame_header(&self.buf).is_none() {
                 // Not at a frame start: a header still arriving waits, junk is skipped.
                 if self.buf.len() < MAX_FRAME_HEADER_LEN {
@@ -512,7 +521,7 @@ fn next_sync_candidate(data: &[u8]) -> usize {
 }
 
 enum FrameEnd {
-    // the next validated sync follows in number or closes a frame whose CRC-16 passes
+    // the next validated sync follows in number or closes a frame whose CRC-16 passes, or a stream header follows
     Next(usize),
     // the frame after next follows, past a successor whose header is corrupt
     SuccessorLost(usize),
@@ -527,6 +536,9 @@ fn frame_end(data: &[u8]) -> Option<FrameEnd> {
     let mut at = 1;
     while at + 1 < data.len() {
         let sync = data[at] == 0xFF && data[at + 1] & 0xFC == 0xF8;
+        if crc_before == 0 && data[at..].starts_with(FLAC_MARKER) {
+            return Some(FrameEnd::Next(at));
+        }
         match sync.then(|| parse_frame_header(&data[at..])) {
             Some(Some(next)) if next.number == next_number || crc_before == 0 => {
                 return Some(FrameEnd::Next(at));
@@ -768,6 +780,15 @@ mod tests {
             stream.extend(constant_frame(number));
         }
         assert_eq!(frame_numbers(&stream), [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_header_behind_a_frame_ends_it() {
+        let frames = [0, 1, 2].map(constant_frame).concat();
+        let stream = [header(), frames, header()].concat();
+        assert_eq!(frame_numbers(&stream), [0, 1, 2]);
+        let next_stream = [stream, constant_frame(0)].concat();
+        assert_eq!(frame_numbers(&next_stream), [0, 1, 2, 0]);
     }
 
     #[test]
