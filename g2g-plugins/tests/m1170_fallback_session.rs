@@ -22,7 +22,7 @@
 use core::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use g2g_core::fanout::{MultiOutputSink, MultiOutputSource};
 use g2g_core::frame::{Frame, FrameTiming};
@@ -33,6 +33,7 @@ use g2g_core::{
     PushOutcome, Rate, VideoCodec,
 };
 use g2g_plugins::fallbacksrc::{RestartFanoutSrc, RETRY_DELAY};
+use tokio::time::Instant;
 
 type DynSession = Box<dyn g2g_core::fanout::DynMultiOutputSource>;
 
@@ -289,7 +290,7 @@ async fn the_wrapper_answers_the_sessions_resolved_caps() {
 /// Every life restarts at PTS 0, and one shared offset moves both ports onto the
 /// running timeline: each port's own stream rises, and both are moved by the same
 /// amount, so the tracks keep the alignment they had.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn both_ports_share_one_timeline_across_restarts() {
     let (rebuild, rebuilds) = counting_rebuild(session);
     let mut wrapper = RestartFanoutSrc::new(
@@ -338,7 +339,7 @@ async fn both_ports_share_one_timeline_across_restarts() {
 
 /// A session that delivers nothing for `restart-timeout` is rebuilt, the stall
 /// rule of M1163 over a multi-port life.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_stalled_session_is_rebuilt() {
     let (rebuild, rebuilds) = counting_rebuild(hanging_session);
     let mut wrapper = RestartFanoutSrc::new(
@@ -363,7 +364,7 @@ async fn a_stalled_session_is_rebuilt() {
 /// Once the retry budget is spent the wrapper stops rebuilding and ends its
 /// stream, which is what hands every switch to its fallback for good. The
 /// terminal EOS reaches every port, so no branch is stranded.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_spent_retry_budget_ends_every_port() {
     let failures = Arc::new(AtomicUsize::new(0));
     let seen = failures.clone();

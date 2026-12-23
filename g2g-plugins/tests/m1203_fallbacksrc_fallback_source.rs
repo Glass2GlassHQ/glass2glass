@@ -9,7 +9,7 @@ use core::pin::Pin;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use g2g_core::error::HardwareError;
 use g2g_core::runtime::{
@@ -44,13 +44,15 @@ const STILL_WIDTH: u32 = 24;
 const STILL_HEIGHT: u32 = 24;
 
 const FRAMERATE: u32 = 30;
+const FRAME_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / FRAMERATE as u64);
 const BYTES_PER_PIXEL: usize = 4;
 
 const FRAMES_PER_LIFE: u64 = 3;
 
 const SHORT_TIMEOUT_NS: u64 = 50_000_000;
 
-const SETTLE: Duration = Duration::from_millis(500);
+// real time a run may take, since its paused clock runs ahead of a slow machine
+const DEADLINE: Duration = Duration::from_secs(60);
 
 const GENEROUS_RETRY_NS: u64 = 60_000_000_000;
 
@@ -141,16 +143,28 @@ struct Delivered {
     other: u64,
 }
 
-// cancelled rather than awaited, since a fallback may never end
-async fn run_for(registry: &Registry, line: &str, channel: &str, duration: Duration) -> Delivered {
+// runs until `is_over` holds for what the sink received and how long the run has lasted on the
+// paused clock `fallbacksrc` counts its retries on, then cancels, since a fallback may never end
+async fn run_until(
+    registry: &Registry,
+    line: &str,
+    channel: &str,
+    is_over: impl Fn(&Delivered, Duration) -> bool,
+) -> Delivered {
     let pull = register_appsink_pull(channel);
     let graph = parse_launch(registry, line).unwrap_or_else(|e| panic!("{line}: {e}"));
     let main_bytes = frame_bytes(MAIN_WIDTH, MAIN_HEIGHT);
     let fallback_bytes = frame_bytes(FALLBACK_WIDTH, FALLBACK_HEIGHT);
     let dummy_bytes = dummy_frame_bytes();
     let mut delivered = Delivered::default();
+    let deadline = Instant::now() + DEADLINE;
+    let started = tokio::time::Instant::now();
     let drain = async {
-        while let Some(frame) = pull.pull().await {
+        while !is_over(&delivered, started.elapsed()) {
+            assert!(Instant::now() < deadline, "{line}: {delivered:?}");
+            let frame = pull.pull().await.expect("the run goes on");
+            // an unpaced source never leaves the runtime idle, which is when a paused clock moves on
+            tokio::time::advance(FRAME_INTERVAL).await;
             let bytes = frame
                 .domain
                 .as_system_slice()
@@ -164,10 +178,10 @@ async fn run_for(registry: &Registry, line: &str, channel: &str, duration: Durat
             }
         }
     };
-    let _ = tokio::time::timeout(duration, async {
-        tokio::join!(run_graph(graph, &ZeroClock, 4), drain)
-    })
-    .await;
+    tokio::select! {
+        stats = run_graph(graph, &ZeroClock, 4) => panic!("{line} ended: {stats:?}"),
+        () = drain => {}
+    }
     delivered
 }
 
@@ -184,12 +198,15 @@ fn every_source_here_has_its_own_frame_size() {
     assert_eq!(sizes.len(), count, "the tests here count frames by size");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_registered_fallback_takes_over_when_the_main_ends() {
     let (registry, calls) = registry_with(main_source, Some(endless_fallback_source));
     let channel = "m1203_takes_over";
     let line = format!("fallbacksrc timeout={SHORT_TIMEOUT_NS} ! appsink channel={channel}");
-    let delivered = run_for(&registry, &line, channel, RETRY_DELAY + SETTLE).await;
+    let delivered = run_until(&registry, &line, channel, |delivered, elapsed| {
+        delivered.fallback_source > 0 && elapsed > RETRY_DELAY * 2
+    })
+    .await;
 
     assert_eq!(
         delivered.main, FRAMES_PER_LIFE,
@@ -235,14 +252,17 @@ fn failing_source() -> DynSource {
     Box::new(FailingSrc)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn restart_on_eos_rebuilds_the_registered_fallback() {
     let (registry, calls) = registry_with(failing_source, Some(ending_fallback_source));
     let channel = "m1203_restart_on_eos";
     let line = format!(
         "fallbacksrc timeout={SHORT_TIMEOUT_NS} restart-on-eos=true retry-timeout={GENEROUS_RETRY_NS} ! appsink channel={channel}"
     );
-    let delivered = run_for(&registry, &line, channel, RETRY_DELAY * 2 + SETTLE).await;
+    let delivered = run_until(&registry, &line, channel, |delivered, _| {
+        calls.load(Ordering::SeqCst) >= 3 && delivered.fallback_source > FRAMES_PER_LIFE
+    })
+    .await;
 
     let builds = calls.load(Ordering::SeqCst);
     assert!(
@@ -272,7 +292,7 @@ async fn still(tag: &str) -> PathBuf {
     path
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_fallback_uri_wins_over_the_registered_fallback() {
     let still = still("fallback_uri_wins.pnm").await;
     let (registry, calls) = registry_with(failing_source, Some(endless_fallback_source));
@@ -281,7 +301,10 @@ async fn a_fallback_uri_wins_over_the_registered_fallback() {
         "fallbacksrc timeout={SHORT_TIMEOUT_NS} fallback-uri=file://{} restart-on-eos=true retry-timeout={GENEROUS_RETRY_NS} ! appsink channel={channel}",
         still.display()
     );
-    let delivered = run_for(&registry, &line, channel, RETRY_DELAY * 2 + SETTLE).await;
+    let delivered = run_until(&registry, &line, channel, |delivered, elapsed| {
+        delivered.other > 0 && elapsed > RETRY_DELAY * 2
+    })
+    .await;
     std::fs::remove_file(&still).ok();
 
     assert_eq!(
@@ -296,12 +319,15 @@ async fn a_fallback_uri_wins_over_the_registered_fallback() {
     assert_eq!(delivered.fallback_source, 0, "{delivered:?}");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn with_neither_the_dummy_generator_is_the_fallback() {
     let (registry, _) = registry_with(main_source, None);
     let channel = "m1203_dummy";
     let line = format!("fallbacksrc timeout={SHORT_TIMEOUT_NS} ! appsink channel={channel}");
-    let delivered = run_for(&registry, &line, channel, RETRY_DELAY + SETTLE).await;
+    let delivered = run_until(&registry, &line, channel, |delivered, elapsed| {
+        delivered.dummy > 0 && elapsed > RETRY_DELAY * 2
+    })
+    .await;
 
     assert_eq!(delivered.main, FRAMES_PER_LIFE, "{delivered:?}");
     assert!(

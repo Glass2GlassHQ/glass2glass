@@ -25,7 +25,7 @@ use core::pin::Pin;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use g2g_core::frame::Frame;
 use g2g_core::runtime::{
@@ -36,6 +36,7 @@ use g2g_plugins::fallbacksrc::{RestartSrc, RETRY_DELAY};
 use g2g_plugins::filesrc::FileSrc;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::videotestsrc::VideoTestSrc;
+use tokio::time::Instant;
 
 type DynSource = Box<dyn g2g_core::runtime::DynSourceLoop>;
 
@@ -148,7 +149,7 @@ async fn lit_pixels_after(restart_props: &str, duration: Duration) -> usize {
     lit_pixels(&bytes)
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn restart_on_eos_replays_the_main_uri() {
     let one_pass = smpte_pass_pixels().await;
     // Lives start at 0 and then one retry delay apart: three delays fit three
@@ -160,7 +161,7 @@ async fn restart_on_eos_replays_the_main_uri() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn default_policy_plays_the_main_uri_once() {
     let one_pass = smpte_pass_pixels().await;
     let lit = lit_pixels_after("", RETRY_DELAY * 2 + SETTLE).await;
@@ -249,7 +250,7 @@ async fn configured(mut wrapper: RestartSrc) -> RestartSrc {
     wrapper
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timeline_never_goes_backwards_across_restarts() {
     let (rebuild, rebuilds) = counting_rebuild(generated_source);
     let policy = RestartPolicy {
@@ -288,7 +289,7 @@ fn missing_file_source(caps: Caps) -> DynSource {
     Box::new(FileSrc::new(temp_path("missing.bin"), caps))
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn retry_budget_ends_the_stream_after_repeated_failure() {
     let caps = futures_lite_block_on(generated_source().intercept_caps()).expect("test caps");
     let rebuild_caps = caps.clone();
@@ -359,7 +360,7 @@ impl SourceLoop for StallSrc {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn stalled_source_is_rebuilt_after_restart_timeout() {
     let (rebuild, rebuilds) = counting_rebuild(|| Box::new(StallSrc) as DynSource);
     let policy = RestartPolicy {
@@ -390,7 +391,7 @@ async fn stalled_source_is_rebuilt_after_restart_timeout() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn zero_restart_timeout_disables_the_stall_check() {
     let (rebuild, rebuilds) = counting_rebuild(|| Box::new(StallSrc) as DynSource);
     let policy = RestartPolicy {

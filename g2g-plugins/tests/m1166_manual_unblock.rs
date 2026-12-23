@@ -148,7 +148,7 @@ fn held(handle: &UnblockHandle, restart_on_eos: bool, bus: Option<&BusHandle>) -
     wrapper
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_held_life_delivers_nothing_until_it_is_unblocked() {
     let handle = UnblockHandle::new();
     let (bus, posts) = Bus::new(BUS_CAPACITY);
@@ -185,7 +185,7 @@ async fn a_held_life_delivers_nothing_until_it_is_unblocked() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn every_restarted_life_waits_for_its_own_release() {
     let handle = UnblockHandle::new();
     let mut wrapper = configured(held(&handle, true, None)).await;
@@ -215,7 +215,7 @@ async fn every_restarted_life_waits_for_its_own_release() {
     assert_eq!(handle.released_count(), 2, "one release per life");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn without_a_handle_the_first_life_delivers_at_once() {
     let mut wrapper = configured(RestartSrc::new(
         generated_source(),

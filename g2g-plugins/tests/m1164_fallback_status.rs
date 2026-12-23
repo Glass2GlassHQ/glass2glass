@@ -185,7 +185,7 @@ impl OutputSink for Discard {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn repeated_failure_reports_each_retry_then_stops() {
     let caps = block_on(generated_source().intercept_caps()).expect("test caps");
     let rebuild_caps = caps.clone();
@@ -233,7 +233,7 @@ async fn repeated_failure_reports_each_retry_then_stops() {
     assert_eq!(restarts(&bus), expected);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn clean_end_of_stream_stops_without_a_reason() {
     let policy = RestartPolicy {
         restart_on_eos: false,
@@ -309,7 +309,7 @@ impl SourceLoop for StallSrc {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_stall_reports_timeout_not_error() {
     let policy = RestartPolicy {
         restart_on_eos: false,
@@ -351,7 +351,7 @@ async fn a_stall_reports_timeout_not_error() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_graph_runner_hands_a_source_its_bus() {
     let policy = RestartPolicy {
         restart_on_eos: false,
@@ -459,7 +459,7 @@ async fn a_line_colliding_with_a_generated_source_name_is_rejected() {
     std::fs::remove_file(&main).ok();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_two_expanded_sources_report_their_roles() {
     let main = still("roles_main.pnm", "smpte").await;
     let fallback = still("roles_fallback.pnm", "black").await;
