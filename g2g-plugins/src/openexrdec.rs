@@ -140,6 +140,9 @@ fn exr_length(data: &[u8]) -> Result<Option<usize>, G2gError> {
         Err(_) if received.is_used_up && data.len() < MAX_HEADER_BYTES => return Ok(None),
         Err(error) => return Err(unreadable(error)),
     };
+    if meta.headers.is_empty() {
+        return Err(unreadable("the file has no picture"));
+    }
     let is_multipart = meta.requirements.is_multilayer();
     let offsets = &data[received.bytes.position() as usize..];
     let mut end = 0;
@@ -388,7 +391,7 @@ impl AsyncElement for OpenExrDec {
                     let bytes = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
-                    for file in self.assembler.push(bytes, exr_length)? {
+                    for file in self.assembler.push(bytes, exr_length, &[&EXR_MAGIC])? {
                         self.push_picture(&file, frame.timing, out).await?;
                     }
                 }
@@ -397,7 +400,7 @@ impl AsyncElement for OpenExrDec {
                     self.assembler.reset();
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Eos => self.assembler.finish()?,
+                PipelinePacket::Eos => self.assembler.finish(&[&EXR_MAGIC])?,
                 other => {
                     out.push(other).await?;
                 }

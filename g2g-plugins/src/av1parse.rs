@@ -44,8 +44,9 @@ use alloc::vec::Vec;
 use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_period_ns};
 
 use g2g_core::frame::Frame;
+use g2g_core::log::{short_type_name, Target};
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata,
+    g2g_warn, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata,
     FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate, Segment,
     VideoCodec,
 };
@@ -288,7 +289,7 @@ impl AsyncElement for Av1Parse {
                         .is_some_and(|last| lowers_start(&last, &seg))
                     {
                         // the held temporal unit is timed by the segment before this one
-                        let held = self.framer.units.finish().unwrap_or_default().pop();
+                        let held = self.framer.finish().unwrap_or_default();
                         if let Some((temporal_unit, timing)) = held {
                             self.emit_temporal_unit(temporal_unit, timing, out).await?;
                         }
@@ -300,7 +301,7 @@ impl AsyncElement for Av1Parse {
                     if let Some(annexb) = &self.annexb {
                         annexb.finish()?;
                     }
-                    if let Some((temporal_unit, timing)) = self.framer.units.finish()?.pop() {
+                    if let Some((temporal_unit, timing)) = self.framer.finish()? {
                         self.emit_temporal_unit(temporal_unit, timing, out).await?;
                     }
                 }
@@ -801,7 +802,14 @@ impl AnnexBFramer {
         self.pending.extend_from_slice(bytes);
         let mut consumed = 0;
         let mut temporal_units = Vec::new();
-        while let Some((obus, len)) = annexb_temporal_unit(&self.pending[consumed..])? {
+        loop {
+            let (obus, len) = match annexb_temporal_unit(&self.pending[consumed..]) {
+                Ok(Some(temporal_unit)) => temporal_unit,
+                Ok(None) => break,
+                Err(error) if temporal_units.is_empty() => return Err(error),
+                // the broken unit stays pending, so the next push or `finish` fails
+                Err(_) => break,
+            };
             // a unit that completes here ends in this buffer, so the next one starts in it
             temporal_units.push((obus, core::mem::replace(&mut self.head_timing, timing)));
             consumed += len;
@@ -882,12 +890,18 @@ impl TemporalUnitFramer {
         self.started = true;
         let boundary = self.units.bytes.len();
         self.units.bytes.extend_from_slice(bytes);
-        while let Some(obu) = delimited_obu_at(&self.units.bytes, self.units.walked)? {
-            if obu.obu_type == OBU_TEMPORAL_DELIMITER {
-                self.units.starts.push((obu.start, timing));
+        let broken = loop {
+            match delimited_obu_at(&self.units.bytes, self.units.walked) {
+                Ok(Some(obu)) => {
+                    if obu.obu_type == OBU_TEMPORAL_DELIMITER {
+                        self.units.starts.push((obu.start, timing));
+                    }
+                    self.units.walked = obu.end;
+                }
+                Ok(None) => break None,
+                Err(error) => break Some(error),
             }
-            self.units.walked = obu.end;
-        }
+        };
         let opened_a_unit = self
             .units
             .starts
@@ -906,16 +920,39 @@ impl TemporalUnitFramer {
         let aligned = !self.input_splits_temporal_units
             && self.aligned_runs >= TEMPORAL_UNIT_ALIGNED_CONFIRMATIONS
             && self.units.walked == self.units.bytes.len();
-        let complete_through = if aligned {
-            self.units.bytes.len()
+        // OBUs behind the delimiter are the unit that the broken bytes cut off
+        let last_unit = &self.units.bytes[self.units.last_start()..self.units.walked];
+        let has_picture_obus = obu_ranges(last_unit).is_some_and(|obus| obus.len() > 1);
+        let complete_through = if aligned || (broken.is_some() && has_picture_obus) {
+            self.units.walked
         } else {
             self.units.last_start()
         };
         let temporal_units = self.units.split_off(complete_through);
+        match broken {
+            // the broken bytes stay pending, so the next push fails
+            Some(_) if !temporal_units.is_empty() => return Ok(temporal_units),
+            Some(error) => return Err(error),
+            None => {}
+        }
         if self.units.bytes.len() > MAX_TEMPORAL_UNIT_BYTES {
             return Err(G2gError::CapsMismatch);
         }
         Ok(temporal_units)
+    }
+
+    fn finish(&mut self) -> Result<Option<TimedTemporalUnit>, G2gError> {
+        let tail = &self.units.bytes[self.units.walked..];
+        // gst's av1parse ends such a stream without an error too
+        if delimited_obu_at(tail, 0).is_err() {
+            g2g_warn!(
+                Target::category(short_type_name::<Av1Parse>()),
+                "dropping {} bytes behind the last OBU",
+                tail.len()
+            );
+            self.units.bytes.truncate(self.units.walked);
+        }
+        Ok(self.units.finish()?.pop())
     }
 }
 
@@ -2040,6 +2077,40 @@ mod tests {
 
         push_each(&mut parse, &units, &mut sink).await;
         assert_eq!(data_payloads(&sink), units);
+    }
+
+    #[tokio::test]
+    async fn bytes_that_are_no_obu_do_not_lose_the_units_before_them() {
+        let units = delimited_units(4);
+        let zeros = [0u8; 2];
+        let stream = [units.concat(), zeros.to_vec()].concat();
+        // the zeros behind the units, and in a buffer of their own
+        for buffers in [vec![stream], vec![units.concat(), zeros.to_vec()]] {
+            let mut parse = Av1Parse::reframing();
+            parse.configure_pipeline(&av1_caps()).unwrap();
+            let mut sink = CollectSink::default();
+            for buffer in buffers {
+                let packet = PipelinePacket::DataFrame(frame_with_bytes(0, buffer));
+                parse.process(packet, &mut sink).await.unwrap();
+            }
+            parse.process(PipelinePacket::Eos, &mut sink).await.unwrap();
+            assert_eq!(data_payloads(&sink), units);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_broken_annexb_unit_does_not_lose_the_units_before_it() {
+        // a temporal unit of 3 bytes holding a frame unit of 2 whose one OBU claims 2
+        let overrun = [3, 2, 2, OBU_TEMPORAL_DELIMITER << 3];
+        let stream = [ANNEXB_FIXTURE, &overrun].concat();
+        let mut parse = Av1Parse::reframing();
+        parse.configure_pipeline(&av1_caps()).unwrap();
+        let mut sink = CollectSink::default();
+        let packet = PipelinePacket::DataFrame(frame_with_bytes(0, stream));
+        parse.process(packet, &mut sink).await.unwrap();
+        assert_eq!(data_payloads(&sink).concat(), OBU_FIXTURE);
+        let end = parse.process(PipelinePacket::Eos, &mut sink).await;
+        assert_eq!(end, Err(G2gError::CapsMismatch));
     }
 
     #[tokio::test]

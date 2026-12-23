@@ -149,8 +149,12 @@ impl VobSubDec {
         if let Some(palette) = cfg.palette {
             self.palette = palette;
         }
-        Some(match cfg.size {
-            Some((w, h)) if w > 0 && h > 0 && (w, h) != (self.width, self.height) => {
+        let allowed = 1..=crate::vobsub::MAX_CUE_DIM;
+        let size = cfg
+            .size
+            .filter(|(w, h)| allowed.contains(w) && allowed.contains(h));
+        Some(match size {
+            Some((w, h)) if (w, h) != (self.width, self.height) => {
                 self.width = w;
                 self.height = h;
                 true
@@ -478,6 +482,23 @@ mod tests {
             dec.process(p, &mut sink).await.unwrap();
         }
         sink.packets
+    }
+
+    #[tokio::test]
+    async fn a_size_past_the_largest_cue_is_ignored() {
+        for size in ["4294967295x4294967295", "65535x65535", "4097x16"] {
+            let mut dec = VobSubDec::new().with_size(32, 16);
+            dec.configure_pipeline(&VobSubDec::input_caps()).unwrap();
+            let idx = alloc::format!("size: {size}\n");
+            let packets = vec![frame(idx.as_bytes(), 0), frame(&spu(0, 0, 8, 4, 10), 0)];
+            let canvases = run(&mut dec, packets).await;
+            let canvases = canvases.iter().filter_map(|packet| match packet {
+                PipelinePacket::DataFrame(frame) => frame.domain.as_system_slice(),
+                _ => None,
+            });
+            let lengths: Vec<usize> = canvases.map(<[u8]>::len).collect();
+            assert_eq!(lengths, [32 * 16 * 4; 3], "{size}");
+        }
     }
 
     #[tokio::test]

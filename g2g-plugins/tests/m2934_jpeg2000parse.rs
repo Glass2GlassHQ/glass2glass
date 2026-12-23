@@ -202,3 +202,17 @@ fn both_forms_are_sniffed() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_marker_without_a_segment_is_passed_over() {
+    const RESERVED_MARKER: &[u8] = &[0xFF, 0x30];
+    const START_OF_TILE_PART: &[u8] = &[0xFF, 0x90];
+    let tile_part = YUV420
+        .windows(START_OF_TILE_PART.len())
+        .position(|bytes| bytes == START_OF_TILE_PART)
+        .unwrap();
+    let (header, tile_parts) = YUV420.split_at(tile_part);
+    let stream = [header, RESERVED_MARKER, tile_parts].concat();
+    let (_, sink) = parse(&stream, stream.len()).await;
+    assert_eq!(sink.images, [stream]);
+}

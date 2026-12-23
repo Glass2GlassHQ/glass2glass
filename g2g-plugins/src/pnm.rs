@@ -50,6 +50,8 @@ enum PnmKind {
     P6,
 }
 
+const SIGNATURES: [&[u8]; 6] = [b"P1", b"P2", b"P3", b"P4", b"P5", b"P6"];
+
 impl PnmKind {
     fn from_magic(b: u8) -> Option<Self> {
         match b {
@@ -90,16 +92,81 @@ struct PnmHeader {
     raster: usize,
 }
 
-/// Length of the complete image at the start of `data`, or `None` when more
-/// bytes are needed. The header is attacker-controlled, so every count is
-/// checked before it sizes a body.
-pub(crate) fn pnm_frame_length(data: &[u8]) -> Result<Option<usize>, G2gError> {
-    match parse_header(data)? {
-        None => Ok(None),
-        Some(header) => match raster_end(data, header)? {
-            None => Ok(None),
-            Some(end) => Ok(Some(end)),
-        },
+/// How far the numbers of an ASCII raster have been read.
+#[derive(Debug)]
+struct AsciiRasterScan {
+    kind: PnmKind,
+    position: usize,
+    samples_left: usize,
+}
+
+impl AsciiRasterScan {
+    fn new(header: PnmHeader) -> Result<Self, G2gError> {
+        let samples_left = (header.width as usize)
+            .checked_mul(header.height as usize)
+            .and_then(|pixels| pixels.checked_mul(header.kind.channels()))
+            .ok_or(G2gError::CapsMismatch)?;
+        Ok(Self {
+            kind: header.kind,
+            position: header.raster,
+            samples_left,
+        })
+    }
+
+    fn raster_end(&mut self, data: &[u8]) -> Result<Option<usize>, G2gError> {
+        let mut cursor = Cursor {
+            data,
+            pos: self.position,
+        };
+        while self.samples_left > 0 {
+            let sample = if self.kind.is_bitmap() {
+                cursor.token_bit()?
+            } else {
+                cursor.token_u32()?
+            };
+            let can_go_on = cursor.pos == data.len() && self.samples_left > 1;
+            if sample.is_none() || can_go_on {
+                return Ok(None);
+            }
+            self.position = cursor.pos;
+            self.samples_left -= 1;
+        }
+        Ok(Some(self.position))
+    }
+}
+
+/// Finds where the image at the start of a growing buffer ends.
+#[derive(Debug, Default)]
+struct PnmFraming {
+    ascii_raster: Option<AsciiRasterScan>,
+}
+
+impl PnmFraming {
+    /// Length of the complete image at the start of `data`, or `None` when more
+    /// bytes are needed: the next call has the same bytes with more behind them.
+    /// The header is attacker-controlled, so every count is checked before it
+    /// sizes a body.
+    fn frame_length(&mut self, data: &[u8]) -> Result<Option<usize>, G2gError> {
+        let length = self.image_end(data);
+        if !matches!(length, Ok(None)) {
+            self.ascii_raster = None;
+        }
+        length
+    }
+
+    fn image_end(&mut self, data: &[u8]) -> Result<Option<usize>, G2gError> {
+        if let Some(raster) = &mut self.ascii_raster {
+            return raster.raster_end(data);
+        }
+        let Some(header) = parse_header(data)? else {
+            return Ok(None);
+        };
+        if !header.kind.is_ascii() {
+            return binary_raster_end(data, header);
+        }
+        self.ascii_raster
+            .insert(AsciiRasterScan::new(header)?)
+            .raster_end(data)
     }
 }
 
@@ -150,13 +217,7 @@ fn parse_header(data: &[u8]) -> Result<Option<PnmHeader>, G2gError> {
     }))
 }
 
-fn raster_end(data: &[u8], header: PnmHeader) -> Result<Option<usize>, G2gError> {
-    let pixels = (header.width as usize)
-        .checked_mul(header.height as usize)
-        .ok_or(G2gError::CapsMismatch)?;
-    if header.kind.is_ascii() {
-        return ascii_raster_end(data, header.raster, pixels, header.kind);
-    }
+fn binary_raster_end(data: &[u8], header: PnmHeader) -> Result<Option<usize>, G2gError> {
     let body = binary_body_bytes(header)?;
     let total = header
         .raster
@@ -183,29 +244,6 @@ fn binary_body_bytes(header: PnmHeader) -> Result<usize, G2gError> {
         }
         _ => Err(G2gError::CapsMismatch),
     }
-}
-
-fn ascii_raster_end(
-    data: &[u8],
-    start: usize,
-    pixels: usize,
-    kind: PnmKind,
-) -> Result<Option<usize>, G2gError> {
-    let needed = pixels
-        .checked_mul(kind.channels())
-        .ok_or(G2gError::CapsMismatch)?;
-    let mut cur = Cursor { data, pos: start };
-    for _ in 0..needed {
-        let token = if kind.is_bitmap() {
-            cur.token_bit()?
-        } else {
-            cur.token_u32()?
-        };
-        if token.is_none() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(cur.pos.min(data.len())))
 }
 
 struct Cursor<'a> {
@@ -752,6 +790,7 @@ impl PadTemplates for PnmEnc {
 #[derive(Debug)]
 pub struct PnmDec {
     assembler: ImageAssembler,
+    framing: PnmFraming,
     output: StillImageOutput,
     configured: bool,
 }
@@ -766,6 +805,7 @@ impl PnmDec {
     pub fn new() -> Self {
         Self {
             assembler: ImageAssembler::default(),
+            framing: PnmFraming::default(),
             output: StillImageOutput::default(),
             configured: false,
         }
@@ -831,7 +871,13 @@ impl AsyncElement for PnmDec {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    for image in self.assembler.push(slice, pnm_frame_length)? {
+                    let framing = &mut self.framing;
+                    let images = self.assembler.push(
+                        slice,
+                        |data| framing.frame_length(data),
+                        &SIGNATURES,
+                    )?;
+                    for image in images {
                         let (pixels, w, h) = decode_pnm(&image)?;
                         self.output
                             .push(out, pixels, RawVideoFormat::Rgb8, (w, h), frame.timing)
@@ -841,9 +887,10 @@ impl AsyncElement for PnmDec {
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
                     self.assembler.reset();
+                    self.framing = PnmFraming::default();
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Eos => self.assembler.finish()?,
+                PipelinePacket::Eos => self.assembler.finish(&SIGNATURES)?,
                 other => {
                     out.push(other).await?;
                 }
@@ -938,15 +985,37 @@ mod tests {
     #[test]
     fn frame_length_waits_for_body() {
         let prefix = b"P6\n2 1\n255\n";
-        assert_eq!(pnm_frame_length(prefix).unwrap(), None);
+        assert_eq!(PnmFraming::default().frame_length(prefix).unwrap(), None);
         let mut full = prefix.to_vec();
         full.extend_from_slice(&rgb2());
-        assert_eq!(pnm_frame_length(&full).unwrap(), Some(full.len()));
+        assert_eq!(
+            PnmFraming::default().frame_length(&full).unwrap(),
+            Some(full.len())
+        );
+    }
+
+    #[test]
+    fn an_ascii_raster_is_read_on_from_where_the_last_buffer_ended() {
+        let file = b"P3\n4 4\n255\n".to_vec();
+        let samples = b"200 # a comment\n199 7 ".repeat(16);
+        let file = [file, samples].concat();
+        let last_sample = b"7 ".len();
+        let end = file.len() - b" ".len();
+        let mut framing = PnmFraming::default();
+        for arrived in 0..end - last_sample {
+            assert_eq!(framing.frame_length(&file[..arrived]), Ok(None));
+            let raster = framing.ascii_raster.as_ref();
+            let read_to = raster.map_or(arrived, |raster| raster.position);
+            // behind the last whole number at most the comment and one cut number
+            assert!(arrived - read_to < b" # a comment\n199 ".len());
+        }
+        assert_eq!(framing.frame_length(&file), Ok(Some(end)));
+        assert!(framing.ascii_raster.is_none());
     }
 
     #[test]
     fn rejects_bogus_magic_and_zero_size() {
-        assert!(pnm_frame_length(b"PX\n").is_err());
+        assert!(PnmFraming::default().frame_length(b"PX\n").is_err());
         assert!(decode_pnm(b"P6\n0 1\n255\n").is_err());
     }
 

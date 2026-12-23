@@ -36,7 +36,7 @@ use g2g_core::{
 
 use png::{ColorType, Decoder, Limits, Transformations};
 
-use crate::stillframe::{png_frame_length, ImageAssembler};
+use crate::stillframe::{png_frame_length, ImageAssembler, PNG_SIGNATURE};
 use crate::stillimage::{
     rgba_byte_size, still_decoder_constraint, StillImageOutput, MAX_IMAGE_BYTES,
 };
@@ -215,7 +215,10 @@ impl AsyncElement for PngDec {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    for image in self.assembler.push(slice, png_frame_length)? {
+                    for image in self
+                        .assembler
+                        .push(slice, png_frame_length, &[&PNG_SIGNATURE])?
+                    {
                         let (pixels, w, h) = Self::decode(&image)?;
                         self.output
                             .push_rgba(out, pixels, w, h, frame.timing)
@@ -231,7 +234,7 @@ impl AsyncElement for PngDec {
                 }
                 // the runner forwards Eos after process(Eos) returns; re-emitting
                 // it here races the sink's exit on the first one.
-                PipelinePacket::Eos => self.assembler.finish()?,
+                PipelinePacket::Eos => self.assembler.finish(&[&PNG_SIGNATURE])?,
                 other => {
                     out.push(other).await?;
                 }

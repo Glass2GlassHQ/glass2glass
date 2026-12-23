@@ -137,7 +137,7 @@ impl FrameClock {
         self.samples_since_base = self.samples_since_base.saturating_add(samples);
     }
 
-    fn counted_ns(&self) -> u64 {
+    pub(crate) fn counted_ns(&self) -> u64 {
         if self.samples_since_base == 0 {
             return self.base_ns;
         }
