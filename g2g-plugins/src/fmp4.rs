@@ -3291,6 +3291,23 @@ pub(crate) struct ProgressiveTrackIndex {
 }
 
 impl ProgressiveTrackIndex {
+    fn of_samples(
+        framing: SampleFraming,
+        timescale: u32,
+        samples: Vec<StoredSample>,
+        stts_runs: Vec<(u32, u32)>,
+    ) -> Self {
+        Self {
+            framing,
+            timescale,
+            samples,
+            crypts: None,
+            description_param_sets: Vec::new(),
+            keyframes_unlisted: false,
+            stts_runs,
+        }
+    }
+
     fn read(
         stbl: &[u8],
         timescale: u32,
@@ -3307,16 +3324,17 @@ impl ProgressiveTrackIndex {
             let stts = find_box(stbl, b"stts").ok_or(G2gError::CapsMismatch)?;
             if be32(stts, 4)? == 1 && be32(stts, 12)? == 1 {
                 let chunks = chunk_sample_counts(stbl, &chunk_offsets(stbl)?)?;
-                return Ok(Self {
+                return Ok(Self::of_samples(
                     framing,
                     timescale,
-                    samples: quicktime_chunk_samples(&chunks, timescale, sound, default_size),
-                    crypts: None,
-                    description_param_sets: Vec::new(),
-                    keyframes_unlisted: false,
-                    stts_runs: Vec::new(),
-                });
+                    quicktime_chunk_samples(&chunks, timescale, sound, default_size),
+                    Vec::new(),
+                ));
             }
+        }
+        if be32(stsz, 8)? == 0 {
+            // muxers write every table empty for a track that got no sample
+            return Ok(Self::of_samples(framing, timescale, Vec::new(), Vec::new()));
         }
         // A sample needs at least one byte of media data, so no sample past the
         // stream length is ever read, whether the stsz lies or the file was cut short.

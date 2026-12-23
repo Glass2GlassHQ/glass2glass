@@ -1399,6 +1399,7 @@ fn block_timing(frame: &crate::matroska::MkvFrame) -> FrameTiming {
             _ => frame.duration_ns,
         },
         end_discard_ns: frame.end_discard_ns,
+        keyframe: frame.keyframe,
         ..FrameTiming::default()
     }
 }
