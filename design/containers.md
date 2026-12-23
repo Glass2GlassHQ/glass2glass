@@ -347,6 +347,15 @@ ffprobe's after a mid-file PMT change. A `pid` pin waits for a later PMT version
 and fails at EOS if its PID never appears, and fails the run as soon as the PMT
 lists its PID with another codec.
 
+A `Segment` on an open stream is a discontinuity, such as an
+`#EXT-X-DISCONTINUITY` or a new DASH Period, and the media after it can come from
+another muxer. The next PMT then replaces the stream list. A port whose PID is
+gone moves to the stream of its codec at the same position in the new list, so a
+second audio port carries the second audio track of that codec, and it sends its
+caps and tags again. A `pid` pin that has carried its stream moves the same way.
+A port with no such stream sends nothing until a later PMT lists one, and a
+warning names its PID. The new `StreamCollection` is posted.
+
 Packets on PIDs no table names yet are held until the active program's PMT
 parses, then replayed in order, so a capture that starts between two PMT
 repeats keeps its first access units. At most 8192 packets are held, 0.5 s of
@@ -359,8 +368,9 @@ places each one against the last timestamp on its PID: the same cycle, one wrap
 ahead, or one wrap behind once the PID has wrapped, whichever lands within an
 hour of it. A PID's first timestamp is placed against the latest one on any PID,
 or against the PCR before any PID has one. A larger jump keeps the raw value. The elements see timestamps that
-keep rising across the wrap, and a flush or seek resets this with the rest of
-the parser.
+keep rising across the wrap. A flush or seek resets this with the rest of the
+parser, and a `Segment` resets it because the source reads the media behind it
+from its raw timestamps.
 
 A `Flush` with no seek behind it is a source restart, such as an HLS origin that
 came back with a new clock. The first unit after it is offset to land one frame
@@ -2969,7 +2979,9 @@ A live segment, part, byte range or `#EXT-X-MAP` init segment that still answers
 to the playlist reload, which fetches a skipped init again ahead of its segments,
 as gst's adaptivedemux2 does for 4xx and 5xx, so a lost session reaches the
 re-resolve above. A reload that fails the same way still ends the run. Nothing is signalled downstream for the
-skipped media, as for an `#EXT-X-GAP` segment. A playlist with `#EXT-X-ENDLIST`
+skipped media, as for an `#EXT-X-GAP` segment. A skipped segment can be the one
+with the `#EXT-X-DISCONTINUITY` tag, so the `Segment` goes out ahead of the next
+media whose discontinuity sequence is higher than that of the last media sent. A playlist with `#EXT-X-ENDLIST`
 still fails the run on the same answer.
 
 `with_abr()` makes it throughput-adaptive. A shared `abr::BandwidthEstimator`

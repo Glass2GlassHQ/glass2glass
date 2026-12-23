@@ -699,6 +699,8 @@ struct TsProgram {
     streams: Vec<ElementaryStream>,
     // `None` until the first PMT parses
     pmt_crc: Option<[u8; PSI_CRC_LEN]>,
+    // a PMT later in one stream only adds PIDs, the first after a discontinuity lists them all
+    next_pmt_replaces_streams: bool,
     pcr_pid: Option<u16>,
 }
 
@@ -880,12 +882,22 @@ impl TsDemuxer {
         self.eit_generation
     }
 
-    pub fn forget_table_versions(&mut self) {
+    // the media ahead comes from another muxer, whose timestamps and PIDs can be any
+    pub fn start_discontinuity(&mut self) {
         // spliced muxers often reuse the same PAT and PMT versions
         self.pat_version = None;
         for program in &mut self.programs {
             program.pmt_crc = None;
+            program.next_pmt_replaces_streams = true;
         }
+        self.last_extended_timestamps.clear();
+        self.latest_extended_timestamp = None;
+        self.latest_pcr_90khz = None;
+    }
+
+    pub(crate) fn awaits_pmt(&self) -> bool {
+        self.active_program()
+            .is_none_or(|program| program.pmt_crc.is_none())
     }
 
     /// Opus channel count for `pid`, if its PMT entry is a private (0x06) stream
@@ -1375,6 +1387,7 @@ impl TsDemuxer {
                         pmt_pid: pid,
                         streams: Vec::new(),
                         pmt_crc: None,
+                        next_pmt_replaces_streams: false,
                         pcr_pid: None,
                     },
                 });
@@ -1606,6 +1619,11 @@ impl TsDemuxer {
         }
         let program_descriptors = &body[12..i];
         self.programs[prog_idx].pmt_crc = Some(crc);
+        let replaces_streams =
+            core::mem::take(&mut self.programs[prog_idx].next_pmt_replaces_streams);
+        if replaces_streams {
+            self.programs[prog_idx].streams.clear();
+        }
         self.programs[prog_idx].pcr_pid = Some((((body[8] & 0x1F) as u16) << 8) | body[9] as u16);
         while i + 5 <= body.len() {
             let sample_aes = SAMPLE_AES_CARRIAGES
@@ -1677,6 +1695,14 @@ impl TsDemuxer {
                 None => streams.push(es),
             }
             i = i.saturating_add(5).saturating_add(es_info_length);
+        }
+        if replaces_streams {
+            let programs = &self.programs;
+            self.video_pts.retain(|timing| {
+                programs
+                    .iter()
+                    .any(|program| program.streams.iter().any(|es| es.pid == timing.pid))
+            });
         }
     }
 

@@ -35,8 +35,8 @@ use g2g_core::frame::Frame;
 use g2g_core::log::Target;
 use g2g_core::runtime::{ElementSeekRoute, SeekController, StreamSelectController};
 use g2g_core::{
-    g2g_error, AsyncElement, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps,
-    CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
+    g2g_error, g2g_warn, AsyncElement, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding,
+    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
     LatencyReport, MultiOutputElement, MultiOutputSink, PadTemplate, PadTemplates, PipelinePacket,
     PropError, PropKind, PropValue, PropertySpec, Rate, Segment, St2038Alignment, Stream,
     StreamCollection, StreamType, SubPictureFormat, Tag, TagList, TagScope, VideoCodec,
@@ -1026,6 +1026,10 @@ pub struct TsDemuxN {
     /// config its PMT descriptor implies. Re-armed on a flush.
     announced: Vec<bool>,
     port_pids: Vec<PortPid>,
+    // where each port's stream is among those of its codec, as first carried
+    codec_positions: Vec<Option<usize>>,
+    // the PID each port carried before a discontinuity, until the PMT after it parses
+    pids_before_discontinuity: Option<Vec<Option<u16>>>,
     bus: Option<BusHandle>,
     /// Set once the `StreamCollection` has been announced, so it posts once.
     collection_posted: bool,
@@ -1181,6 +1185,7 @@ impl TsDemuxN {
         let sent_tags = alloc::vec![SentTags::default(); ports.len()];
         let held_tags = HeldTags::new(ports.len());
         let port_pids = alloc::vec![PortPid::FirstInPmtOrder; ports.len()];
+        let codec_positions = alloc::vec![None; ports.len()];
         let segment_sent = alloc::vec![false; ports.len()];
         let mpeg2_tuned_in = alloc::vec![false; ports.len()];
         let mpeg2_skipped_before_tune_in = alloc::vec![0; ports.len()];
@@ -1193,6 +1198,8 @@ impl TsDemuxN {
             ports,
             announced,
             port_pids,
+            codec_positions,
+            pids_before_discontinuity: None,
             seek: DemuxSeek::default(),
             start_probe: Vec::new(),
             start_probe_bytes: 0,
@@ -1320,6 +1327,7 @@ impl TsDemuxN {
             if self.ports[port] != stream || self.port_pids[port] != PortPid::Track(pid) {
                 self.ports[port] = stream;
                 self.port_pids[port] = PortPid::Track(pid);
+                self.codec_positions[port] = None;
                 self.announced[port] = false; // re-emit caps for the new stream
                 self.sent_tags[port] = SentTags::default();
             }
@@ -1346,7 +1354,7 @@ impl TsDemuxN {
     fn port_pid(&self, port: usize) -> Result<Option<u16>, G2gError> {
         let stream = self.ports[port];
         let pid = match self.port_pids[port] {
-            PortPid::FirstInPmtOrder => return Ok(first_pid_carrying(&self.demux, stream)),
+            PortPid::FirstInPmtOrder => return Ok(pids_carrying(&self.demux, stream).next()),
             PortPid::Track(pid) => return Ok(Some(pid)),
             PortPid::NthOfKind { kind, index } => {
                 return Ok(nth_of_kind(&self.demux, kind, index).map(|(pid, _)| pid))
@@ -1361,6 +1369,72 @@ impl TsDemuxN {
             return Ok(Some(pid));
         }
         Err(no_pinned_stream(pid, stream))
+    }
+
+    fn start_discontinuity(&mut self) -> Result<(), G2gError> {
+        if self.pids_before_discontinuity.is_none() {
+            let mut pids = Vec::with_capacity(self.ports.len());
+            for port in 0..self.ports.len() {
+                let pid = self.port_pid(port)?;
+                // a pinned PID has appeared by now, and the media ahead can list the stream on another
+                if let (PortPid::Required(_), Some(pid)) = (self.port_pids[port], pid) {
+                    self.port_pids[port] = PortPid::Track(pid);
+                }
+                if self.codec_positions[port].is_none() {
+                    self.codec_positions[port] = pids_carrying(&self.demux, self.ports[port])
+                        .position(|carrying| Some(carrying) == pid);
+                }
+                pids.push(pid);
+            }
+            self.pids_before_discontinuity = Some(pids);
+        }
+        self.demux.start_discontinuity();
+        Ok(())
+    }
+
+    // a port whose PID the new PMT does not list moves to the stream of its codec at the same position
+    fn follow_new_pids(&mut self) -> Result<(), G2gError> {
+        if self.demux.awaits_pmt() {
+            return Ok(());
+        }
+        let Some(pids_before) = self.pids_before_discontinuity.take() else {
+            return Ok(());
+        };
+        let listed = |port: usize, pid: u16| {
+            pids_carrying(&self.demux, self.ports[port]).any(|carrying| carrying == pid)
+        };
+        let kept: Vec<u16> = (0..self.ports.len())
+            .filter_map(|port| pids_before[port].filter(|&pid| listed(port, pid)))
+            .collect();
+        for port in 0..self.ports.len() {
+            let PortPid::Track(pid) = self.port_pids[port] else {
+                continue;
+            };
+            if kept.contains(&pid) {
+                continue;
+            }
+            let counterpart = self.codec_positions[port]
+                .and_then(|position| pids_carrying(&self.demux, self.ports[port]).nth(position))
+                .filter(|counterpart| !kept.contains(counterpart));
+            match counterpart {
+                Some(counterpart) => self.port_pids[port] = PortPid::Track(counterpart),
+                None => g2g_warn!(
+                    Target::category(LOG_CATEGORY),
+                    "no {} stream takes the place of pid {pid} after the discontinuity",
+                    ts_stream_to_str(self.ports[port])
+                ),
+            }
+        }
+        for (port, pid_before) in pids_before.into_iter().enumerate() {
+            let pid = self.port_pid(port)?;
+            if pid.is_some() && pid != pid_before {
+                self.announced[port] = false;
+                self.sent_tags[port] = SentTags::default();
+                self.mpeg2_tuned_in[port] = false;
+                self.collection_posted = false;
+            }
+        }
+        Ok(())
     }
 
     fn port_for_pid(&self, pid: u16) -> Result<Option<usize>, G2gError> {
@@ -1456,6 +1530,7 @@ impl TsDemuxN {
         self.last_unit_dts_ns.fill(None);
         self.last_stamp = None;
         self.unstamped_ahead_of_first_stamp = LeadingUnits::default();
+        self.pids_before_discontinuity = None;
     }
 
     // ffmpeg -ss counts from the earliest stream's start, and a file can carry that stream last
@@ -1957,11 +2032,11 @@ fn nth_of_kind(demux: &TsDemuxer, kind: StreamType, index: usize) -> Option<(u16
 }
 
 // in PMT order, so several tracks of one codec (languages) never interleave on one output
-fn first_pid_carrying(demux: &TsDemuxer, stream: TsStream) -> Option<u16> {
+fn pids_carrying(demux: &TsDemuxer, stream: TsStream) -> impl Iterator<Item = u16> + '_ {
     demux
         .streams()
         .iter()
-        .find(|es| pid_carries(demux, stream, es.pid, es.stream_type))
+        .filter(move |es| pid_carries(demux, stream, es.pid, es.stream_type))
         .map(|es| es.pid)
 }
 
@@ -2034,6 +2109,7 @@ impl MultiOutputElement for TsDemuxN {
                         return Ok(());
                     }
                     self.packets.push(slice, &mut self.demux);
+                    self.follow_new_pids()?;
                     if self.bus.is_some() {
                         self.post_stream_collection();
                         self.tags.post(&mut self.demux, self.bus.as_ref());
@@ -2088,7 +2164,7 @@ impl MultiOutputElement for TsDemuxN {
                         let units = self.demux.take_units();
                         let units = self.past_stream_start_probe(units, false);
                         self.route_units(units, false, out).await?;
-                        self.demux.forget_table_versions();
+                        self.start_discontinuity()?;
                     }
                     let after_upstream_flush = core::mem::take(&mut self.withheld_flush);
                     if after_upstream_flush {
@@ -2126,6 +2202,7 @@ impl MultiOutputElement for TsDemuxN {
                     // broadcasts the merged Eos to every port.
                     self.packets.finish(&mut self.demux);
                     self.demux.flush();
+                    self.follow_new_pids()?;
                     self.take_codecs_from_pmt();
                     self.hold_tags()?;
                     let units = self.demux.take_units();

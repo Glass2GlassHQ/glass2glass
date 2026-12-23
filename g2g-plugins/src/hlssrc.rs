@@ -848,6 +848,28 @@ fn admit_seek(
     live_window(media, window_start_ns, ll)?.admit(seek)
 }
 
+// where the last media sent is listed
+#[derive(Debug, Clone, Copy)]
+struct SentMedia {
+    media_sequence: u64,
+    discontinuity_sequence: u64,
+}
+
+impl SentMedia {
+    fn at(media: &MediaPlaylist, index: usize) -> Self {
+        Self {
+            media_sequence: media.media_sequence + index as u64,
+            discontinuity_sequence: discontinuity_sequence(media, index),
+        }
+    }
+
+    // some servers drop a discontinuity tag without counting it in EXT-X-DISCONTINUITY-SEQUENCE, so the tag itself counts too
+    fn discontinuity_ahead_of(self, next: Self, next_is_tagged: bool) -> bool {
+        next.discontinuity_sequence > self.discontinuity_sequence
+            || (next_is_tagged && next.media_sequence != self.media_sequence)
+    }
+}
+
 // what the bytes of a payload do to the sample-encryption key in force
 #[derive(Debug)]
 enum SampleKeyChange {
@@ -1276,6 +1298,7 @@ impl SourceLoop for HlsSrc {
             };
             let mut timeline =
                 AdaptiveTimeline::new(self.shared_clock.as_ref().map(|clock| clock.origin.clone()));
+            let mut last_sent: Option<SentMedia> = None;
             // the playlist time of `media.segments[0]`, 0 in the first playlist loaded
             let mut window_start_ns = 0u64;
             // a seek taken while a download was in flight
@@ -1437,17 +1460,20 @@ impl SourceLoop for HlsSrc {
                                 );
                                 if !bytes.is_empty() {
                                     let start_ns = window_start_ns + segment_start_ns(&media, idx);
+                                    let sent = SentMedia::at(&media, idx);
+                                    let discontinuity =
+                                        last_sent.replace(sent).is_some_and(|last| {
+                                            last.discontinuity_ahead_of(sent, segment.discontinuity)
+                                        });
                                     let segment_ahead = self.segment_ahead(
                                         &mut timeline,
                                         &FetchedMedia {
                                             bytes: &bytes,
                                             timestamps: &segment_timestamps,
                                             playlist_start_ns: start_ns,
-                                            discontinuity_sequence: discontinuity_sequence(
-                                                &media, idx,
-                                            ),
+                                            discontinuity_sequence: sent.discontinuity_sequence,
                                         },
-                                        segment.discontinuity && part_index == 0,
+                                        discontinuity,
                                     );
                                     window.admit(
                                         QueuedMedia {
@@ -1634,15 +1660,19 @@ impl SourceLoop for HlsSrc {
                             };
                             if !bytes.is_empty() {
                                 let start_ns = window_start_ns + segment_start_ns(&media, idx);
+                                let sent = SentMedia::at(&media, idx);
+                                let discontinuity = last_sent.replace(sent).is_some_and(|last| {
+                                    last.discontinuity_ahead_of(sent, segment.discontinuity)
+                                });
                                 let segment_ahead = self.segment_ahead(
                                     &mut timeline,
                                     &FetchedMedia {
                                         bytes: &bytes,
                                         timestamps: &segment_timestamps,
                                         playlist_start_ns: start_ns,
-                                        discontinuity_sequence: discontinuity_sequence(&media, idx),
+                                        discontinuity_sequence: sent.discontinuity_sequence,
                                     },
-                                    segment.discontinuity,
+                                    discontinuity,
                                 );
                                 window.admit(
                                     QueuedMedia {

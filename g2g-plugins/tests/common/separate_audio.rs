@@ -242,8 +242,8 @@ pub(crate) async fn first_frames_of_lives(
         .collect()
 }
 
-// the first frame of each kind that `line`, with {sink} for each sink, presents
-pub(crate) async fn first_frames(line: &str) -> BTreeMap<&'static str, FirstFrame> {
+// every frame of each kind that `line`, with {sink} for each sink, presents
+pub(crate) async fn presented_frames(line: &str) -> BTreeMap<&'static str, Vec<FirstFrame>> {
     let _one_run = ONE_RUN.lock().await;
     let mut registry = registry();
     registry.register_launch(LaunchFactory::new(CLOCK_SINK, Vec::new(), || {
@@ -254,9 +254,15 @@ pub(crate) async fn first_frames(line: &str) -> BTreeMap<&'static str, FirstFram
         .await
         .unwrap();
     let presented = PRESENTED.lock().unwrap();
+    presented.clone()
+}
+
+// the first frame of each kind that `line`, with {sink} for each sink, presents
+pub(crate) async fn first_frames(line: &str) -> BTreeMap<&'static str, FirstFrame> {
+    let presented = presented_frames(line).await;
     presented
-        .iter()
-        .map(|(kind, frames)| (*kind, frames[0]))
+        .into_iter()
+        .map(|(kind, frames)| (kind, frames[0]))
         .collect()
 }
 
