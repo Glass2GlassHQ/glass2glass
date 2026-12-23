@@ -1237,6 +1237,15 @@ impl AviDemuxN {
             self.seek
                 .admit_reordered(port, pts_ns, dts_ns, resync_point, emitted)
         };
+        self.send_admitted(port, admitted, out).await
+    }
+
+    async fn send_admitted(
+        &mut self,
+        port: usize,
+        admitted: Admitted<Emitted>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
         if let Some(seek_segment) = admitted.segment {
             for port in 0..self.ports.len() {
                 out.push_to(port, PipelinePacket::Segment(seek_segment))
@@ -1360,6 +1369,12 @@ impl MultiOutputElement for AviDemuxN {
                         if self.own_seek_landing.is_some() {
                             return Ok(());
                         }
+                    }
+                    for port in 0..self.ports.len() {
+                        let last = self
+                            .seek
+                            .admit_end(port, |emitted| emitted.timing.duration_ns);
+                        self.send_admitted(port, last, out).await?;
                     }
                     self.seek
                         .end_ports_and_wait_for_seek(self.ports.len(), out)

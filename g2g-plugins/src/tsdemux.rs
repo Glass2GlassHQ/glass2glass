@@ -42,7 +42,7 @@ use g2g_core::{
     StreamType, SubPictureFormat, Tag, TagList, TagScope, VideoCodec,
 };
 
-use crate::demuxseek::{DemuxSeek, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::mpegts::{
     latest_pts_90khz, ticks_90khz_to_ns, unwrap_metadata_au_cells, EitSlot, EsUnit, TsDemuxer,
@@ -1706,6 +1706,15 @@ impl TsDemuxN {
         let admitted = self
             .seek
             .admit_reordered(port, position_ns, decode_ns, keyframe, u);
+        self.send_admitted(port, admitted, out).await
+    }
+
+    async fn send_admitted(
+        &mut self,
+        port: usize,
+        admitted: Admitted<EsUnit>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
         if admitted.segment.is_some() {
             self.segment = admitted.segment;
         }
@@ -2205,6 +2214,10 @@ impl MultiOutputElement for TsDemuxN {
                         {
                             return Err(no_pinned_stream(pid, self.ports[port]));
                         }
+                    }
+                    for port in 0..self.ports.len() {
+                        let last = self.seek.admit_end(port, |_| 0);
+                        self.send_admitted(port, last, out).await?;
                     }
                     self.seek
                         .end_ports_and_wait_for_seek(self.ports.len(), out)

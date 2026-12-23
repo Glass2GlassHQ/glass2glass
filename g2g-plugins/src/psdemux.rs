@@ -51,7 +51,7 @@ use crate::access_unit::AccessUnitFramer;
 use crate::audioframe::SyncFrameHeader;
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::dcaparse::DcaHeader;
-use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
@@ -2497,12 +2497,22 @@ impl PsDemuxN {
             let admitted =
                 self.seek
                     .admit_reordered(port, self.last_presented_ns, decode_ns, resync_point, u);
-            if let Some(seek_segment) = admitted.segment {
-                self.segment.restart_at(seek_segment);
-            }
-            for u in admitted {
-                self.emit_unit(port, u, out).await?;
-            }
+            self.send_admitted(port, admitted, out).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_admitted(
+        &mut self,
+        port: usize,
+        admitted: Admitted<PsUnit>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(seek_segment) = admitted.segment {
+            self.segment.restart_at(seek_segment);
+        }
+        for u in admitted {
+            self.emit_unit(port, u, out).await?;
         }
         Ok(())
     }
@@ -2701,6 +2711,10 @@ impl MultiOutputElement for PsDemuxN {
                     }
                     self.demux.flush()?;
                     self.route_units(true, out).await?;
+                    for port in 0..self.ports.len() {
+                        let last = self.seek.admit_end(port, |_| 0);
+                        self.send_admitted(port, last, out).await?;
+                    }
                     self.seek
                         .end_ports_and_wait_for_seek(self.ports.len(), out)
                         .await?;

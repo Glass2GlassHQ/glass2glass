@@ -33,7 +33,7 @@ use g2g_core::{
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 use g2g_core::{PropError, PropValue, PropertySpec};
 
-use crate::demuxseek::DemuxSeek;
+use crate::demuxseek::{Admitted, DemuxSeek};
 use crate::fifobuffer::FifoBuffer;
 use crate::fmp4::{
     fragment_framerate_q16, parse_all_tracks, parse_fragments, parse_fragments_multi, parse_header,
@@ -367,46 +367,55 @@ impl Fmp4Demux {
         samples: Vec<Sample>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        let Some(header) = &self.header else {
-            return Ok(());
-        };
-        let codec = header.codec;
-        let param_sets = header.param_sets.clone();
         for s in samples {
             // M362 seek: hold samples from the keyframe at/before the
             // target until the target, then a fresh segment and them.
             let admitted = self
                 .seek
                 .admit_reordered(0, s.pts_ns, s.dts_ns, s.keyframe, s);
-            if let Some(seg) = admitted.segment {
+            self.send_admitted(admitted, out).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_admitted(
+        &mut self,
+        admitted: Admitted<Sample>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let Some(header) = &self.header else {
+            return Ok(());
+        };
+        let codec = header.codec;
+        let param_sets = header.param_sets.clone();
+        if let Some(seg) = admitted.segment {
+            out.push(PipelinePacket::Segment(seg)).await?;
+        }
+        for s in admitted {
+            let opening = self.seek.opening_segment(s.pts_ns);
+            if let Some(seg) = self.seek.lowered_segment(s.pts_ns).or(opening) {
                 out.push(PipelinePacket::Segment(seg)).await?;
             }
-            for s in admitted {
-                let opening = self.seek.opening_segment(s.pts_ns);
-                if let Some(seg) = self.seek.lowered_segment(s.pts_ns).or(opening) {
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
-                let mut annexb = s.annexb;
-                if self.need_param_sets && !starts_with_param_set(&annexb, codec) {
-                    annexb = prepend_param_sets(&annexb, &param_sets, codec);
-                }
-                self.need_param_sets = false;
-                let frame = Frame::from_system_bytes(
-                    annexb,
-                    FrameTiming {
-                        pts_ns: s.pts_ns,
-                        dts_ns: s.dts_ns,
-                        duration_ns: s.duration_ns,
-                        capture_ns: s.pts_ns,
-                        arrival_ns: g2g_core::metrics::monotonic_ns(),
-                        keyframe: s.keyframe, // fMP4 trun keyframe flag
-                        ..FrameTiming::default()
-                    },
-                    self.sequence,
-                );
-                self.sequence += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
+            let mut annexb = s.annexb;
+            if self.need_param_sets && !starts_with_param_set(&annexb, codec) {
+                annexb = prepend_param_sets(&annexb, &param_sets, codec);
             }
+            self.need_param_sets = false;
+            let frame = Frame::from_system_bytes(
+                annexb,
+                FrameTiming {
+                    pts_ns: s.pts_ns,
+                    dts_ns: s.dts_ns,
+                    duration_ns: s.duration_ns,
+                    capture_ns: s.pts_ns,
+                    arrival_ns: g2g_core::metrics::monotonic_ns(),
+                    keyframe: s.keyframe, // fMP4 trun keyframe flag
+                    ..FrameTiming::default()
+                },
+                self.sequence,
+            );
+            self.sequence += 1;
+            out.push(PipelinePacket::DataFrame(frame)).await?;
         }
         Ok(())
     }
@@ -537,6 +546,8 @@ impl AsyncElement for Fmp4Demux {
                         return Ok(());
                     }
                     self.finish_tile_set(out).await?;
+                    let last = self.seek.admit_end(0, |sample| sample.duration_ns);
+                    self.send_admitted(last, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}

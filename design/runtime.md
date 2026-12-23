@@ -769,7 +769,12 @@ seek's segment and the one kept across a source restart are never lowered. Every
 a demuxer or `Mp4Src` sends has `time` set to its start minus the stream start, so the
 sink arm's `Segment::to_stream_time` publishes a position that a seek takes back to the
 same frame, as GStreamer's `matroskademux` does. `Segment::time` is signed, so a
-`tsdemux` segment opening at the first DTS reads 0 at the first PTS. A seek
+`tsdemux` segment opening at the first DTS reads 0 at the first PTS. A target
+inside the last unit of a track has no unit after it, so at the end of the stream
+`DemuxSeek::admit_end` sends what the port kept when the unit's duration, or without one the
+shortest distance between two units, reaches past the target. The sound from the target on
+plays, and a last picture that starts before the target is dropped, as `ffmpeg -ss` does
+(`m3308_seek_into_the_last_unit`). A seek
 past the end gives no frames, which g2g-launch reports as an error.
 
 ### Seeks after the end of the stream

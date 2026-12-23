@@ -55,7 +55,7 @@ use crate::audioframe::{ac3_header, eac3_access_unit};
 use crate::av1parse::{has_sequence_header, parse_av1c_config};
 use crate::avidemux::{is_pcm, pcm_alternatives};
 use crate::bereader::{take_be_u16, take_be_u32};
-use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
 use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
 use crate::flv::{
     tail_duration_ns, ConfiguredUnit, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK,
@@ -550,30 +550,39 @@ impl FlvDemux {
             let admitted =
                 self.seek
                     .admit_reordered(0, u.pts_ns(), u.dts_ns(), u.keyframe, configured);
-            if let Some(seg) = admitted.segment {
+            self.send_admitted(admitted, out).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_admitted(
+        &mut self,
+        admitted: Admitted<ConfiguredUnit>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(seg) = admitted.segment {
+            out.push(PipelinePacket::Segment(seg)).await?;
+        }
+        for configured in admitted {
+            let pts_ns = configured.unit.pts_ns();
+            // Stream start: map the first emitted timestamp to running time 0,
+            // as every demuxer opens its stream. A unit presenting earlier than
+            // the stream start lowers it.
+            let opening = self
+                .seek
+                .opening_segment(self.opening.segment_start_ns(pts_ns));
+            if let Some(seg) = self.seek.lowered_segment(pts_ns).or(opening) {
                 out.push(PipelinePacket::Segment(seg)).await?;
             }
-            for configured in admitted {
-                let pts_ns = configured.unit.pts_ns();
-                // Stream start: map the first emitted timestamp to running time 0,
-                // as every demuxer opens its stream. A unit presenting earlier than
-                // the stream start lowers it.
-                let opening = self
-                    .seek
-                    .opening_segment(self.opening.segment_start_ns(pts_ns));
-                if let Some(seg) = self.seek.lowered_segment(pts_ns).or(opening) {
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
-                let emitted = self.emitter.convert(&self.demux, configured);
-                if let Some(caps) = emitted.caps {
-                    out.push(PipelinePacket::CapsChanged(caps)).await?;
-                }
-                send_held(&mut self.held_tags, out).await?;
-                for (payload, timing) in emitted.payloads {
-                    let frame = Frame::from_system_bytes(payload, timing, self.emitted);
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(frame)).await?;
-                }
+            let emitted = self.emitter.convert(&self.demux, configured);
+            if let Some(caps) = emitted.caps {
+                out.push(PipelinePacket::CapsChanged(caps)).await?;
+            }
+            send_held(&mut self.held_tags, out).await?;
+            for (payload, timing) in emitted.payloads {
+                let frame = Frame::from_system_bytes(payload, timing, self.emitted);
+                self.emitted += 1;
+                out.push(PipelinePacket::DataFrame(frame)).await?;
             }
         }
         Ok(())
@@ -702,6 +711,8 @@ impl AsyncElement for FlvDemux {
                     self.announce_tags();
                     let units = self.demux.take_configured_units();
                     self.emit_units(units, true, out).await?;
+                    let last = self.seek.admit_end(0, |_| 0);
+                    self.send_admitted(last, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 // ByteStream caps don't carry geometry; nothing to forward.
@@ -896,12 +907,22 @@ impl FlvDemuxN {
                 unit.keyframe,
                 configured,
             );
-            if let Some(seek_segment) = admitted.segment {
-                self.segment.restart_at(seek_segment);
-            }
-            for configured in admitted {
-                self.emit_unit(port, configured, out).await?;
-            }
+            self.send_admitted(port, admitted, out).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_admitted(
+        &mut self,
+        port: usize,
+        admitted: Admitted<ConfiguredUnit>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(seek_segment) = admitted.segment {
+            self.segment.restart_at(seek_segment);
+        }
+        for configured in admitted {
+            self.emit_unit(port, configured, out).await?;
         }
         Ok(())
     }
@@ -1058,6 +1079,10 @@ impl MultiOutputElement for FlvDemuxN {
                     }
                     let units = self.demux.take_configured_units();
                     self.route_units(units, true, out).await?;
+                    for port in 0..self.emitters.len() {
+                        let last = self.seek.admit_end(port, |_| 0);
+                        self.send_admitted(port, last, out).await?;
+                    }
                     self.seek
                         .end_ports_and_wait_for_seek(self.emitters.len(), out)
                         .await?;

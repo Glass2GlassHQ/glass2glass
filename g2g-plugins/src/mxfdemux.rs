@@ -26,7 +26,7 @@ use g2g_core::{
 
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::capsmismatch::caps_mismatch;
-use crate::demuxseek::{DemuxSeek, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
 use crate::mkvdemux::{prores_stream_from_str, prores_stream_str};
 use crate::mxf::{
     d10_pcm, header_partition_metadata, index_segment, key_kind, partition_pack, random_index_pack,
@@ -1258,6 +1258,14 @@ impl MxfDemuxN {
         let admitted =
             self.seek
                 .admit_reordered(port, pts_ns, unit.timing.dts_ns, resync_point, unit);
+        self.send_admitted(admitted, out).await
+    }
+
+    async fn send_admitted(
+        &mut self,
+        admitted: Admitted<Unit>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
         if let Some(seek_segment) = admitted.segment {
             for port in 0..self.port_caps.len() {
                 out.push_to(port, PipelinePacket::Segment(seek_segment))
@@ -1533,6 +1541,10 @@ impl MultiOutputElement for MxfDemuxN {
                         if matches!(self.read, MxfRead::Head | MxfRead::Whole) {
                             self.emit_whole(out).await?;
                         }
+                    }
+                    for port in 0..self.port_caps.len() {
+                        let last = self.seek.admit_end(port, |unit| unit.timing.duration_ns);
+                        self.send_admitted(last, out).await?;
                     }
                     self.seek
                         .end_ports_and_wait_for_seek(self.port_caps.len(), out)

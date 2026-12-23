@@ -604,17 +604,26 @@ impl OggDemux {
                     self.seek
                         .admit(0, timing.pts_ns, resync_point, (payload, timing))
                 };
-                if let Some(seg) = admitted.segment {
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
-                for (payload, timing) in admitted {
-                    let frame = Frame::from_system_bytes(payload, timing, self.emitted);
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(frame)).await?;
-                }
+                self.send_admitted(admitted, out).await?;
             }
         }
         self.check_chain_codec()
+    }
+
+    async fn send_admitted(
+        &mut self,
+        admitted: Admitted<(Vec<u8>, FrameTiming)>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(seg) = admitted.segment {
+            out.push(PipelinePacket::Segment(seg)).await?;
+        }
+        for (payload, timing) in admitted {
+            let frame = Frame::from_system_bytes(payload, timing, self.emitted);
+            self.emitted += 1;
+            out.push(PipelinePacket::DataFrame(frame)).await?;
+        }
+        Ok(())
     }
 }
 
@@ -1351,6 +1360,8 @@ impl AsyncElement for OggDemux {
                     }
                     // Emit any final packets; the runner's transform arm forwards EOS.
                     self.emit_ready(out).await?;
+                    let last = self.seek.admit_end(0, |(_, timing)| timing.duration_ns);
+                    self.send_admitted(last, out).await?;
                     if self.seek.takes_seeks_after_end() {
                         out.push(PipelinePacket::Eos).await?;
                         self.seek.wait_for_seek_or_shutdown().await;
@@ -1722,6 +1733,15 @@ impl OggDemuxN {
             self.seek
                 .admit(port, unit.timing.pts_ns, resync_point, unit)
         };
+        self.send_admitted(port, admitted, out).await
+    }
+
+    async fn send_admitted(
+        &mut self,
+        port: usize,
+        admitted: Admitted<OggUnit>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
         if let Some(seek_segment) = admitted.segment {
             self.segment.restart_at(seek_segment);
             for port in 0..self.ports.len() {
@@ -2061,6 +2081,10 @@ impl MultiOutputElement for OggDemuxN {
             }
             self.send_opening(units, ended, out).await?;
             if ended {
+                for port in 0..self.ports.len() {
+                    let last = self.seek.admit_end(port, |unit| unit.timing.duration_ns);
+                    self.send_admitted(port, last, out).await?;
+                }
                 self.seek
                     .end_ports_and_wait_for_seek(self.ports.len(), out)
                     .await?;

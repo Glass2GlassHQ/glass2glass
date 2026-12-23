@@ -59,7 +59,7 @@ use crate::outputselector::push_to_every_port;
 use crate::streamtags::{tags_packet, HeldTags};
 
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
-use crate::demuxseek::{DemuxSeek, SharedSegment};
+use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
 use crate::openingunits::{OpeningUnits, UnitPlace};
@@ -755,53 +755,63 @@ impl MkvDemux {
             let admitted = self
                 .seek
                 .admit_reordered(0, presentation_ns, decode_ns, f.keyframe, f);
-            if let Some(seg) = admitted.segment {
-                out.push(PipelinePacket::Segment(shifted_by(seg, priming_ns)))
-                    .await?;
+            self.send_admitted(admitted, priming_ns, out).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_admitted(
+        &mut self,
+        admitted: Admitted<crate::matroska::MkvFrame>,
+        priming_ns: u64,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(seg) = admitted.segment {
+            out.push(PipelinePacket::Segment(shifted_by(seg, priming_ns)))
+                .await?;
+        }
+        for f in admitted {
+            // Stream start: map the first emitted timestamp to running time 0.
+            // Matroska normally starts at 0, so this is usually the identity, but
+            // a file cut from a live recording need not, and every demuxer opens
+            // its stream the same way. A frame presenting earlier than the
+            // stream start, an open-GOP B frame, lowers it.
+            let opening = self
+                .seek
+                .opening_segment(self.opening.segment_start_ns(f.pts_ns));
+            if opening.is_some() {
+                self.presented = presentation_after(f.pts_ns, priming_ns);
             }
-            for f in admitted {
-                // Stream start: map the first emitted timestamp to running time 0.
-                // Matroska normally starts at 0, so this is usually the identity, but
-                // a file cut from a live recording need not, and every demuxer opens
-                // its stream the same way. A frame presenting earlier than the
-                // stream start, an open-GOP B frame, lowers it.
-                let opening = self
-                    .seek
-                    .opening_segment(self.opening.segment_start_ns(f.pts_ns));
-                if opening.is_some() {
-                    self.presented = presentation_after(f.pts_ns, priming_ns);
-                }
-                if let Some(seg) = self.seek.lowered_segment(f.pts_ns).or(opening) {
-                    out.push(PipelinePacket::Segment(within_presentation(
-                        seg,
-                        &self.presented,
-                    )))
-                    .await?;
-                }
-                // The track's decoder-init bytes go in band once, ahead of its first
-                // frame (FLAC STREAMINFO, Opus `OpusHead`).
-                if !self.config_sent {
-                    self.config_sent = true;
-                    for header in config_headers(&self.demux, f.codec, f.track) {
-                        let frame = Frame::from_system_bytes(
-                            header,
-                            FrameTiming {
-                                pts_ns: f.pts_ns,
-                                dts_ns: f.pts_ns,
-                                ..FrameTiming::default()
-                            },
-                            self.emitted,
-                        );
-                        self.emitted += 1;
-                        out.push(PipelinePacket::DataFrame(frame)).await?;
-                    }
-                }
-                let Some(frame) = block_frame(&self.demux, f, self.emitted) else {
-                    continue;
-                };
-                self.emitted += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
+            if let Some(seg) = self.seek.lowered_segment(f.pts_ns).or(opening) {
+                out.push(PipelinePacket::Segment(within_presentation(
+                    seg,
+                    &self.presented,
+                )))
+                .await?;
             }
+            // The track's decoder-init bytes go in band once, ahead of its first
+            // frame (FLAC STREAMINFO, Opus `OpusHead`).
+            if !self.config_sent {
+                self.config_sent = true;
+                for header in config_headers(&self.demux, f.codec, f.track) {
+                    let frame = Frame::from_system_bytes(
+                        header,
+                        FrameTiming {
+                            pts_ns: f.pts_ns,
+                            dts_ns: f.pts_ns,
+                            ..FrameTiming::default()
+                        },
+                        self.emitted,
+                    );
+                    self.emitted += 1;
+                    out.push(PipelinePacket::DataFrame(frame)).await?;
+                }
+            }
+            let Some(frame) = block_frame(&self.demux, f, self.emitted) else {
+                continue;
+            };
+            self.emitted += 1;
+            out.push(PipelinePacket::DataFrame(frame)).await?;
         }
         Ok(())
     }
@@ -944,6 +954,10 @@ impl AsyncElement for MkvDemux {
                     // Emit any final frames; the runner's transform arm forwards EOS.
                     self.demux.finish();
                     self.emit_ready(true, out).await?;
+                    let last = self.seek.admit_end(0, |f| f.duration_ns);
+                    let track = Self::selected_track(&self.demux, self.stream, self.track_number);
+                    let priming_ns = track.map_or(0, |track| track_priming_ns(&self.demux, track));
+                    self.send_admitted(last, priming_ns, out).await?;
                     if self.seek.takes_seeks_after_end() {
                         out.push(PipelinePacket::Eos).await?;
                         self.seek.wait_for_seek_or_shutdown().await;
@@ -1960,12 +1974,7 @@ impl MkvDemuxN {
                 let admitted =
                     self.seek
                         .admit_reordered(port, presentation_ns, decode_ns, f.keyframe, f);
-                if let Some(seek_segment) = admitted.segment {
-                    self.segment.restart_at(seek_segment);
-                }
-                for f in admitted {
-                    self.emit_frame(port, f, out).await?;
-                }
+                self.send_admitted(port, admitted, out).await?;
             }
             if !is_text {
                 self.send_text_gaps(pts_ns.saturating_sub(TEXT_LAG_NS), out)
@@ -1998,6 +2007,21 @@ impl MkvDemuxN {
                 .send_before_unit(port, start_ns, None, 0, out)
                 .await?;
             out.push_to(port, gap).await?;
+        }
+        Ok(())
+    }
+
+    async fn send_admitted(
+        &mut self,
+        port: usize,
+        admitted: Admitted<crate::matroska::MkvFrame>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        if let Some(seek_segment) = admitted.segment {
+            self.segment.restart_at(seek_segment);
+        }
+        for f in admitted {
+            self.emit_frame(port, f, out).await?;
         }
         Ok(())
     }
@@ -2231,6 +2255,10 @@ impl MultiOutputElement for MkvDemuxN {
                     }
                     self.demux.finish();
                     self.route_frames(true, out).await?;
+                    for port in 0..self.ports.len() {
+                        let last = self.seek.admit_end(port, |f| f.duration_ns);
+                        self.send_admitted(port, last, out).await?;
+                    }
                     self.seek
                         .end_ports_and_wait_for_seek(self.ports.len(), out)
                         .await?;

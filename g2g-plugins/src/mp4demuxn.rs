@@ -47,7 +47,7 @@ use g2g_core::{
 };
 
 use crate::cenc::FileWindow;
-use crate::demuxseek::{with_stream_time, DemuxSeek};
+use crate::demuxseek::{with_stream_time, Admitted, DemuxSeek};
 use crate::demuxstreams::{confirm_selection, map_ports, take_selection};
 #[cfg(feature = "mp4-cenc")]
 use crate::fmp4::SampleDecrypt;
@@ -1380,6 +1380,8 @@ impl Mp4DemuxN {
             let samples = self.tile_sets.finish()?;
             self.emit_fragment(&forwarded, consumed..consumed, samples, out)
                 .await?;
+            let framerates = alloc::vec![None; forwarded.len()];
+            self.send_last_samples(&forwarded, &framerates, out).await?;
         }
         self.tracks = Some(tracks);
         if consumed > 0 {
@@ -1610,7 +1612,8 @@ impl Mp4DemuxN {
             .map(|track| track_framerate_q16(&self.buf, track))
             .collect::<Vec<_>>();
         self.emit_samples(&forwarded, &framerates, samples, out)
-            .await
+            .await?;
+        self.send_last_samples(&forwarded, &framerates, out).await
     }
 
     // a HEIF or AVIF file keeps its picture as an item of a top-level meta and has no moov
@@ -1754,6 +1757,18 @@ impl Mp4DemuxN {
         let admitted =
             self.seek
                 .admit_reordered(port, presentation_ns, decode_ns, sample.keyframe, sample);
+        self.send_admitted(tracks, framerates_q16, port, admitted, out)
+            .await
+    }
+
+    async fn send_admitted(
+        &mut self,
+        tracks: &[TrackHeader],
+        framerates_q16: &[Option<u32>],
+        port: usize,
+        admitted: Admitted<Sample>,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
         if let Some(seek_segment) = admitted.segment {
             self.seek_segment = Some(seek_segment);
             for announced_port in 0..self.announced.len() {
@@ -1763,7 +1778,22 @@ impl Mp4DemuxN {
             }
         }
         for sample in admitted {
+            let track_id = self.port_track_ids[port].expect("a port with samples has a track");
             self.emit_sample(tracks, framerates_q16, port, track_id, sample, out)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn send_last_samples(
+        &mut self,
+        tracks: &[TrackHeader],
+        framerates_q16: &[Option<u32>],
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        for port in 0..self.ports.len() {
+            let last = self.seek.admit_end(port, |sample| sample.duration_ns);
+            self.send_admitted(tracks, framerates_q16, port, last, out)
                 .await?;
         }
         Ok(())
@@ -1824,6 +1854,8 @@ impl Mp4DemuxN {
         if input == ByteInput::Ended && stream.next == stream.order.len() {
             let samples = self.tile_sets.finish()?;
             self.emit_stored(stream, tracks, samples, out).await?;
+            self.send_last_samples(tracks, &stream.framerates_q16, out)
+                .await?;
         }
         let keep_from = stream.lowest_offset_from[stream.next].max(stream.skip_below);
         let unneeded = keep_from
