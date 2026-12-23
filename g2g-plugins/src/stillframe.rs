@@ -59,7 +59,10 @@ fn opens_image(tail: &[u8], signatures: &[&[u8]]) -> bool {
         .any(|signature| tail.starts_with(signature) || signature.starts_with(tail))
 }
 
-fn image_length(data: &[u8], frame_length: FrameLength) -> Result<Option<usize>, G2gError> {
+fn image_length(
+    data: &[u8],
+    frame_length: &mut impl FnMut(&[u8]) -> Result<Option<usize>, G2gError>,
+) -> Result<Option<usize>, G2gError> {
     match frame_length(data)? {
         Some(0) => Err(G2gError::CapsMismatch),
         length => Ok(length),
@@ -80,7 +83,7 @@ impl ImageAssembler {
     pub(crate) fn push(
         &mut self,
         bytes: &[u8],
-        frame_length: FrameLength,
+        mut frame_length: impl FnMut(&[u8]) -> Result<Option<usize>, G2gError>,
         signatures: &[&[u8]],
     ) -> Result<Vec<Vec<u8>>, G2gError> {
         if self.pending.len().saturating_add(bytes.len()) > self.max_bytes {
@@ -90,7 +93,7 @@ impl ImageAssembler {
 
         let mut images = Vec::new();
         loop {
-            match image_length(&self.pending, frame_length) {
+            match image_length(&self.pending, &mut frame_length) {
                 Ok(None) => break,
                 Ok(Some(length)) => {
                     let rest = self.pending.split_off(length);
@@ -114,7 +117,7 @@ impl ImageAssembler {
     pub(crate) fn push_skipping_padding(
         &mut self,
         bytes: &[u8],
-        frame_length: FrameLength,
+        mut frame_length: FrameLength,
         signatures: &[&[u8]],
     ) -> Result<Vec<Vec<u8>>, G2gError> {
         if self.pending.len().saturating_add(bytes.len()) > self.max_bytes {
@@ -126,7 +129,7 @@ impl ImageAssembler {
         let mut images = Vec::new();
         loop {
             self.drop_padding(signatures);
-            match image_length(&self.pending, frame_length) {
+            match image_length(&self.pending, &mut frame_length) {
                 Ok(None) => break,
                 Ok(Some(length)) => {
                     let rest = self.pending.split_off(length);
