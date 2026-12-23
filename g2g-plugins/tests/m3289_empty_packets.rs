@@ -83,3 +83,14 @@ async fn an_empty_packet_does_not_end_the_sound() {
     assert!(!expected.is_empty());
     assert!(samples == expected, "the same samples");
 }
+
+#[tokio::test]
+async fn a_flac_stream_that_ends_ahead_of_its_header_ends_without_an_error() {
+    let caps = Caps::Audio {
+        format: AudioFormat::Flac,
+        channels: 1,
+        sample_rate: 8_000,
+        channel_layout: ChannelLayout::UNSPECIFIED,
+    };
+    assert!(decoded(FfmpegAudioDec::new(), &caps, &[]).await.is_empty());
+}

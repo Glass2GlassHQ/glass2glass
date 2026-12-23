@@ -752,6 +752,18 @@ impl<U> DemuxSeek<U> {
         Admitted::release(None, core::mem::take(&mut discard.kept), Some(unit))
     }
 
+    // no unit follows the last one, which plays when the target is ahead of its end
+    pub(crate) fn admit_last_unit(&mut self, port: usize, end_ns: u64) -> Admitted<U> {
+        let target_ns = self.discard_target_ns(end_ns);
+        let Some(target_ns) = target_ns.filter(|target_ns| *target_ns < end_ns) else {
+            return Admitted::empty();
+        };
+        match self.port_discard(port).kept.pop() {
+            Some(last) => self.reach_target(port, target_ns, target_ns, last),
+            None => Admitted::empty(),
+        }
+    }
+
     // a port with no unit up to `until_ns` reaches the target without one, so what it kept goes out
     pub(crate) fn release_kept(&mut self, port: usize, until_ns: u64) -> Vec<U> {
         if !self
@@ -1040,6 +1052,30 @@ mod tests {
             Err(G2gError::SeekRefused),
             "a source that ended at this Eos never repositions"
         );
+    }
+
+    #[test]
+    fn a_target_inside_the_last_unit_is_reached_at_the_end() {
+        const LAST_PTS_NS: u64 = TARGET_NS - 10;
+        for (end_ns, reached) in [(TARGET_NS + 10, true), (TARGET_NS, false)] {
+            let app = SeekController::new();
+            let mut s = DemuxSeek::default();
+            s.with(app.clone(), SeekController::new());
+            s.note_stream_start(0);
+            app.seek(Seek::flush_to(TARGET_NS));
+            assert!(s.poll_request());
+            assert!(s.on_flush());
+            assert_eq!(
+                units(s.admit(0, LAST_PTS_NS, true, LAST_PTS_NS)),
+                (None, vec![])
+            );
+            let expected = if reached {
+                (Some(TARGET_NS), vec![LAST_PTS_NS])
+            } else {
+                (None, vec![])
+            };
+            assert_eq!(units(s.admit_last_unit(0, end_ns)), expected);
+        }
     }
 
     #[test]

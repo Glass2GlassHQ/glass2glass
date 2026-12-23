@@ -644,6 +644,8 @@ impl AsyncElement for FlacParse {
                         return Ok(());
                     }
                     self.flush_last_frame(out).await?;
+                    let last_frame = self.seek.admit_last_unit(0, self.clock.counted_ns());
+                    crate::compressed_audio_passthrough::push_admitted(last_frame, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 // The previous stream's last frame goes out ahead of a new segment

@@ -526,8 +526,8 @@ impl AsyncElement for FfmpegAudioDec {
                     if let Some(d) = self.decoder.as_mut() {
                         d.send_eof()
                             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+                        self.drain(&mut decoded)?;
                     }
-                    self.drain(&mut decoded)?;
                 }
                 PipelinePacket::Segment(segment) => {
                     self.output.forward_segment(segment, out).await?;
