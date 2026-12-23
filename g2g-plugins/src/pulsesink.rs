@@ -16,37 +16,45 @@
 //!
 //! ## Threading and pacing
 //!
-//! The libpulse "simple" API (`pa_simple_write`) is blocking, so all of it runs
-//! on a dedicated worker spun up at `configure_pipeline`, exactly as in
-//! `AlsaSink` / `WasapiSink`. The blocking write *is* the pacing: it returns
-//! once the server-side buffer has room, which is why the stream asks for a
-//! bounded buffer instead of pulse's multi-second default (see
-//! [`buffer_attr`]). On `Eos` the worker drains the buffer (`pa_simple_drain`)
-//! so the tail is not cut off.
+//! A `pa_stream` runs on a dedicated worker spun up at `configure_pipeline`,
+//! exactly as in `AlsaSink` / `WasapiSink`. The worker iterates the libpulse
+//! mainloop itself, so every libpulse call is on that one thread. A write waits
+//! until the server-side buffer has room, and that wait *is* the pacing, which
+//! is why the stream asks for a bounded buffer instead of pulse's multi-second
+//! default (see [`buffer_attr`]). A pause corks the stream. On `Eos` the worker
+//! drains the buffer so the tail is not cut off.
 //!
 //! ## Clock
 //!
 //! Like `AlsaSink`, this sink offers a playout-disciplined [`DriftClock`] at
 //! [`ClockPriority::AudioProvider`](g2g_core::ClockPriority::AudioProvider) (the `provide-clock` property, default on),
 //! so audio is the A/V sync master. The worker feeds it one observation per
-//! write, taking the playout position from `pa_simple_get_latency` (pulse's
-//! analog of `snd_pcm_delay`, and already inclusive of the device latency).
+//! write, taking the playout position from `pa_stream_get_time` right after a
+//! timing update from the server. The stream has no `INTERPOLATE_TIMING`:
+//! libpulse's interpolated position falls up to 109 ms behind on PipeWire.
 
+use core::cell::{Cell, RefCell};
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
 use libpulse_binding::def::BufferAttr;
+use libpulse_binding::error::Code;
+use libpulse_binding::mainloop::standard::Mainloop;
+use libpulse_binding::operation::{Operation, State as OperationState};
 use libpulse_binding::sample::Spec;
-use libpulse_binding::stream::Direction;
+use libpulse_binding::stream::{
+    FlagSet as StreamFlagSet, Latency, SeekMode, State as StreamState, Stream,
+};
 use libpulse_binding::time::MicroSeconds;
-use libpulse_simple_binding::Simple;
 
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ClockCandidate, ClockSync, ConfigureOutcome,
@@ -65,7 +73,7 @@ use g2g_core::pcm_caps_any_rate_and_channels;
 /// Default server-side buffer (`buffer-time`), in playout time. Bounds it the way `AlsaSink`
 /// bounds its ALSA ring: pulse's default target is a couple of seconds, so a
 /// source that runs faster than real time queues the whole stream without
-/// `pa_simple_write` ever blocking, which both defeats the pacing this sink
+/// a write ever waiting, which both defeats the pacing this sink
 /// relies on and pins the reported latency at the full backlog, leaving the
 /// playout clock with no frames played to observe.
 const DEFAULT_BUFFER_US: u32 = 200_000;
@@ -209,16 +217,13 @@ impl AsyncElement for PulseSink {
             },
         );
 
-        let mut clock_offset = DeviceClockOffset::default();
         self.link.open(
             "g2g-pulsesink",
             absolute_caps,
             &mut self.output,
             fallback,
-            move |device| open_stream(&app_name, device, &spec, buffer_us),
-            move |simple, rx, gate| {
-                play(simple, &spec, rx, gate, &written, &clock, &mut clock_offset)
-            },
+            move |device| PlaybackStream::open(&app_name, device, &spec, buffer_us),
+            move |stream, rx, gate| play(stream, &spec, rx, gate, &written, &clock),
         )?;
         self.caps = Some(absolute_caps.clone());
         Ok(ConfigureOutcome::Accepted)
@@ -371,38 +376,200 @@ impl PadTemplates for PulseSink {
 }
 
 // =================================================================
-// Worker thread: blocking libpulse simple write
+// Worker thread: a libpulse stream on the worker's mainloop
 // =================================================================
 
-fn open_stream(
-    app_name: &str,
-    device: &str,
-    spec: &Spec,
-    buffer_us: u32,
-) -> Result<Simple, G2gError> {
-    let map = pulse_map(spec.channels);
-    let attr = buffer_attr(spec, buffer_us);
-    Simple::new(
-        None,     // default server
-        app_name, // application name
-        Direction::Playback,
-        (!device.is_empty()).then_some(device),
-        "playback", // stream description
-        spec,
-        map.as_ref(),
-        Some(&attr),
-    )
-    .map_err(|e| G2gError::Hardware(HardwareError::PulseAudio(e.0)))
+fn pulse_error(code: i32) -> G2gError {
+    G2gError::Hardware(HardwareError::PulseAudio(code))
+}
+
+fn last_error(context: &Context) -> G2gError {
+    pulse_error(context.errno().0)
+}
+
+fn wait_for_event(mainloop: &mut Mainloop, context: &Context) -> Result<(), G2gError> {
+    if mainloop.iterate(true).is_success() && context.get_state().is_good() {
+        return Ok(());
+    }
+    Err(last_error(context))
+}
+
+type StreamOperation = fn(&mut Stream, Option<Box<dyn FnMut(bool)>>) -> Operation<dyn FnMut(bool)>;
+
+// fields drop in this order, and libpulse needs the mainloop until the other two are freed
+struct PlaybackStream {
+    stream: RefCell<Stream>,
+    context: Context,
+    mainloop: RefCell<Mainloop>,
+    bytes_per_frame: usize,
+}
+
+impl Drop for PlaybackStream {
+    fn drop(&mut self) {
+        self.context.disconnect();
+    }
+}
+
+impl PlaybackStream {
+    fn open(app_name: &str, device: &str, spec: &Spec, buffer_us: u32) -> Result<Self, G2gError> {
+        let mut mainloop = Mainloop::new().ok_or(pulse_error(Code::Internal as i32))?;
+        let mut context =
+            Context::new(&mainloop, app_name).ok_or(pulse_error(Code::Internal as i32))?;
+        context
+            .connect(None, ContextFlagSet::NOFLAGS, None)
+            .map_err(|_| last_error(&context))?;
+        while context.get_state() != ContextState::Ready {
+            wait_for_event(&mut mainloop, &context)?;
+        }
+        let map = pulse_map(spec.channels);
+        let mut stream = Stream::new(&mut context, "playback", spec, map.as_ref())
+            .ok_or_else(|| last_error(&context))?;
+        stream
+            .connect_playback(
+                (!device.is_empty()).then_some(device),
+                Some(&buffer_attr(spec, buffer_us)),
+                StreamFlagSet::ADJUST_LATENCY,
+                None,
+                None,
+            )
+            .map_err(|_| last_error(&context))?;
+        let playback = Self {
+            stream: RefCell::new(stream),
+            context,
+            mainloop: RefCell::new(mainloop),
+            bytes_per_frame: spec.frame_size(),
+        };
+        while playback.stream.borrow().get_state() != StreamState::Ready {
+            playback.wait()?;
+        }
+        Ok(playback)
+    }
+
+    fn last_error(&self) -> G2gError {
+        last_error(&self.context)
+    }
+
+    fn check_connected(&self) -> Result<(), G2gError> {
+        if self.stream.borrow().get_state().is_good() {
+            return Ok(());
+        }
+        Err(self.last_error())
+    }
+
+    fn wait(&self) -> Result<(), G2gError> {
+        wait_for_event(&mut self.mainloop.borrow_mut(), &self.context)?;
+        self.check_connected()
+    }
+
+    fn complete(&self, start: StreamOperation) -> Result<(), G2gError> {
+        // the libpulse binding panics when an operation starts on a stream that failed
+        self.check_connected()?;
+        let succeeded = Rc::new(Cell::new(false));
+        let on_done = Rc::clone(&succeeded);
+        let operation = start(
+            &mut self.stream.borrow_mut(),
+            Some(Box::new(move |success| on_done.set(success))),
+        );
+        while operation.get_state() == OperationState::Running {
+            self.wait()?;
+        }
+        if succeeded.get() {
+            return Ok(());
+        }
+        Err(self.last_error())
+    }
+
+    fn is_corked(&self) -> Result<bool, G2gError> {
+        self.stream
+            .borrow()
+            .is_corked()
+            .map_err(|_| self.last_error())
+    }
+
+    fn write(&mut self, pcm: &[u8]) -> Result<(), G2gError> {
+        // the libpulse binding asserts on a write of part of a sample frame
+        if !pcm.len().is_multiple_of(self.bytes_per_frame) {
+            return Err(pulse_error(Code::Invalid as i32));
+        }
+        // a pipeline stopped out of a pause never resumes the device
+        if self.is_corked()? {
+            self.flush()?;
+            self.resume()?;
+        }
+        let mut unwritten = pcm;
+        while !unwritten.is_empty() {
+            let room = self
+                .stream
+                .borrow()
+                .writable_size()
+                .ok_or_else(|| self.last_error())?;
+            let whole_frames = room - room % self.bytes_per_frame;
+            if whole_frames == 0 {
+                self.wait()?;
+                continue;
+            }
+            let (chunk, rest) = unwritten.split_at(whole_frames.min(unwritten.len()));
+            self.stream
+                .borrow_mut()
+                .write(chunk, None, 0, SeekMode::Relative)
+                .map_err(|_| self.last_error())?;
+            unwritten = rest;
+        }
+        Ok(())
+    }
+
+    fn flush(&self) -> Result<(), G2gError> {
+        self.complete(Stream::flush)
+    }
+
+    fn drain(&self) -> Result<(), G2gError> {
+        // pulse never finishes draining a corked stream
+        if self.is_corked()? {
+            return Ok(());
+        }
+        self.complete(Stream::drain)
+    }
+
+    // without INTERPOLATE_TIMING libpulse's time and latency are the ones of the last timing update
+    fn update_timing(&self) -> Result<(), G2gError> {
+        self.complete(Stream::update_timing_info)
+    }
+}
+
+impl PausableDevice for PlaybackStream {
+    fn pause(&mut self) -> Result<(), G2gError> {
+        self.complete(Stream::cork)
+    }
+
+    fn resume(&mut self) -> Result<(), G2gError> {
+        self.complete(Stream::uncork)
+    }
+
+    fn still_playing_after_pause_ns(&self) -> Result<u64, G2gError> {
+        Ok(0)
+    }
+
+    fn delay_ns(&self) -> Result<u64, G2gError> {
+        self.update_timing()?;
+        let latency = self
+            .stream
+            .borrow()
+            .get_latency()
+            .map_err(|_| self.last_error())?;
+        Ok(match latency {
+            Latency::Positive(latency) => latency.0.saturating_mul(1_000),
+            Latency::Negative(_) | Latency::None => 0,
+        })
+    }
 }
 
 fn play(
-    simple: Simple,
+    mut stream: PlaybackStream,
     spec: &Spec,
     rx: &CommandReceiver<DeviceCmd>,
     gate: &mut PlayoutGate,
     written: &AtomicU64,
     clock: &DriftClock,
-    clock_offset: &mut DeviceClockOffset,
 ) -> PlayEnd {
     let Some((format, _)) = FORMATS.iter().find(|(_, pulse)| *pulse == spec.format) else {
         return PlayEnd::Failed(G2gError::CapsMismatch);
@@ -411,7 +578,8 @@ fn play(
         Ok(geometry) => geometry,
         Err(error) => return PlayEnd::Failed(error),
     };
-    let mut device = PulsePause { simple: &simple };
+    let mut clock_offset = DeviceClockOffset::default();
+    let mut observed_read_index = 0;
     let end = loop {
         match gate.recv(rx) {
             Ok(None) => {}
@@ -424,17 +592,11 @@ fn play(
                     rx,
                     payload.as_slice(),
                     geometry,
-                    &mut device,
-                    |device, slice| {
-                        device
-                            .simple
-                            .write(slice)
-                            .map_err(|e| G2gError::Hardware(HardwareError::PulseAudio(e.0)))?;
+                    &mut stream,
+                    |stream, slice| {
+                        stream.write(slice)?;
                         written.fetch_add(slice.len() as u64, Ordering::Relaxed);
-                        // After the blocking write returns (at ~the device rate), feed
-                        // the drift clock one playout observation.
-                        discipline_clock(device.simple, spec, written, clock, clock_offset);
-                        Ok(())
+                        discipline_clock(stream, clock, &mut clock_offset, &mut observed_read_index)
                     },
                 );
                 if let Err(error) = played {
@@ -442,8 +604,8 @@ fn play(
                 }
             }
             Ok(Some(DeviceStep::Flush)) => {
-                if let Err(e) = simple.flush() {
-                    return PlayEnd::Failed(G2gError::Hardware(HardwareError::PulseAudio(e.0)));
+                if let Err(error) = stream.flush() {
+                    return PlayEnd::Failed(error);
                 }
             }
             Ok(Some(DeviceStep::SwitchDevice(device))) => break PlayEnd::SwitchDevice(device),
@@ -451,63 +613,35 @@ fn play(
         }
     };
     // Play out whatever is still buffered, then stop.
-    let _ = simple.drain();
+    let _ = stream.drain();
     end
 }
 
-struct PulsePause<'a> {
-    simple: &'a Simple,
-}
-
-// libpulse's simple api has no cork, so a paused stream plays out its buffer and underruns
-impl PausableDevice for PulsePause<'_> {
-    fn pause(&mut self) -> Result<(), G2gError> {
-        Ok(())
-    }
-
-    fn resume(&mut self) -> Result<(), G2gError> {
-        Ok(())
-    }
-
-    fn still_playing_after_pause_ns(&self) -> Result<u64, G2gError> {
-        self.delay_ns()
-    }
-
-    fn delay_ns(&self) -> Result<u64, G2gError> {
-        let latency = self
-            .simple
-            .get_latency()
-            .map_err(|e| G2gError::Hardware(HardwareError::PulseAudio(e.0)))?;
-        Ok(latency.0.saturating_mul(1_000))
-    }
-}
-
-/// Feed the drift clock one `(monotonic_now, played_ns)` observation. Bytes
-/// actually played = bytes handed to `pa_simple_write` minus the latency the
-/// server still reports (the queue plus the device's own, pulse's analog of
-/// `snd_pcm_delay`), both converted to time through the stream spec. That is the
-/// true playout position, which drifts from wall time at the hardware's real
-/// rate. The local time is sampled next to the latency query so the pair lines up.
 fn discipline_clock(
-    simple: &Simple,
-    spec: &Spec,
-    written: &AtomicU64,
+    stream: &PlaybackStream,
     clock: &DriftClock,
     clock_offset: &mut DeviceClockOffset,
-) {
+    observed_read_index: &mut i64,
+) -> Result<(), G2gError> {
+    stream.update_timing()?;
     let local_ns = clock.reference_now();
-    // A failed latency query (stream not running yet) yields no usable playout
-    // position; skip rather than feed a bogus sample.
-    let Ok(latency) = simple.get_latency() else {
-        return;
+    let mut pulse = stream.stream.borrow_mut();
+    let Some(read_index) = pulse.get_timing_info().map(|timing| timing.read_index) else {
+        return Ok(());
     };
-    let written_us = spec.bytes_to_usec(written.load(Ordering::Relaxed)).0;
-    let played_us = written_us.saturating_sub(latency.0);
-    if played_us == 0 {
-        return;
+    // PipeWire repeats a position for a whole quantum, 43 ms on a null sink, while the first writes take under 1 ms
+    if read_index == *observed_read_index {
+        return Ok(());
     }
-    let master_ns = clock_offset.master_ns(clock, local_ns, played_us.saturating_mul(1_000));
+    let played = pulse.get_time().map_err(|_| stream.last_error())?;
+    // pulse reports zero until the audio has passed the device's own buffer
+    let Some(played) = played.filter(|played| played.0 > 0) else {
+        return Ok(());
+    };
+    *observed_read_index = read_index;
+    let master_ns = clock_offset.master_ns(clock, local_ns, played.0.saturating_mul(1_000));
     clock.observe(local_ns, master_ns);
+    Ok(())
 }
 
 #[cfg(test)]

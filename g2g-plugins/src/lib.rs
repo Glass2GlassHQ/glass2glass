@@ -2519,7 +2519,7 @@ mod audioskew;
 // ALSA device discovery: the PCM hint list as capture / playback devices.
 #[cfg(all(target_os = "linux", any(feature = "alsa-sink", feature = "alsa-src")))]
 pub mod alsadevice;
-// PulseAudio / PipeWire-pulse via the blocking libpulse "simple" API.
+// PulseAudio / PipeWire-pulse via libpulse.
 #[cfg(all(
     target_os = "linux",
     any(feature = "pulse-sink", feature = "pulse-src")

@@ -893,13 +893,13 @@ ptp = ["std", "dep:libc", "dep:socket2"]
 # (clock_gettime); implies std; pulls libc.
 latency-bench = ["std", "dep:libc"]
 # Linux PulseAudio render sink (PulseSink): plays interleaved PCM on the default
-# PulseAudio / PipeWire-pulse server via the blocking libpulse "simple" API on a
-# worker thread. Pulls libpulse-binding + libpulse-simple-binding (link libpulse).
+# PulseAudio / PipeWire-pulse server via a libpulse stream on a worker thread.
+# Pulls libpulse-binding (links libpulse).
 # Linux-only, implies std.
-pulse-sink = ["std", "dep:libpulse-binding", "dep:libpulse-simple-binding", "dep:libc"]
+pulse-sink = ["std", "dep:libpulse-binding", "dep:libc"]
 # Linux PulseAudio capture source (PulseSrc): records interleaved PCM from a
 # PulseAudio / PipeWire-pulse source via the blocking libpulse "simple" API on a
-# worker thread, the input mirror of PulseSink. Same bindings as `pulse-sink`.
+# worker thread, the input mirror of PulseSink.
 # Linux-only, implies std.
 pulse-src = ["std", "dep:libpulse-binding", "dep:libpulse-simple-binding"]
 # Linux PipeWire audio render sink + capture source (PipeWireSink / PipeWireSrc):
@@ -1450,7 +1450,8 @@ khronos-egl = { version = "6", optional = true, features = ["dynamic"] }
 wayland-egl = { version = "0.32", optional = true }
 # Linux audio output / capture backends. All link system libraries via
 # pkg-config and are Linux-only.
-# PulseAudio render sink (pulse-sink): the blocking "simple" API + the binding.
+# PulseAudio render sink (pulse-sink): the binding. Capture source (pulse-src):
+# the blocking "simple" API as well.
 libpulse-binding = { version = "2", optional = true, default-features = false }
 libpulse-simple-binding = { version = "2", optional = true, default-features = false }
 # PipeWire src/sink (pipewire): the high-level pipewire-rs crate (re-exports spa

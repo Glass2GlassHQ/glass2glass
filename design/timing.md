@@ -116,6 +116,15 @@ elected clock is the disciplined audio timeline rather than raw wall time, video
 presentation follows audio, giving true A/V sync. A `LiveSource` capture clock
 still wins when present, so a live pipeline paces to capture.
 
+`PulseSink` requests a timing update from the server after each write and takes
+the position from `pa_stream_get_time`. Its `pa_stream` has no
+`INTERPOLATE_TIMING`, because libpulse's interpolated position falls up to 109 ms
+behind on PipeWire in the first seconds. The clock gets an observation only when
+the server's read index has moved: PipeWire repeats a position for a whole
+quantum, and the writes that fill an empty buffer take under 1 ms. The read index
+includes the quantum being played, so the clock moves by the difference when
+PipeWire changes its quantum.
+
 `PipeWireSink` offers the same `AudioProvider` clock on the PipeWire path. Its
 realtime process callback probes `pw_stream_get_time_n` via `pipewire-sys`, the
 0.8 safe binding having no wrapper, and feeds the graph tick counter, scaled
@@ -158,10 +167,9 @@ clipping does, so a seek target between two samples still gets a deadline.
 
 While the pipeline is out of `Playing` the device thread pauses the device:
 `snd_pcm_pause`, `IAudioClient::Stop`, `AudioQueuePause`, AAudio
-`request_pause`, or silence from the PipeWire callback. PulseAudio's simple API
-has no cork, so it plays out its buffer and underruns. Writes go out in 20 ms
-slices so a pause lands within one slice. The device resumes at play time plus
-the audio it played past the pause. 100 ms after each start or resume the gate
+`request_pause`, `pa_stream_cork`, or silence from the PipeWire callback. Writes
+go out in 20 ms slices so a pause lands within one slice. The device resumes at
+play time plus the audio it played past the pause. 100 ms after each start or resume the gate
 compares the playing position (samples handed out minus the device delay)
 against the start timeline and drops audio or plays silence when it is more than
 10 ms off, since pipewire-alsa loses 5 to 20 ms on an unpause.
@@ -200,7 +208,8 @@ check of which clock won. The playout clock is now disciplined whether or not
 `OutputDevice` (`audiooutput.rs`) queues a `SwitchDevice` command behind the
 samples already sent, so the worker drains the old device, opens the new one and
 plays on in order. The sample counter the playout clock is fitted against keeps
-counting across the switch, so the clock does not jump. With
+counting across the switch, so the clock does not jump. `pulsesink` takes its
+position from the new stream, against a fresh `DeviceClockOffset`. With
 `continue-on-error`, as in gst's `wasapi2sink`, a device that fails to open,
 fails a write or disappears posts `BusMessage::Warning`, and the worker keeps
 taking buffers at their real-time rate with no device, advancing the same

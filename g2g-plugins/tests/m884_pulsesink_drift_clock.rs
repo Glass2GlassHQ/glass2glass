@@ -10,7 +10,7 @@
 //! provides from the server's latency query. It plays a short tone, then checks
 //! that (1) the sink offers its clock to election as an `AudioProvider` (so
 //! audio outranks a video sink's plain `Provider`), (2) the worker fed the clock
-//! multiple `pa_simple_get_latency` observations, (3) the estimated playout rate
+//! multiple server position observations, (3) the estimated playout rate
 //! is a sane ~1.0x (both timelines are real time), and (4) the clock is live (its
 //! `now_ns()` advances across a real sleep).
 //!

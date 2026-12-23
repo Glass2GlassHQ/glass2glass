@@ -337,9 +337,10 @@ to a file (`m2039_pipewire_camera`), and it needs `media.type=Video` in its
 The audible-output end of the audio path on Linux mirrors the Windows-only
 `WasapiSink` across the three Linux audio stacks. Each is a `std`-gated element
 with a dedicated render worker thread: `AlsaSink` (`alsa-sink`, libasound,
-lowest level), `PulseSink` (`pulse-sink`, the blocking libpulse "simple" API),
-and `PipeWireSink` (`pipewire`). ALSA and Pulse backpressure through the
-blocking write. PipeWire's `process` callback pulls on its own clock and cannot
+lowest level), `PulseSink` (`pulse-sink`, a libpulse `pa_stream` on a mainloop
+the worker thread iterates), and `PipeWireSink` (`pipewire`). ALSA backpressures
+through the blocking write, Pulse by waiting until the server-side buffer has
+room. PipeWire's `process` callback pulls on its own clock and cannot
 backpressure, so that sink's hand-off queue is leaky, bounded to about 1 s and
 dropping the oldest bytes, the `LinkPolicy::DropOldest` analog for an external
 clock. All accept interleaved `PcmS16Le` and `PcmF32Le` and reject compressed

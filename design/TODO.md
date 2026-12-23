@@ -428,9 +428,9 @@ libraries installed.
   soak of `PtpClient` (host/root/reference-gear gated); a direct PHC
   (`/dev/ptpN`) read; hardware RX/TX timestamping for uncompressed ST 2110-20
   timing; BMCA/Announce, peer-delay, unicast.
-- **`pulsesink` position on PipeWire:** libpulse's interpolated latency drifts up to
-  109 ms from the real playout in the first seconds. Replace `pa_simple` with a
-  `pa_stream` that has no `INTERPOLATE_TIMING` and updates its timing after each write.
+- **`pulsesink` clock across a PipeWire quantum change:** the clock moves by up to
+  43 ms when another client starts or stops with a different quantum. The pulse
+  protocol does not report the quantum.
 - **Skew slaving on a real device:** run an audio sink under a `mpegtslivesrc`
   clock from a sender whose clock runs measurably off the receiver's, and
   confirm the corrections hold sync over an hour. Run `aaudiosink`'s playout
