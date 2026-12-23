@@ -25,12 +25,11 @@ use core::num::NonZeroU8;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+#[cfg(unix)]
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use std::net::UdpSocket;
-
-use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_period_ns};
+use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::frame::Frame;
 use g2g_core::meta::AnalyticsMeta;
 use g2g_core::query::LatencyReport;
@@ -45,7 +44,10 @@ use g2g_core::{
 use crate::arrivalstamp::RtpArrivalTimeline;
 use crate::filesink::io_err;
 use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
-use crate::st2110pacing::{PacedSender, Pacer, PacingProfile};
+use crate::st2110net::{
+    payload_type_property, port_property, PacedRtpOutput, RtpBinding, RtpDestination,
+    HOST_PROPERTY, MAX_PACKET_PROPERTY, PACING_PROPERTY, SSRC_PROPERTY,
+};
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 #[cfg(unix)]
 use crate::st2110serial::{SerialRtpInput, LOG_CATEGORY as SERIAL_LOG_CATEGORY};
@@ -53,18 +55,6 @@ use g2g_core::caps_parse::parse_raw_format;
 use g2g_core::st2110video::{
     Sampling, St2110VideoDepacketizer, St2110VideoFrame, St2110VideoPacketizer,
 };
-
-/// The frame period from a `Caps::RawVideo` framerate, or 0 if not fixed (do
-/// not pace).
-fn caps_frame_period_ns(caps: &Caps) -> u64 {
-    match caps {
-        Caps::RawVideo {
-            framerate: Rate::Fixed(q16),
-            ..
-        } => framerate_q16_period_ns(*q16).unwrap_or(0),
-        _ => 0,
-    }
-}
 
 fn any_geometry_sampling_formats() -> CapsSet {
     let alternatives = [
@@ -115,28 +105,19 @@ fn video_geometry(caps: &Caps) -> Result<(RawVideoFormat, usize, usize), G2gErro
 /// assert!(sink.sdp((60, 1)).is_none());
 /// ```
 pub struct St2110VideoSink {
-    host: String,
-    port: u16,
-    payload_type: u8,
-    ssrc: u32,
-    max_packet: usize,
+    output: PacedRtpOutput,
     width: usize,
     height: usize,
     sampling: Option<Sampling>,
     packetizer: Option<St2110VideoPacketizer>,
-    sender: Option<PacedSender>,
     clock_sync: Option<ClockSync>,
-    /// ST 2110-21 sender pacing profile (None = burst all packets, the default).
-    pacing: Option<PacingProfile>,
-    /// Frame period in ns (from the negotiated framerate), for the -21 schedule.
-    frame_period_ns: u64,
 }
 
 impl core::fmt::Debug for St2110VideoSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("St2110VideoSink")
-            .field("host", &self.host)
-            .field("port", &self.port)
+            .field("host", &self.output.destination.host)
+            .field("port", &self.output.destination.port)
             .field("width", &self.width)
             .field("height", &self.height)
             .finish()
@@ -153,19 +134,12 @@ impl St2110VideoSink {
     /// A sink to `127.0.0.1:5008` (RTP), dynamic PT 96, 1460-octet packets.
     pub fn new() -> Self {
         Self {
-            host: String::from("127.0.0.1"),
-            port: 5008,
-            payload_type: 96,
-            ssrc: 0x3273_3230, // "s2 0"
-            max_packet: 1460,
+            output: PacedRtpOutput::new(RtpDestination::new(5008, 96, 0x3273_3230)), // "s2 0"
             width: 0,
             height: 0,
             sampling: None,
             packetizer: None,
-            sender: None,
             clock_sync: None,
-            pacing: None,
-            frame_period_ns: 0,
         }
     }
 
@@ -175,18 +149,12 @@ impl St2110VideoSink {
     /// SDP to receivers, whose [`St2110VideoSrc::apply_sdp`] auto-configures them.
     pub fn sdp(&self, exact_fps: (u32, u32)) -> Option<St2110Sdp> {
         let sampling = self.sampling?;
-        Some(St2110Sdp {
-            essence: St2110Essence::Video {
-                sampling,
-                width: self.width as u32,
-                height: self.height as u32,
-                exact_fps,
-            },
-            payload_type: self.payload_type,
-            address: self.host.clone(),
-            port: self.port,
-            ptp: None,
-        })
+        Some(self.output.destination.sdp(St2110Essence::Video {
+            sampling,
+            width: self.width as u32,
+            height: self.height as u32,
+            exact_fps,
+        }))
     }
 }
 
@@ -218,22 +186,19 @@ impl AsyncElement for St2110VideoSink {
         self.width = width;
         self.height = height;
         self.sampling = Some(sampling);
-        self.frame_period_ns = caps_frame_period_ns(absolute_caps);
+        self.output.set_frame_period(absolute_caps);
         // receivers drop rtp packets whose sequence number restarts under the same ssrc
         if let Some(packetizer) = self.packetizer.as_mut() {
             packetizer.set_sampling(sampling);
             return Ok(ConfigureOutcome::Accepted);
         }
         self.packetizer = Some(St2110VideoPacketizer::new(
-            self.payload_type,
-            self.ssrc,
+            self.output.destination.payload_type,
+            self.output.destination.ssrc,
             sampling,
-            self.max_packet,
+            self.output.max_packet,
         ));
-        let sock = UdpSocket::bind(("0.0.0.0", 0)).map_err(io_err)?;
-        sock.connect((self.host.as_str(), self.port))
-            .map_err(io_err)?;
-        self.sender = Some(PacedSender::spawn(sock).map_err(io_err)?);
+        self.output.connect()?;
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -252,81 +217,22 @@ impl AsyncElement for St2110VideoSink {
 
     fn properties(&self) -> &'static [PropertySpec] {
         const PROPS: &[PropertySpec] = &[
-            PropertySpec::new("host", PropKind::Str, "Destination host / multicast group")
-                .with_default("127.0.0.1"),
-            PropertySpec::new("port", PropKind::Uint, "Destination UDP port").with_default("5008"),
-            PropertySpec::new("payload-type", PropKind::Uint, "Dynamic RTP payload type")
-                .with_default("96"),
-            PropertySpec::new("ssrc", PropKind::Uint, "RTP SSRC"),
-            PropertySpec::new(
-                "max-packet",
-                PropKind::Uint,
-                "Max RTP packet size in octets",
-            )
-            .with_default("1460"),
-            PropertySpec::new(
-                "pacing",
-                PropKind::Str,
-                "ST 2110-21 sender pacing: off / linear / gapped",
-            )
-            .with_default("off"),
+            HOST_PROPERTY,
+            port_property("5008"),
+            payload_type_property("96"),
+            SSRC_PROPERTY,
+            MAX_PACKET_PROPERTY,
+            PACING_PROPERTY,
         ];
         PROPS
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        match name {
-            "host" => {
-                self.host = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "port" => {
-                self.port = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
-                Ok(())
-            }
-            "payload-type" => {
-                self.payload_type = (value.as_uint().ok_or(PropError::Type)? as u8) & 0x7f;
-                Ok(())
-            }
-            "ssrc" => {
-                self.ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
-            "max-packet" => {
-                self.max_packet = value.as_uint().ok_or(PropError::Type)? as usize;
-                Ok(())
-            }
-            "pacing" => {
-                self.pacing = match value.as_str().ok_or(PropError::Type)? {
-                    "off" => None,
-                    "linear" => Some(PacingProfile::Linear),
-                    "gapped" => Some(PacingProfile::Gapped),
-                    _ => return Err(PropError::Value),
-                };
-                Ok(())
-            }
-            _ => Err(PropError::Unknown),
-        }
+        self.output.set_property(name, &value)
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        match name {
-            "host" => Some(PropValue::Str(self.host.clone())),
-            "port" => Some(PropValue::Uint(u64::from(self.port))),
-            "payload-type" => Some(PropValue::Uint(u64::from(self.payload_type))),
-            "ssrc" => Some(PropValue::Uint(u64::from(self.ssrc))),
-            "max-packet" => Some(PropValue::Uint(self.max_packet as u64)),
-            "pacing" => Some(PropValue::Str(
-                match self.pacing {
-                    None => "off",
-                    Some(PacingProfile::Linear) => "linear",
-                    Some(PacingProfile::Gapped) => "gapped",
-                }
-                .into(),
-            )),
-            _ => None,
-        }
+        self.output.get_property(name)
     }
 
     fn process<'a>(
@@ -341,19 +247,13 @@ impl AsyncElement for St2110VideoSink {
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     let pkt = self.packetizer.as_mut().ok_or(G2gError::NotConfigured)?;
-                    let sender = self.sender.as_ref().ok_or(G2gError::NotConfigured)?;
                     // The frame's sampling instant on the PTP timeline: base + PTS.
                     let base = self.clock_sync.as_ref().map_or(0, ClockSync::base_time);
                     let tai = base.saturating_add(frame.timing.pts_ns);
                     let packets = pkt
                         .packetize(slice, self.width, self.height, tai)
                         .ok_or(G2gError::CapsMismatch)?;
-                    // ST 2110-21 pacing, a burst when it is off or the period unknown
-                    let pacer = self
-                        .pacing
-                        .filter(|_| self.frame_period_ns > 0)
-                        .map(|profile| Pacer::new(profile, packets.len(), self.frame_period_ns));
-                    sender.send(packets, pacer).await.map_err(io_err)
+                    self.output.send(packets).await
                 }
                 PipelinePacket::CapsChanged(c) => {
                     video_geometry(&c)?;
@@ -386,8 +286,7 @@ impl PadTemplates for St2110VideoSink {
 /// assert_eq!(src.local_port(), None);
 /// ```
 pub struct St2110VideoSrc {
-    address: String,
-    port: u16,
+    binding: RtpBinding,
     format: RawVideoFormat,
     width: usize,
     height: usize,
@@ -398,13 +297,10 @@ pub struct St2110VideoSrc {
     serial_device: String,
     #[cfg(unix)]
     serial: Option<SerialRtpInput>,
-    socket: Option<UdpSocket>,
     /// ST 2110-7 seamless protection: when set, a second ("blue") path is bound and
     /// the two streams are merged by RTP sequence number (see [`RedundantRtpReceiver`]).
     redundant: bool,
-    redundant_address: String,
-    redundant_port: u16,
-    socket2: Option<UdpSocket>,
+    redundant_binding: RtpBinding,
     clock_sync: Option<ClockSync>,
 }
 
@@ -441,8 +337,8 @@ fn build_frame(
 impl core::fmt::Debug for St2110VideoSrc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("St2110VideoSrc")
-            .field("address", &self.address)
-            .field("port", &self.port)
+            .field("address", &self.binding.address)
+            .field("port", &self.binding.port)
             .field("format", &self.format)
             .field("width", &self.width)
             .field("height", &self.height)
@@ -460,8 +356,7 @@ impl St2110VideoSrc {
     /// A source binding `0.0.0.0:5008`, 1280x720 YUYV at 60 fps, waiting for packets until stopped.
     pub fn new() -> Self {
         Self {
-            address: String::from("0.0.0.0"),
-            port: 5008,
+            binding: RtpBinding::new(5008),
             format: RawVideoFormat::Yuyv,
             width: 1280,
             height: 720,
@@ -472,11 +367,8 @@ impl St2110VideoSrc {
             serial_device: String::new(),
             #[cfg(unix)]
             serial: None,
-            socket: None,
             redundant: false,
-            redundant_address: String::from("0.0.0.0"),
-            redundant_port: 5009,
-            socket2: None,
+            redundant_binding: RtpBinding::new(5009),
             clock_sync: None,
         }
     }
@@ -484,19 +376,13 @@ impl St2110VideoSrc {
     /// The bound local UDP port of the primary ("red") path after
     /// `configure_pipeline` (for tests binding an ephemeral port with `port = 0`).
     pub fn local_port(&self) -> Option<u16> {
-        self.socket
-            .as_ref()
-            .and_then(|s| s.local_addr().ok())
-            .map(|a| a.port())
+        self.binding.local_port()
     }
 
     /// The bound local UDP port of the redundant ("blue") path, or `None` if
     /// redundancy is off or unbound.
     pub fn redundant_local_port(&self) -> Option<u16> {
-        self.socket2
-            .as_ref()
-            .and_then(|s| s.local_addr().ok())
-            .map(|a| a.port())
+        self.redundant_binding.local_port()
     }
 
     /// Auto-configure this source's geometry from a parsed video [`St2110Sdp`] (the
@@ -523,7 +409,7 @@ impl St2110VideoSrc {
             0 | 1 => exact_fps.0,
             den => (exact_fps.0 + den / 2) / den,
         };
-        self.port = sdp.port;
+        self.binding.port = sdp.port;
         true
     }
 
@@ -556,12 +442,10 @@ impl St2110VideoSrc {
                 })
                 .map_err(io_err);
         }
-        let socket = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
-        let mut paths = alloc::vec![socket.try_clone().map_err(io_err)?];
+        let mut paths = alloc::vec![self.binding.socket()?];
         // ST 2110-7: a packet lost on one path arrives on the other
         if self.redundant {
-            let redundant_socket = self.socket2.as_ref().ok_or(G2gError::NotConfigured)?;
-            paths.push(redundant_socket.try_clone().map_err(io_err)?);
+            paths.push(self.redundant_binding.socket()?);
         }
         spawn_rtp_receiver(paths, self.idle_timeout_ns, depacketize).map_err(io_err)
     }
@@ -597,8 +481,8 @@ impl SourceLoop for St2110VideoSrc {
         {
             self.serial = None;
             if !self.serial_device.is_empty() {
-                self.socket = None;
-                self.socket2 = None;
+                self.binding.unbind();
+                self.redundant_binding.unbind();
                 let serial = SerialRtpInput::open(&self.serial_device).map_err(|error| {
                     g2g_core::log::path_io_err(
                         SERIAL_LOG_CATEGORY,
@@ -611,13 +495,10 @@ impl SourceLoop for St2110VideoSrc {
                 return Ok(ConfigureOutcome::Accepted);
             }
         }
-        let sock = UdpSocket::bind((self.address.as_str(), self.port)).map_err(io_err)?;
-        self.socket = Some(sock);
+        self.binding.bind()?;
         // ST 2110-7: bind the redundant ("blue") path too.
         if self.redundant {
-            let sock2 = UdpSocket::bind((self.redundant_address.as_str(), self.redundant_port))
-                .map_err(io_err)?;
-            self.socket2 = Some(sock2);
+            self.redundant_binding.bind()?;
         }
         Ok(ConfigureOutcome::Accepted)
     }
@@ -644,15 +525,6 @@ impl SourceLoop for St2110VideoSrc {
                     return Err(PropError::Value);
                 }
                 self.serial_device = device.into();
-                Ok(())
-            }
-            "address" => {
-                self.address = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "port" => {
-                self.port = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
                 Ok(())
             }
             "format" => {
@@ -683,15 +555,8 @@ impl SourceLoop for St2110VideoSrc {
                 self.redundant = redundant;
                 Ok(())
             }
-            "redundant-address" => {
-                self.redundant_address = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "redundant-port" => {
-                self.redundant_port = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
-                Ok(())
-            }
+            "redundant-address" => self.redundant_binding.set_property("address", &value),
+            "redundant-port" => self.redundant_binding.set_property("port", &value),
             "idle-timeout" => {
                 self.idle_timeout_ns = value.as_uint().ok_or(PropError::Type)?;
                 Ok(())
@@ -706,7 +571,7 @@ impl SourceLoop for St2110VideoSrc {
                 }
                 Ok(())
             }
-            _ => Err(PropError::Unknown),
+            _ => self.binding.set_property(name, &value),
         }
     }
 
@@ -714,15 +579,13 @@ impl SourceLoop for St2110VideoSrc {
         match name {
             #[cfg(unix)]
             "serial-device" => Some(PropValue::Str(self.serial_device.clone())),
-            "address" => Some(PropValue::Str(self.address.clone())),
-            "port" => Some(PropValue::Uint(u64::from(self.port))),
             "format" => Some(PropValue::Str(self.format.gst_name().into())),
             "width" => Some(PropValue::Uint(self.width as u64)),
             "height" => Some(PropValue::Uint(self.height as u64)),
             "framerate" => Some(PropValue::Uint(u64::from(self.framerate_fps))),
             "redundant" => Some(PropValue::Bool(self.redundant)),
-            "redundant-address" => Some(PropValue::Str(self.redundant_address.clone())),
-            "redundant-port" => Some(PropValue::Uint(u64::from(self.redundant_port))),
+            "redundant-address" => self.redundant_binding.get_property("address"),
+            "redundant-port" => self.redundant_binding.get_property("port"),
             "idle-timeout" => Some(PropValue::Uint(self.idle_timeout_ns)),
             "classification-extension-id" => Some(PropValue::Uint(
                 self.analytics_extensions
@@ -734,7 +597,7 @@ impl SourceLoop for St2110VideoSrc {
                     .detection
                     .map_or(0, |id| u64::from(id.get())),
             )),
-            _ => None,
+            _ => self.binding.get_property(name),
         }
     }
 
@@ -836,6 +699,8 @@ impl PadTemplates for St2110VideoSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::st2110pacing::PacingProfile;
+    use alloc::string::String;
     use g2g_core::meta::{AnalyticsMeta, AnalyticsNode};
     use g2g_core::rtp::{
         ClassificationExtension, DetectionBox, DetectionExtension, RtpHeader, RTP_HEADER_LEN,
@@ -843,6 +708,7 @@ mod tests {
     use g2g_core::runtime::block_on;
     use g2g_core::{MonotonicClock, PushOutcome, StaticTransform};
     use g2g_mcu::{PacketSender, RawVideoRtpSend};
+    use std::net::UdpSocket;
     use std::sync::Arc;
 
     /// Collects the packed bytes of every DataFrame the source emits.
@@ -901,9 +767,9 @@ mod tests {
         };
         let receiver = crate::testutil::rtp_receiver();
         let mut sink = St2110VideoSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = receiver.local_addr().unwrap().port();
-        sink.max_packet = 80;
+        sink.output.destination.host = String::from("127.0.0.1");
+        sink.output.destination.port = receiver.local_addr().unwrap().port();
+        sink.output.max_packet = 80;
         let clock: Arc<dyn g2g_core::PipelineClock + Send + Sync> = Arc::new(MonotonicClock);
         sink.set_clock_sync(ClockSync::new(clock, 1_700_000_000_000_000_000));
         let mut sequences = Vec::new();
@@ -953,9 +819,9 @@ mod tests {
         let port = src.local_port().expect("bound port");
 
         let mut sink = St2110VideoSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = port;
-        sink.max_packet = 80; // force many SRD-split packets across the frame
+        sink.output.destination.host = String::from("127.0.0.1");
+        sink.output.destination.port = port;
+        sink.output.max_packet = 80; // force many SRD-split packets across the frame
         sink.configure_pipeline(&caps).expect("sink configures");
         let clock: Arc<dyn g2g_core::PipelineClock + Send + Sync> = Arc::new(MonotonicClock);
         sink.set_clock_sync(ClockSync::new(clock, 1_700_000_000_000_000_000));
@@ -1323,8 +1189,8 @@ mod tests {
         let port = src.local_port().expect("bound port");
 
         let mut sink = St2110VideoSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = port;
+        sink.output.destination.host = String::from("127.0.0.1");
+        sink.output.destination.port = port;
         sink.configure_pipeline(&caps).expect("sink configures");
 
         // A planar I422p10 buffer of distinct 10-bit samples.
@@ -1482,8 +1348,8 @@ mod tests {
             pixel_aspect: g2g_core::PixelAspect::Any,
         };
         let mut sink = St2110VideoSink::new();
-        sink.host = String::from("239.20.30.40");
-        sink.port = 5008;
+        sink.output.destination.host = String::from("239.20.30.40");
+        sink.output.destination.port = 5008;
         sink.configure_pipeline(&caps).expect("configures");
 
         // Publish, serialize, parse (as a receiver would).
@@ -1546,7 +1412,7 @@ mod tests {
             sink.get_property("pacing"),
             Some(PropValue::Str("gapped".into()))
         );
-        assert_eq!(sink.pacing, Some(PacingProfile::Gapped));
+        assert_eq!(sink.output.pacing, Some(PacingProfile::Gapped));
         assert_eq!(
             sink.set_property("pacing", PropValue::Str("bogus".into())),
             Err(PropError::Value)
@@ -1573,13 +1439,16 @@ mod tests {
         let port = rx.local_addr().unwrap().port();
 
         let mut sink = St2110VideoSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = port;
-        sink.max_packet = 60; // force several packets across the frame
+        sink.output.destination.host = String::from("127.0.0.1");
+        sink.output.destination.port = port;
+        sink.output.max_packet = 60; // force several packets across the frame
         sink.set_property("pacing", PropValue::Str("linear".into()))
             .unwrap();
         sink.configure_pipeline(&caps).expect("configures");
-        assert_eq!(sink.frame_period_ns, 20_000_000, "50 fps -> 20 ms period");
+        assert_eq!(
+            sink.output.frame_period_ns, 20_000_000,
+            "50 fps -> 20 ms period"
+        );
 
         let input: Vec<u8> = (0..w * 4 * h).map(|i| (i * 7) as u8).collect();
         let start = std::time::Instant::now();
