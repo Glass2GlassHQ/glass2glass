@@ -71,6 +71,10 @@ latency of a live source. A 1080p picture takes about 7 ms with it on and 2.5 ms
 off on that CPU. The two fields of an H.264 frame can be two access units, and
 `AccessUnitPoc` pairs them, so the latency counts frames.
 
+The MFT stays open over a mid-stream caps change, so the pictures it still holds
+leave, each with the caps of its own access unit. The MFT reports a size change itself
+and the element renegotiates the output type.
+
 `PipelinePacket::Flush` forwards `MFT_MESSAGE_COMMAND_FLUSH` downstream, and EOS
 sends `MFT_MESSAGE_COMMAND_DRAIN` to flush the B-frame reorder buffer before
 emitting `Eos`. The type is `!Send` by default because of COM, and

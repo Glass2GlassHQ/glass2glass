@@ -106,9 +106,10 @@ struct Nv12Layout {
 }
 
 // a unit inside the MFT
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingUnit {
     pts_ns: u64,
+    input_caps: Option<Caps>,
     corner_crop: Option<CropRectangle>,
 }
 
@@ -122,6 +123,8 @@ struct DecodedPicture {
     interlace: Interlace,
     // `pts_ns` in whole media foundation ticks
     decoder_pts_ns: u64,
+    // of the access unit it was coded in
+    input_caps: Option<Caps>,
 }
 
 /// Result of a single `ProcessOutput` attempt.
@@ -254,6 +257,7 @@ impl MfDecode {
             self.input_stamps.insert(decoder_pts_ns, stamp);
             let unit = PendingUnit {
                 pts_ns,
+                input_caps: self.input_caps.clone(),
                 corner_crop: self.corner_crop,
             };
             self.pending_units.insert(decoder_pts_ns, unit);
@@ -315,8 +319,9 @@ impl MfDecode {
         let unit = self
             .pending_units
             .take(decoder_pts_ns)
-            .unwrap_or(PendingUnit {
+            .unwrap_or_else(|| PendingUnit {
                 pts_ns: decoder_pts_ns,
+                input_caps: self.input_caps.clone(),
                 corner_crop: self.corner_crop,
             });
         let layout = Nv12Layout {
@@ -331,6 +336,7 @@ impl MfDecode {
             pts_ns: unit.pts_ns,
             decoder_pts_ns,
             interlace: sample_interlace(&sample),
+            input_caps: unit.input_caps,
         }))
     }
 
@@ -430,6 +436,12 @@ impl AsyncElement for MfDecode {
             } if *codec == self.codec => (width.fixed().unwrap_or(0), height.fixed().unwrap_or(0)),
             _ => return Err(G2gError::CapsMismatch),
         };
+        // the graph runner hands a mid-stream input change to configure_pipeline only, and its first call has placeholder caps
+        if self.configured {
+            // a new MFT loses the pictures the old one holds, and the old one reports a size change by itself
+            self.input_caps = Some(absolute_caps.clone());
+            return Ok(ConfigureOutcome::Accepted);
+        }
 
         // SAFETY: COM/MF startup on the calling thread. MfDecode is !Send, so
         // every later COM call lands on this same thread (MTA apartment
@@ -442,10 +454,6 @@ impl AsyncElement for MfDecode {
         self.com_started = true;
 
         self.state = Some(init_decoder(self.codec, w, h, self.low_latency)?);
-        // the graph runner hands a mid-stream input change to configure_pipeline only, and its first call has placeholder caps
-        if self.configured {
-            self.input_caps = Some(absolute_caps.clone());
-        }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -523,20 +531,6 @@ impl AsyncElement for MfDecode {
                 }
             }
 
-            // `Any` when the stream declared no rate, never a guess.
-            let (out_framerate, out_colorimetry, out_pixel_aspect) = match &self.input_caps {
-                Some(Caps::CompressedVideo {
-                    framerate,
-                    colorimetry,
-                    pixel_aspect,
-                    ..
-                }) => (framerate.clone(), *colorimetry, *pixel_aspect),
-                _ => (
-                    Rate::Any,
-                    g2g_core::Colorimetry::UNKNOWN,
-                    g2g_core::PixelAspect::Any,
-                ),
-            };
             for d in decoded {
                 if d.interlace.is_interleaved() {
                     self.latched_interlace = d.interlace;
@@ -553,10 +547,24 @@ impl AsyncElement for MfDecode {
                     continue;
                 }
                 self.input_stamps.send_segments_before(&input, out).await?;
+                // `Any` when the stream declared no rate, never a guess.
+                let (out_framerate, out_colorimetry, out_pixel_aspect) = match &d.input_caps {
+                    Some(Caps::CompressedVideo {
+                        framerate,
+                        colorimetry,
+                        pixel_aspect,
+                        ..
+                    }) => (framerate.clone(), *colorimetry, *pixel_aspect),
+                    _ => (
+                        Rate::Any,
+                        g2g_core::Colorimetry::UNKNOWN,
+                        g2g_core::PixelAspect::Any,
+                    ),
+                };
                 let new_caps = nv12_caps(
                     d.width,
                     d.height,
-                    out_framerate.clone(),
+                    out_framerate,
                     self.latched_interlace,
                     out_colorimetry,
                     out_pixel_aspect,
@@ -567,7 +575,7 @@ impl AsyncElement for MfDecode {
                     // derivation of the recorded input. See
                     // `ffmpegdec.rs` for the full rationale.
                     #[cfg(debug_assertions)]
-                    if let Some(input) = self.input_caps.as_ref() {
+                    if let Some(input) = d.input_caps.as_ref() {
                         let expected = derive_output_caps(self.codec, input);
                         debug_assert!(
                             !expected
