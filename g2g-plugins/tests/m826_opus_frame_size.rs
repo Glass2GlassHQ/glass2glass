@@ -251,7 +251,8 @@ async fn eos_flush_pads_the_tail_of_a_short_frame_size() {
         .unwrap();
     assert_eq!(sink.packets.len(), 10, "whole frames emitted as they fill");
     enc.process(PipelinePacket::Eos, &mut sink).await.unwrap();
-    assert_eq!(sink.packets.len(), 11, "the padded tail is the 11th packet");
+    // the half frame and the 312 samples of encoder lookahead
+    assert_eq!(sink.packets.len(), 12, "the padded tail is the 12th packet");
     assert_eq!(
         sink.packets[10].1,
         10 * frame_size.nanos(),
@@ -261,7 +262,7 @@ async fn eos_flush_pads_the_tail_of_a_short_frame_size() {
     let lengths = decode_lengths(channels, &sink.packets).await;
     assert_eq!(
         lengths,
-        vec![samples * 2; 11],
+        vec![samples * 2; 12],
         "every packet, tail included, is one whole 5 ms frame"
     );
 }

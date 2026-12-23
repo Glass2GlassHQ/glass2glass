@@ -183,6 +183,12 @@ pub(crate) fn parse_opus_head(packet: &[u8]) -> Option<(u8, u16)> {
     (channels >= 1).then_some((channels, pre_skip))
 }
 
+#[cfg(feature = "opus")]
+pub(crate) fn opus_head_gain(head: &[u8]) -> Option<i16> {
+    let gain = head.get(..OPUS_HEAD_FIXED)?[16..].first_chunk::<2>()?;
+    Some(i16::from_le_bytes(*gain))
+}
+
 /// Length of a channel mapping table for `channels` channels: stream count,
 /// coupled count, then one output-channel index per channel (RFC 7845 §5.1.1).
 /// Zero for mapping family 0, which has no table.
@@ -354,14 +360,14 @@ impl AsyncElement for OpusParse {
                 PipelinePacket::DataFrame(frame) => {
                     if let g2g_core::MemoryDomain::System(slice) = &frame.domain {
                         let bytes = slice.as_slice();
-                        // An in-band OpusHead is codec config, not audio: parse the
-                        // authoritative channel count from it, emit caps, and
-                        // consume it (do not forward as a DataFrame).
+                        // An in-band OpusHead has the authoritative channel count.
                         if let Some((ch, _)) = parse_opus_head(bytes) {
                             self.stream_channels = Some(ch);
                             if let Some(caps) = self.caps_update(ch) {
                                 out.push(PipelinePacket::CapsChanged(caps)).await?;
                             }
+                            // a decoder and a muxer read the pre-skip, gain and mapping from it
+                            out.push(PipelinePacket::DataFrame(frame)).await?;
                             return Ok(());
                         }
                         // Prefer the OpusHead count when known; else the TOC's
@@ -498,7 +504,7 @@ pub fn fuzz_parse(data: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{frame_with_bytes, CollectSink};
+    use crate::testutil::{data_bytes, frame_with_bytes, CollectSink};
     use alloc::vec;
 
     /// Build a one-byte Opus packet whose TOC encodes `config` / `stereo`, plus
@@ -683,7 +689,7 @@ mod tests {
         let mut sink = CollectSink::default();
 
         // A 6-channel family-1 OpusHead: caps report 6 channels, and the header
-        // is consumed (codec config, never forwarded as an audio frame).
+        // goes on after them.
         parse
             .process(
                 PipelinePacket::DataFrame(frame_with_bytes(0, opus_head(6, 1))),
@@ -691,11 +697,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(
-            sink.packets.len(),
-            1,
-            "OpusHead emits caps only, no DataFrame"
-        );
+        assert_eq!(data_bytes(&sink.packets), opus_head(6, 1));
         match &sink.packets[0] {
             PipelinePacket::CapsChanged(Caps::Audio { channels, .. }) => assert_eq!(*channels, 6),
             other => panic!("expected 6-channel CapsChanged, got {other:?}"),
@@ -768,7 +770,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(sink.packets.len(), 1, "header consumed");
+        assert_eq!(data_bytes(&sink.packets), opus_head(2, 0));
         assert!(matches!(
             sink.packets[0],
             PipelinePacket::CapsChanged(Caps::Audio { channels: 2, .. })

@@ -68,8 +68,8 @@ use g2g_core::{
 use opusic_sys as ffi;
 
 use crate::opusparse::{
-    mapping_len, packet_frame_samples, packet_samples, parse_opus_head, MAPPING_FAMILY_RTP,
-    MAPPING_FAMILY_VORBIS, OPUS_HEAD_FIXED, OPUS_RATE_HZ, VORBIS_MAPPINGS,
+    mapping_len, opus_head_gain, packet_frame_samples, packet_samples, parse_opus_head,
+    MAPPING_FAMILY_RTP, MAPPING_FAMILY_VORBIS, OPUS_HEAD_FIXED, OPUS_RATE_HZ, VORBIS_MAPPINGS,
 };
 use crate::pcmclip::clip_pcm_to_segment;
 use crate::vorbischannels::vorbis_layout;
@@ -180,6 +180,22 @@ impl MultistreamDecoder {
         };
         match core::ptr::NonNull::new(decoder) {
             Some(decoder) if error == ffi::OPUS_OK => Ok(Self(decoder)),
+            _ => Err(G2gError::CapsMismatch),
+        }
+    }
+
+    // libopus takes the gain in the Q7.8 decibels an OpusHead has it in
+    fn set_gain(&mut self, output_gain: i16) -> Result<(), G2gError> {
+        // SAFETY: the decoder is live and OPUS_SET_GAIN takes one opus_int32.
+        let status = unsafe {
+            ffi::opus_multistream_decoder_ctl(
+                self.0.as_ptr(),
+                ffi::OPUS_SET_GAIN_REQUEST,
+                i32::from(output_gain),
+            )
+        };
+        match status {
+            ffi::OPUS_OK => Ok(()),
             _ => Err(G2gError::CapsMismatch),
         }
     }
@@ -754,6 +770,11 @@ impl AsyncElement for OpusDec {
                         if self.mapping.as_ref() != Some(&mapping) || self.new_segment {
                             self.build_decoder(mapping)?;
                         }
+                        let gain = opus_head_gain(slice).ok_or(G2gError::CapsMismatch)?;
+                        self.dec
+                            .as_mut()
+                            .ok_or(G2gError::NotConfigured)?
+                            .set_gain(gain)?;
                         // Fresh stream, fresh pre-skip window and PLC cadence.
                         self.pre_skip = pre_skip as u32;
                         self.decoded_samples = 0;

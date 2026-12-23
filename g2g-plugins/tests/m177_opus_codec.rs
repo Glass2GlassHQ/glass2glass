@@ -21,6 +21,9 @@ use g2g_plugins::opusparse::{OpusParse, OPUS_RATE_HZ};
 
 const FRAME_SAMPLES: usize = (OPUS_RATE_HZ as usize * 20) / 1000; // 960 / channel @ 20 ms
 
+// the end of the input leaves the encoder in a packet after its own
+const LOOKAHEAD_PACKETS: usize = 1;
+
 #[derive(Default)]
 struct CaptureSink {
     caps: Vec<Caps>,
@@ -133,7 +136,11 @@ async fn stereo_roundtrip_preserves_signal_energy() {
     let pcm = sine_pcm(channels, n, 10_000);
 
     let enc = encode(channels, &pcm).await;
-    assert_eq!(enc.frames.len(), 4, "one Opus packet per 20 ms frame");
+    assert_eq!(
+        enc.frames.len(),
+        4 + LOOKAHEAD_PACKETS,
+        "one Opus packet per 20 ms frame"
+    );
     assert!(enc.frames.iter().all(|p| !p.is_empty()), "no empty packets");
     assert_eq!(
         enc.caps,
@@ -194,7 +201,7 @@ async fn stereo_roundtrip_preserves_signal_energy() {
     let total: usize = dec.frames.iter().map(|f| f.len()).sum();
     assert_eq!(
         total,
-        n * channels as usize * 2,
+        (n + LOOKAHEAD_PACKETS * FRAME_SAMPLES) * channels as usize * 2,
         "decoded PCM length matches the input"
     );
     let decoded: Vec<u8> = dec.frames.concat();
@@ -213,7 +220,11 @@ async fn mono_silence_decodes_to_silence() {
     let silence = sine_pcm(channels, n, 0); // amp 0 -> all-zero PCM
 
     let enc = encode(channels, &silence).await;
-    assert_eq!(enc.frames.len(), 3, "one packet per frame, mono");
+    assert_eq!(
+        enc.frames.len(),
+        3 + LOOKAHEAD_PACKETS,
+        "one packet per frame, mono"
+    );
 
     let dec = decode(channels, &enc.frames).await;
     let decoded: Vec<u8> = dec.frames.concat();

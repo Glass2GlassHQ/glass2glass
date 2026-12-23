@@ -658,6 +658,18 @@ impl OpusEnc {
         Ok(packets)
     }
 
+    // libopus holds back its last input samples until more come after them
+    fn append_lookahead_silence(&mut self) -> Result<(), G2gError> {
+        let lookahead = self.lookahead().ok_or(G2gError::NotConfigured)? as usize;
+        let silence = lookahead * usize::from(self.channels);
+        if self.in_f32 {
+            self.buf_f32.resize(self.buf_f32.len() + silence, 0.0);
+        } else {
+            self.buf.resize(self.buf.len() + silence, 0);
+        }
+        Ok(())
+    }
+
     /// At EOS, zero-pad a partial tail to one full frame and encode it, so the
     /// final samples are not dropped. Returns the flushed packet, if any.
     fn flush(&mut self) -> Result<Option<(Vec<u8>, u64)>, G2gError> {
@@ -985,9 +997,15 @@ impl AsyncElement for OpusEnc {
                     let packets = self.drain_frames()?;
                     self.emit(packets, out).await?;
                 }
+                // the runner forwards EOS
+                PipelinePacket::Eos if self.next_pts_ns.is_none() => {}
                 PipelinePacket::Eos => {
-                    // Flush a partial tail (zero-padded); the runner forwards EOS.
-                    self.finish_stream(out).await?;
+                    self.append_lookahead_silence()?;
+                    let mut packets = self.drain_frames()?;
+                    packets.extend(self.flush()?);
+                    self.next_pts_ns = None;
+                    self.input = None;
+                    self.emit(packets, out).await?;
                 }
                 PipelinePacket::Flush => {
                     // Drop buffered samples and re-anchor on the next frame.

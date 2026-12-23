@@ -603,13 +603,13 @@ async fn opusenc_into_mp4_declares_the_encoders_own_lookahead() {
     let probed = probe(&out);
     println!("ffprobe out-from-enc.mp4 (lookahead {lookahead}): {probed:?}");
     assert_eq!(field(&probed, "codec_name"), "opus");
-    // 1.0 s of input is exactly 50 whole 20 ms frames, so the media timeline is
-    // exactly one second and the presentation starts one lookahead before zero.
+    // the media timeline is the second of input after one lookahead, and the
+    // presentation starts one lookahead before zero.
     let start = probed_f64(&probed, "start_time");
     let duration = probed_f64(&probed, "duration");
     assert!(
-        (duration - 1.0).abs() < 1e-6,
-        "the encoded second is exactly 1.0 s of media, got {duration}"
+        (duration - 1.0 - f64::from(lookahead) / 48_000.0).abs() < 1e-6,
+        "the encoded second and its lookahead are the media, got {duration}"
     );
     assert!(
         (start + f64::from(lookahead) / 48_000.0).abs() < 1e-6,

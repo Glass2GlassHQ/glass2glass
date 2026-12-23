@@ -105,8 +105,8 @@ async fn oggdemux_feeds_opusparse_end_to_end() {
         .await
         .expect("pipeline runs");
     assert_eq!(
-        stats.frames_consumed, 3,
-        "three Opus packets pass through the parser to the sink"
+        stats.frames_consumed, 4,
+        "the OpusHead and three Opus packets pass through the parser to the sink"
     );
     let _ = fs::remove_file(&path);
 }

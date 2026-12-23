@@ -122,7 +122,9 @@ async fn decode_all(packets: &[Vec<u8>], format: AudioFormat) -> (Vec<Caps>, Vec
 async fn f32_tone_round_trips_through_float_apis() {
     // 4 whole 20 ms frames.
     let packets = encode_f32_tone(960 * 4).await;
-    assert_eq!(packets.len(), 4, "one packet per 20 ms frame");
+    // the end of the input leaves the encoder in a packet after its own
+    const PACKETS: usize = 5;
+    assert_eq!(packets.len(), PACKETS, "one packet per 20 ms frame");
 
     let (caps, pcm) = decode_all(&packets, AudioFormat::PcmF32Le).await;
     assert!(
@@ -138,7 +140,7 @@ async fn f32_tone_round_trips_through_float_apis() {
         "F32 output caps announced, got {caps:?}"
     );
     let samples = f32_samples(&pcm);
-    assert_eq!(samples.len(), 960 * 4 * 2, "all samples decoded");
+    assert_eq!(samples.len(), 960 * PACKETS * 2, "all samples decoded");
     // Loud tone in -> loud tone out (Opus is lossy; check energy, not samples).
     let rms = (samples
         .iter()

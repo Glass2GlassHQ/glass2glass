@@ -101,6 +101,11 @@ pub(crate) trait EncodedPacket {
         self.pts_ns()
     }
 
+    // zero where the encoder does not state one
+    fn duration_ns(&self) -> u64 {
+        0
+    }
+
     fn into_domain(self) -> MemoryDomain;
 }
 
@@ -160,6 +165,7 @@ pub(crate) async fn emit_packets(
     }
     for packet in packets {
         let (pts_ns, dts_ns) = (packet.pts_ns(), packet.dts_ns());
+        let duration_ns = packet.duration_ns();
         let domain = packet.into_domain();
         let keyframe = is_sync_point(caps, &domain);
         let frame = Frame::new(
@@ -167,6 +173,7 @@ pub(crate) async fn emit_packets(
             FrameTiming {
                 pts_ns,
                 dts_ns,
+                duration_ns,
                 arrival_ns: input_arrivals.take(pts_ns).unwrap_or(0),
                 keyframe,
                 ..FrameTiming::default()
