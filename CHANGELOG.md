@@ -6,6 +6,10 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3089: `vtencode` passes captions and HDR10+ on to the elements after it.
+- M3088: `vtencode` writes the caps pixel aspect ratio into the bitstream.
+- M3087: `vtdecode` tags its output with the stream's colorimetry and `vtencode` writes it into the bitstream.
+- M3086: `vtdecode` keeps pictures in order when timestamps jump back.
 - M3057: `teletextdec open-ended=true` sends a page when it goes up, so an overlay does not hold the pictures.
 - M3056: `qtdemux` seeks each track to the target on its own edit list, so sound and subtitles stay in sync after a seek.
 - M3055: `gopbuffer` keeps sending after the timestamps jump back.
