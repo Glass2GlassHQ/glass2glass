@@ -463,7 +463,10 @@ pub use crate::h264parse::{
 };
 use crate::h264parse::{h264_parameter_sets_in, H264_MACROBLOCK_SIZE, MALFORMED_SPS};
 use crate::h264scalinglists::{h264_pps_scaling_lists, h264_sps_scaling_lists, H264ScalingLists};
-use crate::h265dpb::{split_h265_pictures, H265PictureSlots, H265References, H265SessionShape};
+use crate::h265dpb::{
+    split_h265_pictures, H265PictureSlots, H265References, H265SessionShape, H265_DAMAGE_REFUSALS,
+    H265_DPB_FULL,
+};
 pub use crate::h265parametersets::{
     extract_h265_parameter_sets, parse_h265_pps, parse_h265_slice_header, parse_h265_sps,
     parse_h265_vps, H265ParameterSets, H265Pps, H265ProfileTierLevel, H265SliceHeader, H265Sps,
@@ -471,7 +474,7 @@ pub use crate::h265parametersets::{
 };
 use crate::h265parametersets::{
     h265_is_slice, h265_slice_pic_parameter_set_id, H265ParameterSetTable, H265Picture,
-    H265_NAL_PPS, H265_NAL_VPS, MALFORMED_H265_SLICE_HEADER, MISSING_H265_PARAMETER_SET,
+    H265_NAL_PPS, H265_NAL_VPS,
 };
 pub use crate::h265parse::{
     H265LtEntry, H265ScalingLists, H265ShortTermRps, H265_MAX_TILE_COLUMNS, H265_MAX_TILE_ROWS,
@@ -9185,7 +9188,7 @@ impl H265DpbDecoder {
         let slots = self
             .references
             .begin_picture(picture)
-            .ok_or(VulkanVideoError::UnsupportedStream)?;
+            .ok_or(H265_DPB_FULL)?;
         self.submit_decode(picture, &slots, to_system)?;
         let meta = self.references.end_picture(picture, &slots);
         Ok(Some((slots.target, meta)))
@@ -11622,18 +11625,16 @@ impl VulkanVideoDec {
         want_gpu: bool,
         gpu: impl FnOnce() -> Result<D, VulkanVideoError>,
         sys: impl FnOnce() -> Result<D, VulkanVideoError>,
-    ) -> Result<(D, bool), G2gError> {
+    ) -> Result<(D, bool), VulkanVideoError> {
         if want_gpu {
             match gpu() {
                 Ok(d) => Ok((d, true)),
                 // No compute queue: fall back to the system NV12 path.
-                Err(VulkanVideoError::NoComputeQueue) => {
-                    Ok((sys().map_err(decode_refused)?, false))
-                }
-                Err(err) => Err(decode_refused(err)),
+                Err(VulkanVideoError::NoComputeQueue) => Ok((sys()?, false)),
+                Err(err) => Err(err),
             }
         } else {
-            Ok((sys().map_err(decode_refused)?, false))
+            Ok((sys()?, false))
         }
     }
 
@@ -11649,13 +11650,16 @@ impl VulkanVideoDec {
     /// every keyframe). Picks the GPU-texture or system-NV12 decoder from the
     /// resolved `out_domain`, falling back to NV12 if the device exposes no
     /// compute queue.
-    fn ensure_decoder(&mut self, au: &[u8]) -> Result<bool, G2gError> {
+    fn ensure_decoder(&mut self, au: &[u8]) -> Result<bool, VulkanVideoError> {
         // The `num-dpb-slots` request applies to the DPB built below.
         let dpb_slots = self.dpb_slots;
         if let Some(dev) = self.device.as_mut() {
             dev.set_dpb_slots(dpb_slots);
         }
-        let device = self.device.as_ref().ok_or(G2gError::CapsMismatch)?;
+        let device = self
+            .device
+            .as_ref()
+            .expect("configure_pipeline opened the device");
         let want_gpu = matches!(
             self.out_domain,
             MemoryDomainKind::WgpuTexture | MemoryDomainKind::VulkanTexture
@@ -11674,7 +11678,7 @@ impl VulkanVideoDec {
             .codec
         {
             VideoCodec::H264 => {
-                let Some(ps) = h264_parameter_sets_in(au).map_err(decode_refused)? else {
+                let Some(ps) = h264_parameter_sets_in(au)? else {
                     // No parameter sets here: keep decoding if already built (a
                     // non-keyframe AU), else wait for the keyframe that carries them.
                     return Ok(built);
@@ -11688,8 +11692,7 @@ impl VulkanVideoDec {
                 let (width, height) = ps.sps.coded_extent();
                 let h264_reorder_depth = crate::h264parse::sps_reorder_frames(au)
                     .map(usize::from)
-                    .ok_or(MALFORMED_SPS)
-                    .map_err(decode_refused)?;
+                    .ok_or(MALFORMED_SPS)?;
                 // the decoder takes in-band sets of the same shape into its own
                 // session parameters, keeping its references
                 if let Some(DpbDecoderKind::H264(decoder)) = &self.decoder {
@@ -11701,9 +11704,7 @@ impl VulkanVideoDec {
                         return Ok(true);
                     }
                 }
-                let session = device
-                    .create_h264_session(&ps, width, height)
-                    .map_err(decode_refused)?;
+                let session = device.create_h264_session(&ps, width, height)?;
                 let (decoder, emit_wgpu) = Self::build_with_fallback(
                     want_gpu,
                     || device.create_h264_dpb_decoder_gpu(&session, &ps),
@@ -11726,7 +11727,7 @@ impl VulkanVideoDec {
                 // the sets this AU adds to the ones the stream sent before
                 let au_sets = if h265_carries_parameter_sets(au) {
                     let mut sets = previous_sets.cloned().unwrap_or_default();
-                    sets.insert_all(au).map_err(decode_refused)?;
+                    sets.insert_all(au)?;
                     Some(sets)
                 } else {
                     None
@@ -11735,7 +11736,7 @@ impl VulkanVideoDec {
                     return Ok(built);
                 };
                 // a slice can switch to an SPS of another shape with no SPS in its AU
-                let Some(ps) = h265_sets_for_session(sets, au).map_err(decode_refused)? else {
+                let Some(ps) = h265_sets_for_session(sets, au)? else {
                     // no slice or no parameter set yet: keep decoding if already
                     // built, else wait for the keyframe that carries them
                     return Ok(built);
@@ -11762,9 +11763,7 @@ impl VulkanVideoDec {
                 let reorder_bound = ps.sps.max_num_reorder_pics();
                 let parsed_sets = sets.clone();
                 let std = to_std_h265_params(&ps);
-                let session = device
-                    .create_h265_session(&std, width, height)
-                    .map_err(decode_refused)?;
+                let session = device.create_h265_session(&std, width, height)?;
                 let (mut decoder, emit_wgpu) = Self::build_with_fallback(
                     want_gpu,
                     || device.create_h265_dpb_decoder_gpu(&session, &ps),
@@ -11788,9 +11787,7 @@ impl VulkanVideoDec {
                 let width = seq.max_frame_width_minus_1 + 1;
                 let height = seq.max_frame_height_minus_1 + 1;
                 let std = to_std_av1_seq_header(&seq);
-                let session = device
-                    .create_av1_session(&std, width, height)
-                    .map_err(decode_refused)?;
+                let session = device.create_av1_session(&std, width, height)?;
                 let (decoder, emit_wgpu) = Self::build_with_fallback(
                     want_gpu,
                     || device.create_av1_dpb_decoder_gpu(&session, &seq),
@@ -11811,7 +11808,7 @@ impl VulkanVideoDec {
                     ),
                 )
             }
-            _ => return Err(G2gError::CapsMismatch),
+            _ => return Err(VulkanVideoError::UnsupportedStream),
         };
 
         // Flush the outgoing decoder's pipelined tail before it drops, so a
@@ -11820,7 +11817,7 @@ impl VulkanVideoDec {
         // keyframe decodes). No-op on the initial build (no old decoder) and on the
         // synchronous texture path (its ring is never in flight).
         let tail = match self.decoder.as_mut() {
-            Some(old) => old.decode_flush().map_err(decode_refused)?,
+            Some(old) => old.decode_flush()?,
             None => alloc::vec::Vec::new(),
         };
         self.reconfig_tail = tail;
@@ -11935,6 +11932,26 @@ impl VulkanVideoDec {
         self.emitted += 1;
         out.push(PipelinePacket::DataFrame(out_frame)).await?;
         Ok(())
+    }
+
+    async fn decode_failed(
+        &mut self,
+        error: VulkanVideoError,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if !is_stream_damage(&error) {
+            return Err(decode_refused(error));
+        }
+        let Some(decoder) = self.decoder.as_mut() else {
+            // a stream joined between keyframes has slices before its first parameter sets
+            return Ok(());
+        };
+        self.recovery.failed().map_err(|_| decode_refused(error))?;
+        // pictures already in the decode ring decoded fine
+        let in_flight = decoder.decode_flush().map_err(decode_refused)?;
+        decoder.reset();
+        self.first_field_unit = None;
+        self.emit_reordered(in_flight, out).await
     }
 
     /// Push retired system-path NV12 frames downstream in coding order, pairing
@@ -12189,8 +12206,6 @@ impl PadTemplates for VulkanVideoDec {
 }
 
 fn is_stream_damage(error: &VulkanVideoError) -> bool {
-    const H265_DAMAGE_REFUSALS: [StreamRefused; 2] =
-        [MALFORMED_H265_SLICE_HEADER, MISSING_H265_PARAMETER_SET];
     H265_DAMAGE_REFUSALS
         .iter()
         .chain(&crate::h264dpb::H264_DAMAGE_REFUSALS)
@@ -12429,9 +12444,8 @@ impl AsyncElement for VulkanVideoDec {
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     let src_timing = frame.timing;
-                    if !self.ensure_decoder(au)? {
-                        // No SPS/PPS yet (a leading non-keyframe AU); skip it.
-                        return Ok(());
+                    if self.device.is_none() {
+                        return Err(G2gError::NotConfigured);
                     }
                     let codec = self.codec;
                     if !self
@@ -12439,6 +12453,12 @@ impl AsyncElement for VulkanVideoDec {
                         .admits(|| crate::annexb::au_is_keyframe(codec, au))
                     {
                         return Ok(());
+                    }
+                    match self.ensure_decoder(au) {
+                        Ok(true) => {}
+                        // No SPS/PPS yet (a leading non-keyframe AU); skip it.
+                        Ok(false) => return Ok(()),
+                        Err(error) => return self.decode_failed(error, out).await,
                     }
                     self.input_stamps
                         .insert(src_timing.pts_ns, InputStamp::of(&frame));
@@ -12490,14 +12510,10 @@ impl AsyncElement for VulkanVideoDec {
                             let decoder = self.decoder.as_mut().expect("decoder built");
                             let (metas, textures) = match decoder.decode_push_to_textures(au) {
                                 Ok(decoded) => decoded,
-                                Err(error) if is_stream_damage(&error) => {
-                                    self.recovery.failed().map_err(|_| decode_refused(error))?;
-                                    decoder.reset();
-                                    self.first_field_unit = None;
+                                Err(error) => {
                                     self.input_stamps.take(src_timing.pts_ns);
-                                    return Ok(());
+                                    return self.decode_failed(error, out).await;
                                 }
-                                Err(error) => return Err(decode_refused(error)),
                             };
                             self.recovery.decoded();
                             let timings = self.frame_timings(&metas, src_timing);
@@ -12524,16 +12540,10 @@ impl AsyncElement for VulkanVideoDec {
                         let decoder = self.decoder.as_mut().expect("decoder built");
                         let (metas, mut decoded) = match decoder.decode_push_meta(au) {
                             Ok(decoded) => decoded,
-                            Err(error) if is_stream_damage(&error) => {
-                                self.recovery.failed().map_err(|_| decode_refused(error))?;
-                                // pictures already in the decode ring decoded fine
-                                let in_flight = decoder.decode_flush().map_err(decode_refused)?;
-                                decoder.reset();
-                                self.first_field_unit = None;
+                            Err(error) => {
                                 self.input_stamps.take(src_timing.pts_ns);
-                                return self.emit_reordered(in_flight, out).await;
+                                return self.decode_failed(error, out).await;
                             }
-                            Err(error) => return Err(decode_refused(error)),
                         };
                         self.recovery.decoded();
                         let timings = self.frame_timings(&metas, src_timing);

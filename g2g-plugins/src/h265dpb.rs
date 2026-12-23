@@ -6,12 +6,11 @@ use crate::annexb::{h265_nal_layer_id, h265_nal_type, nal_units_any};
 use crate::displayorder::{H265DpbOccupancy, PictureMeta, MAX_DPB_SLOTS};
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 use crate::h264dpb::{crop_rectangle, CHROMA_420_CROP_UNIT};
-#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
-use crate::h265parametersets::MISSING_H265_PARAMETER_SET;
 use crate::h265parametersets::{
     h265_is_rasl, h265_is_slice, h265_poc_context, h265_slice_pic_parameter_set_id,
     parse_h265_slice_header, H265ParameterSetTable, H265ParameterSets, H265Picture, H265Sps,
     H265_NAL_END_OF_BITSTREAM, H265_NAL_END_OF_SEQUENCE, MALFORMED_H265_SLICE_HEADER,
+    MISSING_H265_PARAMETER_SET,
 };
 use crate::h265parse::H265LtEntry;
 use crate::streamrefused::StreamRefused;
@@ -110,10 +109,8 @@ fn long_term_entry_poc(
     i32::try_from(full).ok()
 }
 
-#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 pub(crate) const H265_DPB_FULL: StreamRefused =
     StreamRefused("H.265 stream holds more reference pictures than its DPB has slots");
-#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 // what a lost or corrupt packet leaves behind, which the next keyframe repairs
 pub(crate) const H265_DAMAGE_REFUSALS: [StreamRefused; 3] = [
     MALFORMED_H265_SLICE_HEADER,
