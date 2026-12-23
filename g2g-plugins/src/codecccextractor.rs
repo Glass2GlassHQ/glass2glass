@@ -13,8 +13,10 @@ use g2g_core::frame::Frame;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ClosedCaptionFormat, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    Segment,
 };
 
+use crate::access_unit::lowers_start;
 use crate::cea::{extract_cc_data, write_cc_data};
 use crate::h264parse::H264Codec;
 use crate::h265parse::H265Codec;
@@ -30,6 +32,7 @@ pub struct CodecCcExtractor<C: NalCodec> {
     configured: bool,
     caps_emitted: bool,
     sequence: u64,
+    last_segment: Option<Segment>,
 }
 
 struct PictureCaptions {
@@ -65,6 +68,7 @@ impl<C: NalCodec> CodecCcExtractor<C> {
             configured: false,
             caps_emitted: false,
             sequence: 0,
+            last_segment: None,
         }
     }
 
@@ -164,6 +168,18 @@ impl<C: NalCodec> AsyncElement for CodecCcExtractor<C> {
                 PipelinePacket::Eos => {
                     let shown = self.order.flush();
                     self.emit(shown, out).await
+                }
+                PipelinePacket::Segment(segment) => {
+                    let same_timeline = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &segment));
+                    // the held captions are timed by the segment before this one
+                    if !same_timeline {
+                        let shown = self.order.finish_timeline();
+                        self.emit(shown, out).await?;
+                    }
+                    self.last_segment = Some(segment);
+                    out.push(PipelinePacket::Segment(segment)).await.map(|_| ())
                 }
                 other => out.push(other).await.map(|_| ()),
             }

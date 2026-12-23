@@ -24,8 +24,9 @@
 //!
 //! Alignment is measured against each frame's pts, not its running time: g2g
 //! forwards the [`Segment`](g2g_core::segment::Segment) unchanged, and the two
-//! coincide for the ordinary rate-1 segment starting at 0. Reverse playback is
-//! out of scope.
+//! coincide for the ordinary rate-1 segment starting at 0. A new `Segment` ends
+//! the pending buffer and restarts the grid, like a discontinuity. Reverse
+//! playback is out of scope.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -37,9 +38,11 @@ use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
     pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment, ANY_CHANNELS,
+    ANY_SAMPLE_RATE,
 };
 
+use crate::access_unit::lowers_start;
 use crate::audioconvert::{frame_bytes, ns_to_samples, pcm_formats, samples_to_ns, silence_byte};
 use crate::fifobuffer::FifoBuffer;
 use crate::pcm_passthrough;
@@ -184,6 +187,7 @@ pub struct AudioBufferSplit {
     /// Frames still to be trimmed off the incoming data in gapless mode.
     drop_frames: u64,
     emitted: u64,
+    last_segment: Option<Segment>,
 }
 
 impl Default for AudioBufferSplit {
@@ -215,6 +219,7 @@ impl AudioBufferSplit {
             align: StreamAlign::default(),
             drop_frames: 0,
             emitted: 0,
+            last_segment: None,
         }
     }
 
@@ -420,6 +425,14 @@ impl AudioBufferSplit {
         Ok(())
     }
 
+    async fn finish_last_buffer(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.strict_buffer_size {
+            self.adapter.clear();
+            return Ok(());
+        }
+        self.emit_buffers(true, out).await
+    }
+
     /// Realign the output grid to an incoming buffer. In gapless mode a gap is
     /// filled with silence and an overlap is trimmed off the input; otherwise
     /// the grid restarts at this buffer's timestamp.
@@ -476,11 +489,7 @@ impl AudioBufferSplit {
         }
 
         if discont {
-            if self.strict_buffer_size {
-                self.adapter.clear();
-            } else {
-                self.emit_buffers(true, out).await?;
-            }
+            self.finish_last_buffer(out).await?;
             self.current_offset = Some(0);
             self.accumulated_error = 0;
             self.resync_pts = pts_ns;
@@ -580,12 +589,18 @@ impl AsyncElement for AudioBufferSplit {
                 }
                 // The runner emits the end itself; this flushes the tail, which
                 // `strict-buffer-size` discards instead.
-                PipelinePacket::Eos => {
-                    if self.strict_buffer_size {
-                        self.adapter.clear();
-                    } else {
-                        self.emit_buffers(true, out).await?;
+                PipelinePacket::Eos => self.finish_last_buffer(out).await?,
+                PipelinePacket::Segment(segment) => {
+                    let same_timeline = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &segment));
+                    // the held samples are timed by the segment before this one
+                    if !same_timeline {
+                        self.finish_last_buffer(out).await?;
+                        self.reset_stream();
                     }
+                    self.last_segment = Some(segment);
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 other => {
                     out.push(other).await?;
@@ -678,7 +693,7 @@ static AUDIOBUFFERSPLIT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "strict-buffer-size",
         PropKind::Bool,
-        "discard the last samples at Eos or a discont if they are too few to fill a buffer",
+        "discard the last samples at Eos, a new segment or a discont if they are too few to fill a buffer",
     )
     .with_default(DEFAULT_STRICT_BUFFER_SIZE_TEXT),
     PropertySpec::new(

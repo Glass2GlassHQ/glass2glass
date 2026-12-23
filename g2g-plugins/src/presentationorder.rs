@@ -72,6 +72,12 @@ impl<T> PresentationOrder<T> {
         self.waiting.drain(..).map(|(_, item)| item).collect()
     }
 
+    pub(crate) fn finish_timeline(&mut self) -> Vec<T> {
+        let shown = self.flush();
+        self.clear();
+        shown
+    }
+
     pub(crate) fn clear(&mut self) {
         self.waiting.clear();
         self.last_shown_ns = None;

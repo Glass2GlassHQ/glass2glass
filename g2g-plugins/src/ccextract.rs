@@ -31,9 +31,10 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ClosedCaptionFormat, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, TextFormat, VideoCodec,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment, TextFormat, VideoCodec,
 };
 
+use crate::access_unit::lowers_start;
 pub use crate::cea::CcSource;
 use crate::cea::{extract_cc_data, parse_cc_data, CaptionDecoder, CcTriple, Cea608Channel};
 use crate::presentationorder::PresentationOrder;
@@ -74,6 +75,7 @@ pub struct CcExtract {
     /// caption at `Eos`.
     last_pts: u64,
     sequence: u64,
+    last_segment: Option<Segment>,
 }
 
 const CCEXTRACT_PROPS: &[PropertySpec] = &[PropertySpec::new(
@@ -133,6 +135,7 @@ impl CcExtract {
             caps_emitted: false,
             last_pts: 0,
             sequence: 0,
+            last_segment: None,
         }
     }
 
@@ -191,6 +194,20 @@ impl CcExtract {
         for picture in shown {
             self.decoder.push_triples(&picture.triples, picture.pts_ns);
         }
+    }
+
+    async fn push_decoded(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let cues = self.decoder.take_cues();
+        push_cue_frames(out, cues, &mut self.caps_emitted, &mut self.sequence).await?;
+        if let Some(pts_ns) = self.decoder.decoded_through_ns() {
+            // the next picture can change the caption, so only this one's time is covered
+            out.push(PipelinePacket::Gap {
+                pts_ns,
+                duration_ns: 1,
+            })
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -324,7 +341,7 @@ impl AsyncElement for CcExtract {
             let Some(input) = self.input else {
                 return Err(G2gError::NotConfigured);
             };
-            let cues = match packet {
+            match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let pts_ns = frame.timing.pts_ns;
                     self.last_pts = self.last_pts.max(pts_ns);
@@ -340,15 +357,27 @@ impl AsyncElement for CcExtract {
                         };
                         self.decode(shown);
                     }
-                    self.decoder.take_cues()
                 }
                 // The output caps are negotiated up front (DerivedOutput) and
                 // announced at the first cue; an inbound video caps change carries
                 // no caption effect.
-                PipelinePacket::CapsChanged(_) => Vec::new(),
-                PipelinePacket::Segment(seg) => {
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                    Vec::new()
+                PipelinePacket::CapsChanged(_) => {}
+                PipelinePacket::Segment(segment) => {
+                    let same_timeline = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &segment));
+                    // the held captions are timed by the segment before this one
+                    if !same_timeline {
+                        let shown = self.order.as_mut().map(PresentationOrder::finish_timeline);
+                        self.decode(shown.unwrap_or_default());
+                        self.decoder.end_shown_caption(self.last_pts);
+                        self.push_decoded(out).await?;
+                        self.decoder.restart_timeline();
+                        self.last_pts = 0;
+                    }
+                    self.last_segment = Some(segment);
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                    return Ok(());
                 }
                 PipelinePacket::Flush => {
                     self.decoder.reset();
@@ -357,7 +386,6 @@ impl AsyncElement for CcExtract {
                     }
                     self.last_pts = 0;
                     out.push(PipelinePacket::Flush).await?;
-                    Vec::new()
                 }
                 // Finalize a still-shown caption at the last access unit's PTS; the
                 // runner arm forwards the trailing Eos.
@@ -365,23 +393,12 @@ impl AsyncElement for CcExtract {
                     let still_waiting = self.order.as_mut().map(PresentationOrder::flush);
                     self.decode(still_waiting.unwrap_or_default());
                     self.decoder.flush(self.last_pts);
-                    self.decoder.take_cues()
                 }
                 other => {
                     out.push(other).await?;
-                    Vec::new()
                 }
-            };
-            push_cue_frames(out, cues, &mut self.caps_emitted, &mut self.sequence).await?;
-            if let Some(pts_ns) = self.decoder.decoded_through_ns() {
-                // the next picture can change the caption, so only this one's time is covered
-                out.push(PipelinePacket::Gap {
-                    pts_ns,
-                    duration_ns: 1,
-                })
-                .await?;
             }
-            Ok(())
+            self.push_decoded(out).await
         })
     }
 }

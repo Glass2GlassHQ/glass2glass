@@ -491,6 +491,10 @@ impl Cea608 {
         self.disp_start = None;
     }
 
+    fn restart_shown(&mut self, now: u64) {
+        self.disp_start = (!self.disp.is_empty()).then_some(now);
+    }
+
     fn visible_text(&self) -> Option<(String, CueSettings)> {
         (!self.disp.is_empty()).then(|| (self.disp.text(), self.disp.settings(self.color)))
     }
@@ -1762,6 +1766,8 @@ pub struct CaptionDecoder {
     source: CcSource,
     decoder: Decoder,
     open_ended: Option<OpenEndedCues>,
+    // the caption on screen starts a new cue at the next picture
+    shown_caption_restarts: bool,
 }
 
 // a cue whenever the text on screen changes, its end unset (equal to its start), and one without text when it is erased
@@ -1807,6 +1813,7 @@ impl CaptionDecoder {
             source,
             decoder,
             open_ended: None,
+            shown_caption_restarts: false,
         }
     }
 
@@ -1835,6 +1842,12 @@ impl CaptionDecoder {
     /// Feed already-extracted caption triples (e.g. a -40 CDP's ccdata section) in
     /// display order, each cue stamped with `pts`.
     pub fn push_triples(&mut self, triples: &[CcTriple], pts: u64) {
+        if core::mem::take(&mut self.shown_caption_restarts) {
+            match &mut self.decoder {
+                Decoder::Cea608(dec) => dec.restart_shown(pts),
+                Decoder::Cea708(dec) => dec.update_display(pts),
+            }
+        }
         match &mut self.decoder {
             Decoder::Cea608(dec) => {
                 // CEA-608 push_pair takes the channel's field only: CC1/CC2 ride
@@ -1895,6 +1908,18 @@ impl CaptionDecoder {
         match &mut self.decoder {
             Decoder::Cea608(dec) => dec.flush(end_ns),
             Decoder::Cea708(dec) => dec.flush(end_ns),
+        }
+    }
+
+    // a caption shown across a new segment is one cue on each side of it
+    pub(crate) fn end_shown_caption(&mut self, end_ns: u64) {
+        self.flush(end_ns);
+        self.shown_caption_restarts = true;
+    }
+
+    pub(crate) fn restart_timeline(&mut self) {
+        if let Some(open_ended) = &mut self.open_ended {
+            open_ended.decoded_through_ns = None;
         }
     }
 }

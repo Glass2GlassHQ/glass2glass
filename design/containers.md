@@ -2075,6 +2075,11 @@ matches gst's `mpeghdec`: `target-ref-level` -24 LKFS, `drc-effect-type`
 general, both DRC factors 1.0, `album-mode` off. A new `target-layout` applies
 when the next stream opens the decoder.
 
+The library outputs samples behind its input, so `mpeghdec` keeps a new `Segment` until
+the first access unit after it is decoded. A step of more than 200 ms in the timestamps,
+where the library drops the samples it has, or a new `mhaC` drains the decoder first
+(`m3052_mpeghdec_segment`).
+
 `mpeghuimanager` sits between the demuxer and `mpeghdec`, takes MHAS, and
 inserts the user's settings into each access unit as UI packets. Each
 `action-event` property write queues an ActionEvent XML string. Events stay
@@ -3847,8 +3852,9 @@ removes the difference over that segment, within `PlaybackRate@min` and `@max`, 
 0.96 to 1.04 when the MPD has none, and sends a `Segment` with that rate. Sinks pace video by it,
 and audio needs a `scaletempo` behind its decoder, which stretches across the rate
 change without losing samples. The new `Segment` starts where its media does. `tsdemux`, the
-parsers, the decoders, `deinterlace`, `videorate` and `scaletempo` send what they
-hold ahead of it (`m3051_held_frames_segment`). The rate goes above 1
+parsers, the decoders, `deinterlace`, `videorate`, `scaletempo`, `audiobuffersplit` and
+the caption extractors send what they hold ahead of it (`m3051_held_frames_segment`,
+`m3054_held_media_segment`). The rate goes above 1
 only while segments arrive at least 100 ms before they are due, so a target the
 download cannot meet does not stall playback. A seek ends it for the rest of the run
 (`m2960_dash_target_latency`).
