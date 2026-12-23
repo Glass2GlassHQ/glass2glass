@@ -39,10 +39,11 @@ use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
     LatencyReport, MultiOutputElement, MultiOutputSink, PadTemplate, PadTemplates, PipelinePacket,
     PropError, PropKind, PropValue, PropertySpec, Rate, Segment, St2038Alignment, Stream,
-    StreamCollection, StreamType, SubPictureFormat, Tag, TagList, TagScope, VideoCodec,
+    StreamType, SubPictureFormat, Tag, TagList, TagScope, VideoCodec,
 };
 
 use crate::demuxseek::{DemuxSeek, TailRead};
+use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::mpegts::{
     latest_pts_90khz, ticks_90khz_to_ns, unwrap_metadata_au_cells, EitSlot, EsUnit, TsDemuxer,
     TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM, STREAM_TYPE_AC3, STREAM_TYPE_DTS,
@@ -1268,24 +1269,18 @@ impl TsDemuxN {
 
     /// Apply any pending app selection: re-map port `i` to the stream named
     /// by the `i`-th selected id, re-arming that port's `CapsChanged` when its
-    /// stream changes, and confirm the active ids on the bus. A no-op without a
-    /// controller or a pending selection. A selection made before the PMT parses
-    /// stays pending (an id resolves against the PMT's declared streams).
+    /// stream changes, and confirm the active ids on the bus. A selection made
+    /// before the PMT parses stays pending.
     fn apply_stream_selection(&mut self) {
-        let Some(ctrl) = &self.stream_select else {
-            return;
-        };
         // the ids name PIDs of a PMT still to come
-        if self.demux.streams().is_empty() || self.pids_before_discontinuity.is_some() {
-            return;
-        }
-        let Some(ids) = ctrl.take_pending() else {
+        let streams_known =
+            !self.demux.streams().is_empty() && self.pids_before_discontinuity.is_none();
+        let Some(ids) = take_selection(self.stream_select.as_ref(), streams_known) else {
             return;
         };
-        let mut active = Vec::new();
-        for (port, id) in ids.iter().enumerate().take(self.ports.len()) {
+        let active = map_ports(&ids, self.ports.len(), |port, id| {
             let Some((pid, stream)) = resolve_ts_stream_id(&self.demux, id) else {
-                continue;
+                return false;
             };
             if self.ports[port] != stream || self.port_pids[port] != PortPid::Track(pid) {
                 self.ports[port] = stream;
@@ -1294,13 +1289,9 @@ impl TsDemuxN {
                 self.announced[port] = false; // re-emit caps for the new stream
                 self.sent_tags[port] = SentTags::default();
             }
-            active.push(id.clone());
-        }
-        if !active.is_empty() {
-            if let Some(bus) = &self.bus {
-                bus.try_post(BusMessage::StreamsSelected { ids: active });
-            }
-        }
+            true
+        });
+        confirm_selection(self.bus.as_ref(), active);
     }
 
     /// Number of output ports (the selected-stream count).
@@ -1458,24 +1449,12 @@ impl TsDemuxN {
     /// collection is per-program too). A no-op without a bus, before the PMT, or
     /// once already posted.
     fn post_stream_collection(&mut self) {
-        if self.collection_posted {
-            return;
-        }
-        let streams: Vec<Stream> = self
-            .demux
-            .streams()
-            .iter()
-            .filter_map(es_to_stream)
-            .collect();
-        if streams.is_empty() {
-            return;
-        }
-        self.collection_posted = true;
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::StreamCollection(StreamCollection::new(
-                "mpegts-0", streams,
-            )));
-        }
+        post_collection(
+            &mut self.collection_posted,
+            self.bus.as_ref(),
+            "mpegts-0",
+            self.demux.streams().iter().filter_map(es_to_stream),
+        );
     }
 
     /// Reset the parser for a discontinuity (a `Flush` / seek): drop buffered

@@ -48,6 +48,7 @@ use g2g_core::{
 
 use crate::cenc::FileWindow;
 use crate::demuxseek::{with_stream_time, DemuxSeek};
+use crate::demuxstreams::{confirm_selection, map_ports, take_selection};
 #[cfg(feature = "mp4-cenc")]
 use crate::fmp4::SampleDecrypt;
 use crate::fmp4::{
@@ -840,47 +841,26 @@ impl Mp4DemuxN {
     /// Apply any pending app selection: re-map port `i` to the track named
     /// by the `i`-th selected id, re-arming that port's `CapsChanged` and
     /// parameter-set debt when its track changes, and confirm the active ids on the
-    /// bus. A no-op without a controller, with no pending selection, or before the
-    /// `moov` is parsed (an id resolves against the file's declared tracks).
-    fn apply_stream_selection(&mut self) {
-        let Some(ctrl) = &self.stream_select else {
+    /// bus.
+    fn apply_stream_selection(&mut self, tracks: &[TrackHeader]) {
+        let Some(ids) = take_selection(self.stream_select.as_ref(), true) else {
             return;
         };
-        let Some(ids) = ctrl.take_pending() else {
-            return;
-        };
-        let Some(tracks) = self.tracks.as_ref() else {
-            return;
-        };
-        // Resolve against the parsed tracks first (immutable borrow), then re-map.
-        let mut resolved: Vec<(usize, u32, Caps)> = Vec::new();
-        let mut active = Vec::new();
-        for (port, id) in ids.iter().enumerate().take(self.ports.len()) {
-            let Some(track_id) = id
-                .strip_prefix("mp4-track-")
-                .and_then(|n| n.parse::<u32>().ok())
-            else {
-                continue;
+        let active = map_ports(&ids, self.ports.len(), |port, id| {
+            let Some(track) = tracks.iter().find(|track| stream_id(track.track_id) == id) else {
+                return false;
             };
-            let Some(track) = tracks.iter().find(|t| t.track_id == track_id) else {
-                continue;
-            };
-            resolved.push((port, track_id, nego_caps(&track.kind).0));
-            active.push(id.clone());
-        }
-        for (port, track_id, caps) in resolved {
+            let track_id = track.track_id;
             if self.port_track_ids[port] != Some(track_id) {
+                let caps = nego_caps(&track.kind).0;
                 self.ports[port] = PortTrack::Track(Mp4Port { track_id, caps });
                 self.port_track_ids[port] = Some(track_id);
                 self.announced[port] = false; // re-emit caps for the new track
                 self.need_config[port] = true; // the new track owes its codec config
             }
-        }
-        if !active.is_empty() {
-            if let Some(bus) = &self.bus {
-                bus.try_post(BusMessage::StreamsSelected { ids: active });
-            }
-        }
+            true
+        });
+        confirm_selection(self.bus.as_ref(), active);
     }
 
     /// Supply the clear-key content key for an encrypted file: the scheme,
@@ -1029,13 +1009,17 @@ impl Mp4DemuxN {
         self.progressive.is_none() && self.fragmented != Some(true)
     }
 
-    /// Announce the file's streams and metadata on the bus, once: the
-    /// `StreamCollection` first, since the per-stream tags name ids from it.
-    fn announce_metadata(&mut self, tracks: &[TrackHeader]) {
+    /// Take the tracks of a `moov` that has just parsed: find each port's track,
+    /// announce the `StreamCollection`, apply a selection made ahead of it and
+    /// post the tags, which name stream ids and go to the ports of their tracks.
+    fn take_header(&mut self, tracks: &[TrackHeader]) -> Result<(), G2gError> {
+        self.resolve_ports(tracks)?;
         if self.bus.is_some() {
             self.post_stream_collection(tracks);
         }
+        self.apply_stream_selection(tracks);
         self.announce_tags(tracks);
+        Ok(())
     }
 
     /// Announce every forwardable track as a `StreamCollection`, once. A
@@ -1189,8 +1173,7 @@ impl Mp4DemuxN {
             self.duration_ns = movie_duration_ns(moov);
             self.seek.set_duration(self.duration_ns);
             let tracks = parse_all_tracks(&self.buf)?;
-            self.resolve_ports(&tracks)?;
-            self.announce_metadata(&tracks);
+            self.take_header(&tracks)?;
             // the sample count bound comes from the stream length, and replayed edits take samples out of file order
             let streamed_len = self
                 .seek
@@ -1489,8 +1472,7 @@ impl Mp4DemuxN {
         let tracks = parse_all_tracks(&self.buf)?;
         #[cfg(feature = "metadata")]
         self.start_times.read(&self.buf);
-        self.resolve_ports(&tracks)?;
-        self.announce_metadata(&tracks);
+        self.take_header(&tracks)?;
         let mut forwarded = self.forwarded_tracks(&tracks);
         let mut fragment_starts = FragmentStarts::default();
         let mut samples = {
@@ -1529,8 +1511,7 @@ impl Mp4DemuxN {
         let image = crate::heif::primary_image(&self.buf)?;
         let samples = image.samples(&self.buf)?;
         let tracks = [image.track];
-        self.resolve_ports(&tracks)?;
-        self.announce_metadata(&tracks);
+        self.take_header(&tracks)?;
         // the tiles of a grid share the item's track, each with its own place in the grid
         for (tile_track, sample) in samples {
             let track_id = tile_track.track_id;
@@ -2128,8 +2109,12 @@ impl MultiOutputElement for Mp4DemuxN {
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     self.buf.extend_from_slice(slice);
                     // Honor an app selection before emitting this batch, so a re-map
-                    // takes effect for the fragments now (no-op until the moov parsed).
-                    self.apply_stream_selection();
+                    // takes effect for the fragments now. One made ahead of the
+                    // moov stays pending until it parses.
+                    if let Some(tracks) = self.tracks.take() {
+                        self.apply_stream_selection(&tracks);
+                        self.tracks = Some(tracks);
+                    }
                     self.advance(ByteInput::Open, out).await?;
                 }
                 // End of stream: flush any final fragment, then for a progressive

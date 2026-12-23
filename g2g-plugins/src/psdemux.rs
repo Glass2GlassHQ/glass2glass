@@ -40,11 +40,11 @@ use g2g_core::log::Target;
 use g2g_core::runtime::{ElementSeekRoute, SeekController, StreamSelectController};
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use g2g_core::{
-    g2g_error, AsyncElement, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps,
-    CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError,
-    LatencyReport, MultiOutputElement, MultiOutputSink, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, Seek, Segment, Stream,
-    StreamCollection, StreamType, SubPictureFormat, VideoCodec,
+    g2g_error, AsyncElement, AudioFormat, BusHandle, ByteStreamEncoding, Caps, CapsConstraint,
+    CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, LatencyReport,
+    MultiOutputElement, MultiOutputSink, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec, Rate, Seek, Segment, Stream, StreamType,
+    SubPictureFormat, VideoCodec,
 };
 
 use crate::access_unit::AccessUnitFramer;
@@ -52,6 +52,7 @@ use crate::audioframe::SyncFrameHeader;
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::dcaparse::DcaHeader;
 use crate::demuxseek::{DemuxSeek, SharedSegment, TailRead};
+use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
 pub use crate::mpeg2video::{parse_sequence_header, SequenceHeader};
@@ -1724,24 +1725,13 @@ impl PsDemux {
     /// [`BusMessage::StreamCollection`], once. A program stream has no table to
     /// read, so the collection is what the parser has seen packets of by now.
     fn post_stream_collection(&mut self) {
-        if self.collection_posted {
-            return;
-        }
-        let streams: Vec<Stream> = self
-            .demux
-            .streams()
-            .iter()
-            .filter_map(|es| Self::es_to_stream(&self.demux, es))
-            .collect();
-        if streams.is_empty() {
-            return;
-        }
-        self.collection_posted = true;
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::StreamCollection(StreamCollection::new(
-                "mpegps-0", streams,
-            )));
-        }
+        let streams = self.demux.streams().iter();
+        post_collection(
+            &mut self.collection_posted,
+            self.bus.as_ref(),
+            "mpegps-0",
+            streams.filter_map(|es| Self::es_to_stream(&self.demux, es)),
+        );
     }
 
     /// Map one observed elementary stream to a [`Stream`] for the collection.
@@ -2401,35 +2391,29 @@ impl PsDemuxN {
     }
 
     fn apply_stream_selection(&mut self) {
-        let Some(ctrl) = &self.stream_select else {
-            return;
-        };
-        if let Some(mut ids) = ctrl.take_pending() {
+        // a stream is known only once a packet of it arrives, so the ids are taken at once and wait here
+        if let Some(mut ids) = take_selection(self.stream_select.as_ref(), true) {
             ids.truncate(self.ports.len());
             self.requested_ids = ids;
             self.confirmed_ids.clear();
         }
-        let mut active = Vec::new();
-        for (port, id) in self.requested_ids.iter().enumerate() {
+        let active = map_ports(&self.requested_ids, self.ports.len(), |port, id| {
             let Some((es, stream)) = resolve_ps_stream_id(&self.demux, id) else {
-                continue;
+                return false;
             };
             if self.ports[port] != stream || self.selected_streams[port] != Some(es) {
                 self.ports[port] = stream;
                 self.selected_streams[port] = Some(es);
                 self.refined[port] = None; // re-emit caps for the new stream
             }
-            active.push(id.clone());
-        }
-        // a stream is known only once a packet of it arrives, so the other ids stay requested
+            true
+        });
         if active.len() == self.requested_ids.len() {
             self.requested_ids.clear();
         }
         if active.len() > self.confirmed_ids.len() {
             self.confirmed_ids.clone_from(&active);
-            if let Some(bus) = &self.bus {
-                bus.try_post(BusMessage::StreamsSelected { ids: active });
-            }
+            confirm_selection(self.bus.as_ref(), active);
         }
     }
 
@@ -2443,24 +2427,13 @@ impl PsDemuxN {
     }
 
     fn post_stream_collection(&mut self) {
-        if self.collection_posted {
-            return;
-        }
-        let streams: Vec<Stream> = self
-            .demux
-            .streams()
-            .iter()
-            .filter_map(|es| PsDemux::es_to_stream(&self.demux, es))
-            .collect();
-        if streams.is_empty() {
-            return;
-        }
-        self.collection_posted = true;
-        if let Some(bus) = &self.bus {
-            bus.try_post(BusMessage::StreamCollection(StreamCollection::new(
-                "mpegps-0", streams,
-            )));
-        }
+        let streams = self.demux.streams().iter();
+        post_collection(
+            &mut self.collection_posted,
+            self.bus.as_ref(),
+            "mpegps-0",
+            streams.filter_map(|es| PsDemux::es_to_stream(&self.demux, es)),
+        );
     }
 
     /// Route each completed access unit to the port carrying its stream,
