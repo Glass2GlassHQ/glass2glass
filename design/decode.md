@@ -68,7 +68,8 @@ Extensions is found with `MFTEnumEx`.
 reorders. With `low-latency=false` it decodes frames on several threads and holds about
 40 pictures back on a 64-thread EPYC 7542, 1.6 s at 25 fps, which goes into the pipeline
 latency of a live source. A 1080p picture takes about 7 ms with it on and 2.5 ms with it
-off on that CPU.
+off on that CPU. The two fields of an H.264 frame can be two access units, and
+`AccessUnitPoc` pairs them, so the latency counts frames.
 
 `PipelinePacket::Flush` forwards `MFT_MESSAGE_COMMAND_FLUSH` downstream, and EOS
 sends `MFT_MESSAGE_COMMAND_DRAIN` to flush the B-frame reorder buffer before

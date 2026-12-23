@@ -266,6 +266,36 @@ impl H264SlicePoc {
     }
 }
 
+// the first field of an H.264 frame whose second field has not come yet
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct H264FirstField {
+    is_bottom: bool,
+    is_idr: bool,
+    is_reference: bool,
+    frame_num: u32,
+}
+
+impl H264FirstField {
+    // `frame_num` is the one the second field codes, 0 after a memory reset
+    pub(crate) fn new(field: &H264SlicePoc, frame_num: u32) -> Self {
+        Self {
+            is_bottom: field.bottom_field_flag,
+            is_idr: field.is_idr,
+            is_reference: field.nal_ref_idc != 0,
+            frame_num,
+        }
+    }
+
+    // H.264 3.30: opposite parity and one frame_num, and a reference field does not follow a non-reference one
+    pub(crate) fn pairs_with(&self, picture: &H264SlicePoc) -> bool {
+        picture.field_pic_flag
+            && picture.bottom_field_flag != self.is_bottom
+            && picture.frame_num == self.frame_num
+            && (self.is_reference || picture.nal_ref_idc == 0)
+            && (self.is_idr || !picture.is_idr)
+    }
+}
+
 /// Parse the picture-order-count prefix of an H.264 slice NAL (type 1 or 5),
 /// header byte and emulation-prevention included. `pps` is the set of picture
 /// parameter sets seen so far; the slice selects one by id.
@@ -1095,12 +1125,19 @@ pub struct AccessUnitPoc {
     h265: H265PocState,
     h266: H266PocState,
     latest_h264_is_field: bool,
+    h264_first_field: Option<H264FirstField>,
+    latest_h264_is_second_field: bool,
 }
 
 impl AccessUnitPoc {
     // H.264 fields are access units of their own
     pub(crate) fn latest_unit_is_field(&self) -> bool {
         self.latest_h264_is_field
+    }
+
+    // the frame the unit belongs to started with the field in the unit before
+    pub fn latest_unit_is_second_field(&self) -> bool {
+        self.latest_h264_is_second_field
     }
 
     /// Adopt the order-count fields of a newly parsed sequence parameter set.
@@ -1161,6 +1198,7 @@ impl AccessUnitPoc {
     }
 
     fn push_h264(&mut self, au: &[u8]) -> Option<i32> {
+        self.latest_h264_is_second_field = false;
         let mut poc = None;
         for nal in nal_units_any(au) {
             let Some(&first) = nal.first() else {
@@ -1175,16 +1213,33 @@ impl AccessUnitPoc {
                         remember(&mut self.h264_pps, pps, |p| p.pic_parameter_set_id);
                     }
                 }
-                1 | 5 if poc.is_none() => {
-                    let sps = self.sps.as_ref()?;
-                    let slice = parse_h264_slice_poc(nal, &sps.h264_context(), &self.h264_pps)?;
+                1 | 5 => {
+                    let Some(sps) = self.sps.as_ref() else {
+                        return poc;
+                    };
+                    let context = sps.h264_context();
+                    let Some(slice) = parse_h264_slice_poc(nal, &context, &self.h264_pps) else {
+                        return poc;
+                    };
                     // Only the picture's first slice advances the state; the
                     // rest repeat its order count.
                     if slice.first_mb_in_slice != 0 {
                         continue;
                     }
+                    let is_second_field = self
+                        .h264_first_field
+                        .take()
+                        .is_some_and(|first_field| first_field.pairs_with(&slice));
+                    if slice.field_pic_flag && !is_second_field {
+                        self.h264_first_field = Some(H264FirstField::new(&slice, slice.frame_num));
+                    }
+                    // both fields of a frame can be in one unit
+                    if poc.is_some() {
+                        continue;
+                    }
                     self.latest_h264_is_field = slice.field_pic_flag;
-                    poc = Some(self.h264.compute(&sps.h264_context(), &slice));
+                    self.latest_h264_is_second_field = is_second_field;
+                    poc = Some(self.h264.compute(&context, &slice));
                 }
                 _ => {}
             }

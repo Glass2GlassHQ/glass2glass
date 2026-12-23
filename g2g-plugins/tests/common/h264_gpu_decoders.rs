@@ -141,3 +141,15 @@ pub(crate) fn on_a_vulkan_gpu(test: impl FnOnce()) {
         Err(error) => panic!("open the Vulkan H.264 decode device: {error:?}"),
     }
 }
+
+// false on a driver that decodes H.264 frames only, and the test is skipped
+#[cfg(feature = "vulkan-video")]
+pub(crate) fn vulkan_decodes_fields() -> bool {
+    use g2g_plugins::vulkanvideo::open_h264_decode_device;
+    let device = block_on(open_h264_decode_device()).expect("open the decode device");
+    let decodes_fields = device.caps().h264_interleaved_fields;
+    if !decodes_fields {
+        eprintln!("skipping: the Vulkan driver decodes no H.264 field pictures");
+    }
+    decodes_fields
+}

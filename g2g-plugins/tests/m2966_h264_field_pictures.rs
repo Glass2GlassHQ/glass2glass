@@ -17,6 +17,8 @@ mod collect_sink;
 mod decode_ref;
 #[path = "common/decoded_texture.rs"]
 mod decoded_texture;
+#[path = "common/field_pictures.rs"]
+mod field_pictures;
 mod framemd5_common;
 #[path = "common/h264_gpu_decoders.rs"]
 mod h264_gpu_decoders;
@@ -24,46 +26,26 @@ mod h264_gpu_decoders;
 #[path = "common/hardware_decode.rs"]
 mod hardware_decode;
 
+use field_pictures::{field_units, first_field_times, FIXTURE, FRAMES, PICTURE, STREAM};
 use g2g_core::memory::MemoryDomainKind;
 use g2g_core::AsyncElement;
 use h264_gpu_decoders::{decode, ffmpeg_md5s, md5s, StampedUnit};
 
-// written by tools/h264-field-pictures-fixture.py: field pairs with B fields and long-term fields, and one frame picture
-const FIXTURE: &str = "h264_96x64_field_pictures.h264";
-const STREAM: &[u8] = include_bytes!("fixtures/h264_96x64_field_pictures.h264");
-const PICTURE: (u32, u32) = (96, 64);
-const FIELD_PERIOD_NS: u64 = 20_000_000;
-const FRAMES: usize = 8;
-// the display index of each frame in coded order, and the coded index of the one frame picture
-const DISPLAY_ORDER: [u64; FRAMES] = [0, 3, 1, 2, 4, 5, 6, 7];
-const FRAME_PICTURE: usize = 4;
-
-fn field_units() -> Vec<StampedUnit> {
-    let field_times = DISPLAY_ORDER.iter().enumerate().flat_map(|(coded, shown)| {
-        let first_field = 2 * shown * FIELD_PERIOD_NS;
-        let second_field = (coded != FRAME_PICTURE).then_some(first_field + FIELD_PERIOD_NS);
-        core::iter::once(first_field).chain(second_field)
-    });
-    let units: Vec<StampedUnit> = annexb::access_units(STREAM)
+fn stamped_field_units() -> Vec<StampedUnit> {
+    field_units()
         .into_iter()
-        .zip(field_times)
         .map(|(bytes, pts_ns)| StampedUnit { bytes, pts_ns })
-        .collect();
-    assert_eq!(units.len(), 2 * FRAMES - 1);
-    units
+        .collect()
 }
 
 fn fields_decode_into_whole_frames<E: AsyncElement>(new_decoder: fn() -> E) {
     let expected = ffmpeg_md5s(FIXTURE);
     assert_eq!(expected.len(), FRAMES);
     for domain in [MemoryDomainKind::System, MemoryDomainKind::WgpuTexture] {
-        let pictures = decode(&mut new_decoder(), &field_units(), PICTURE, domain);
+        let pictures = decode(&mut new_decoder(), &stamped_field_units(), PICTURE, domain);
         assert_eq!(md5s(&pictures), expected, "{domain:?}");
         let shown_at: Vec<u64> = pictures.iter().map(|picture| picture.pts_ns).collect();
-        let first_fields: Vec<u64> = (0..FRAMES as u64)
-            .map(|shown| 2 * shown * FIELD_PERIOD_NS)
-            .collect();
-        assert_eq!(shown_at, first_fields, "{domain:?}");
+        assert_eq!(shown_at, first_field_times(), "{domain:?}");
     }
 }
 
@@ -82,7 +64,7 @@ fn both_fields_in_one_buffer_decode_the_same<E: AsyncElement>(mut decoder: E) {
 }
 
 fn a_field_without_its_other_field_is_not_shown<E: AsyncElement>(mut decoder: E) {
-    let mut units = field_units();
+    let mut units = stamped_field_units();
     units.pop();
     let pictures = decode(&mut decoder, &units, PICTURE, MemoryDomainKind::System);
     assert_eq!(md5s(&pictures), ffmpeg_md5s(FIXTURE)[..FRAMES - 1]);
@@ -117,22 +99,12 @@ mod vulkan {
     use g2g_plugins::vulkanvideo::{
         extract_h264_parameter_sets, open_h264_decode_device, VulkanVideoDec,
     };
-    use h264_gpu_decoders::on_a_vulkan_gpu;
-
-    // false on a driver that decodes H.264 frames only, and the test is skipped
-    fn decodes_fields() -> bool {
-        let device = block_on(open_h264_decode_device()).expect("open the decode device");
-        let decodes_fields = device.caps().h264_interleaved_fields;
-        if !decodes_fields {
-            eprintln!("skipping: the Vulkan driver decodes no H.264 field pictures");
-        }
-        decodes_fields
-    }
+    use h264_gpu_decoders::{on_a_vulkan_gpu, vulkan_decodes_fields};
 
     #[test]
     fn vulkan_decodes_fields_into_whole_frames() {
         on_a_vulkan_gpu(|| {
-            if decodes_fields() {
+            if vulkan_decodes_fields() {
                 fields_decode_into_whole_frames(VulkanVideoDec::new);
             }
         });
@@ -141,7 +113,7 @@ mod vulkan {
     #[test]
     fn vulkan_decodes_both_fields_in_one_buffer() {
         on_a_vulkan_gpu(|| {
-            if decodes_fields() {
+            if vulkan_decodes_fields() {
                 both_fields_in_one_buffer_decode_the_same(VulkanVideoDec::new());
             }
         });
@@ -150,7 +122,7 @@ mod vulkan {
     #[test]
     fn vulkan_does_not_show_a_field_without_its_other_field() {
         on_a_vulkan_gpu(|| {
-            if decodes_fields() {
+            if vulkan_decodes_fields() {
                 a_field_without_its_other_field_is_not_shown(VulkanVideoDec::new());
             }
         });
@@ -160,7 +132,7 @@ mod vulkan {
     fn a_seek_counts_two_fields_as_one_frame() {
         const TARGET: usize = 5;
         on_a_vulkan_gpu(|| {
-            if !decodes_fields() {
+            if !vulkan_decodes_fields() {
                 return;
             }
             let device = block_on(open_h264_decode_device()).expect("open the decode device");

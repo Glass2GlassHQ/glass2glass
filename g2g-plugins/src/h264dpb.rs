@@ -753,23 +753,9 @@ pub(crate) fn h264_dpb_slots(sps: &H264Sps) -> usize {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FirstField {
     slot: usize,
-    is_bottom: bool,
-    is_idr: bool,
-    // `frame_num` as the second field codes it, 0 after a memory reset
-    frame_num: u32,
+    field: crate::poc::H264FirstField,
     order: H264PictureOrder,
     meta: PictureMeta,
-}
-
-impl FirstField {
-    // H.264 3.30: opposite parity and one frame_num, and a reference field does not follow a non-reference one
-    fn pairs_with(&self, header: &H264SliceHeader) -> bool {
-        header.field_pic_flag
-            && header.bottom_field_flag != self.is_bottom
-            && header.frame_num == self.frame_num
-            && (self.meta.is_reference || header.nal_ref_idc == 0)
-            && (self.is_idr || !header.is_idr)
-    }
 }
 
 #[derive(Debug)]
@@ -823,7 +809,7 @@ impl H264DpbState {
         let first_field = self
             .first_field
             .take()
-            .filter(|first_field| first_field.pairs_with(header));
+            .filter(|first_field| first_field.field.pairs_with(header));
         let mut order = h264_picture_order(&mut self.poc, header, &picture.sps);
         if header.field_pic_flag {
             let other_field = usize::from(!header.bottom_field_flag);
@@ -866,15 +852,14 @@ impl H264DpbState {
         )?;
         let meta = h264_picture_meta(header, &slots.order, &picture.sps);
         if !slots.completes_a_frame(header) {
+            let frame_num = if slots.order.memory_reset {
+                0
+            } else {
+                header.frame_num
+            };
             self.first_field = Some(FirstField {
                 slot: slots.target,
-                is_bottom: header.bottom_field_flag,
-                is_idr: header.is_idr,
-                frame_num: if slots.order.memory_reset {
-                    0
-                } else {
-                    header.frame_num
-                },
+                field: crate::poc::H264FirstField::new(header, frame_num),
                 order: slots.order,
                 meta,
             });

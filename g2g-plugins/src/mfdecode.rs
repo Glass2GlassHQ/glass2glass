@@ -66,6 +66,7 @@ use crate::mfcommon::{
     send_drain_command, unpack_u32_pair, OutputPull,
 };
 use crate::nalparse::NalCodec;
+use crate::poc::AccessUnitPoc;
 use crate::ptsmap::PendingByPts;
 use crate::spsrewrite::{replace_rbsp_bits, rewrite_sps};
 use g2g_core::frame::Frame;
@@ -162,6 +163,7 @@ pub struct MfDecode {
     pending_units: PendingByPts<PendingUnit>,
     // of the newest SPS, which the MFT got without it
     corner_crop: Option<CropRectangle>,
+    h264_units: AccessUnitPoc,
     held: HeldPictures,
     emitted: u64,
 }
@@ -197,6 +199,7 @@ impl MfDecode {
             input_stamps: DecoderInputs::default(),
             pending_units: PendingByPts::default(),
             corner_crop: None,
+            h264_units: AccessUnitPoc::default(),
             held: HeldPictures::default(),
             emitted: 0,
         }
@@ -235,17 +238,28 @@ impl MfDecode {
             _ => None,
         };
         let data = uncropped.as_deref().unwrap_or(data);
+        let mut is_second_field = false;
+        if self.codec == VideoCodec::H264 {
+            if let Some(poc) = H264Codec::extract_sps_info(data).and_then(|sps| sps.poc) {
+                self.h264_units.set_sps(poc);
+            }
+            self.h264_units.push_access_unit(self.codec, data);
+            is_second_field = self.h264_units.latest_unit_is_second_field();
+        }
         let sample = make_input_sample(data, pts_ns)?;
-        // media foundation gives the pts back rounded down to 100 ns ticks
-        let decoder_pts_ns = mf_ticks_to_ns(ns_to_mf_ticks(pts_ns));
-        self.input_stamps.insert(decoder_pts_ns, stamp);
-        let unit = PendingUnit {
-            pts_ns,
-            corner_crop: self.corner_crop,
-        };
-        self.pending_units.insert(decoder_pts_ns, unit);
-        if pts_ns != FrameTiming::PTS_NONE {
-            self.held.fed(decoder_pts_ns);
+        // a frame leaves media foundation with the pts of its first field
+        if !is_second_field {
+            // media foundation gives the pts back rounded down to 100 ns ticks
+            let decoder_pts_ns = mf_ticks_to_ns(ns_to_mf_ticks(pts_ns));
+            self.input_stamps.insert(decoder_pts_ns, stamp);
+            let unit = PendingUnit {
+                pts_ns,
+                corner_crop: self.corner_crop,
+            };
+            self.pending_units.insert(decoder_pts_ns, unit);
+            if pts_ns != FrameTiming::PTS_NONE {
+                self.held.fed(decoder_pts_ns);
+            }
         }
         feed_sample(self, &sample, Self::transform, |element| {
             element.drain(decoded)
