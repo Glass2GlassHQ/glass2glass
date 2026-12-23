@@ -2873,6 +2873,12 @@ fills it. An input that ends before the other is replaced with black. An output 
 timestamp of its `sink1` picture, and the timestamps go on by the frame duration after
 `sink1` ends. A segment that starts again plays the wipe again.
 
+`shapewipe` takes the shape from a picture instead: the GRAY8 frame on `mask_sink`
+decides which pixels of the video on `video_sink` turn transparent at `position`,
+the darkest first, blended over `border`. The alpha is within 1 of gst's. Video
+waits for the first mask, and each later mask replaces the one before it. The two
+must have one size. gst's 16-bit masks are left out, g2g has no GRAY16.
+
 ## alphacolor
 
 `alphacolor` is `videoconvert` limited to the packed formats with an alpha channel,

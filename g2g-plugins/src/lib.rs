@@ -573,6 +573,7 @@ pub mod ivtc;
 mod messagemeta;
 #[cfg(feature = "metadata")]
 pub mod overlaycomposition;
+pub mod shapewipe;
 pub mod smooth;
 pub mod smpte;
 pub mod smptealpha;

@@ -2052,6 +2052,13 @@ pub fn default_registry() -> Registry {
         MuxerFactory::new("smpte", |_inputs| Box::new(crate::smpte::Smpte::new()))
             .with_input_kinds(&[StreamType::Video]),
     );
+    // `video ! s.video_sink  mask.png ! ... ! s.mask_sink  shapewipe name=s position=0.5 ! ...`
+    reg.register_muxer(
+        MuxerFactory::new("shapewipe", |_inputs| {
+            Box::new(crate::shapewipe::ShapeWipe::new())
+        })
+        .with_input_kinds(&[StreamType::Video]),
+    );
     #[cfg(feature = "videocompare")]
     reg.register_muxer(
         MuxerFactory::new("videocompare", |inputs| {
