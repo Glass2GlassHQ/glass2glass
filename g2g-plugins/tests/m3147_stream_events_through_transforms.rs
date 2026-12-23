@@ -381,7 +381,6 @@ const KNOWN: &[Known<Scenario>] = &[
     known("jpegparse", Scenario::FlushingSeek, Every, NewBug),
     known("jpegparse", Scenario::SegmentBack, Every, NewBug),
     known("jpegparse", Scenario::PlayAgainAfterEos, Every, NewBug),
-    known("mpegaudiodec", Scenario::CapsChange, Every, NewBug),
     known(
         "mpegaudiodec",
         Scenario::SegmentBack,

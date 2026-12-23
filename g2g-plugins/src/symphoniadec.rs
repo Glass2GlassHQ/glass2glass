@@ -335,9 +335,18 @@ mod element {
     #[cfg(feature = "mpeg-audio-decode")]
     impl sealed::Sealed for MpegAudio {}
 
+    // symphonia refuses a frame whose channel count or rate differs from its first one
+    #[cfg(feature = "mpeg-audio-decode")]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct MpegAudioConfig {
+        codec: symphonia_core::codecs::audio::AudioCodecId,
+        channels: u8,
+        sample_rate: u32,
+    }
+
     #[cfg(feature = "mpeg-audio-decode")]
     impl SymphoniaCodec for MpegAudio {
-        type Config = symphonia_core::codecs::audio::AudioCodecId;
+        type Config = MpegAudioConfig;
         const FORMATS: &'static [AudioFormat] = &[AudioFormat::Mp2, AudioFormat::Mp3];
         const LONG_NAME: &'static str = "MPEG audio decoder";
         const DESCRIPTION: &'static str =
@@ -350,18 +359,24 @@ mod element {
         fn frame_config(frame: &[u8]) -> Option<(Self::Config, &[u8])> {
             use crate::audioframe::MpaLayer;
             use symphonia_core::codecs::audio::well_known::{CODEC_ID_MP2, CODEC_ID_MP3};
-            let codec = match crate::audioframe::mpa_header(frame)?.layer {
+            let header = crate::audioframe::mpa_header(frame)?;
+            let codec = match header.layer {
                 MpaLayer::Two => CODEC_ID_MP2,
                 MpaLayer::Three => CODEC_ID_MP3,
                 MpaLayer::One => return None,
             };
-            Some((codec, frame))
+            let config = MpegAudioConfig {
+                codec,
+                channels: header.channels,
+                sample_rate: header.sample_rate,
+            };
+            Some((config, frame))
         }
 
         fn open(config: Self::Config) -> Result<Box<dyn AudioDecoder>, SymphoniaError> {
             use symphonia_core::codecs::audio::{AudioCodecParameters, AudioDecoderOptions};
             let mut params = AudioCodecParameters::new();
-            params.for_codec(config);
+            params.for_codec(config.codec);
             let decoder = symphonia_bundle_mp3::MpaDecoder::try_new(
                 &params,
                 &AudioDecoderOptions::default(),
