@@ -2362,7 +2362,12 @@ their amplitude and sends new caps before samples whenever the layout changes.
 A selection forwards only the first stream of its codec the parser has seen, so
 a second audio language never interleaves with the first. That is the stream
 ffmpeg's `-map 0:a:0` picks. A `PsDemuxN` stream selection names any one stream
-by its collection id. `TsDemux` follows the same rule in PMT order.
+by its collection id. `TsDemux` follows the same rule in PMT order. A selection
+made before its streams are known, right after a seek for example, waits for the
+PMT in `TsDemuxN` and for the first packet of each stream it names in `PsDemuxN`.
+
+PTS and DTS go through the `TimestampExtender` `tsdemux` uses, so they keep rising
+over the 33-bit wrap.
 
 ### Access unit reframing
 

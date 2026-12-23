@@ -32,6 +32,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
@@ -2276,6 +2277,9 @@ pub struct PsDemuxN {
     /// carry (port `i` <- selection id `i`). Inert unless `with_stream_select`
     /// wired it.
     stream_select: Option<StreamSelectController>,
+    // the last selection, until every stream it names has been seen
+    requested_ids: Vec<String>,
+    confirmed_ids: Vec<String>,
     emitted: u64,
     /// Stream-start DTS (ns) from the first routed unit, lowered by any later
     /// unit presenting earlier; every port's `Segment` maps it to running time
@@ -2322,6 +2326,8 @@ impl PsDemuxN {
             bus: None,
             collection_posted: false,
             stream_select: None,
+            requested_ids: Vec::new(),
+            confirmed_ids: Vec::new(),
             emitted: 0,
             segment,
             config_sent,
@@ -2391,11 +2397,13 @@ impl PsDemuxN {
         let Some(ctrl) = &self.stream_select else {
             return;
         };
-        let Some(ids) = ctrl.take_pending() else {
-            return;
-        };
+        if let Some(mut ids) = ctrl.take_pending() {
+            ids.truncate(self.ports.len());
+            self.requested_ids = ids;
+            self.confirmed_ids.clear();
+        }
         let mut active = Vec::new();
-        for (port, id) in ids.iter().enumerate().take(self.ports.len()) {
+        for (port, id) in self.requested_ids.iter().enumerate() {
             let Some((es, stream)) = resolve_ps_stream_id(&self.demux, id) else {
                 continue;
             };
@@ -2406,7 +2414,12 @@ impl PsDemuxN {
             }
             active.push(id.clone());
         }
-        if !active.is_empty() {
+        // a stream is known only once a packet of it arrives, so the other ids stay requested
+        if active.len() == self.requested_ids.len() {
+            self.requested_ids.clear();
+        }
+        if active.len() > self.confirmed_ids.len() {
+            self.confirmed_ids.clone_from(&active);
             if let Some(bus) = &self.bus {
                 bus.try_post(BusMessage::StreamsSelected { ids: active });
             }

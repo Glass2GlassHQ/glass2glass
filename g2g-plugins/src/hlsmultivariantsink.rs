@@ -46,7 +46,7 @@ use crate::mpegts::{
 };
 use crate::nalparse::{NalCodec, SpsGeometry};
 use crate::padprop::split_pad_name;
-use crate::tsdemux::es_to_ts_stream;
+use crate::tsdemux::playable_ts_stream;
 
 #[cfg(feature = "http-server")]
 const HTTP_DEFAULT_ADDRESS: &str = "localhost";
@@ -299,7 +299,7 @@ impl TsCodecProbe {
         self.demuxer
             .streams()
             .iter()
-            .filter(|stream| es_to_ts_stream(stream).is_some())
+            .filter(|stream| playable_ts_stream(stream).is_some())
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
@@ -326,7 +326,7 @@ impl TsCodecProbe {
             let Some(stream) = self.demuxer.streams().iter().find(|es| es.pid == unit.pid) else {
                 continue;
             };
-            if es_to_ts_stream(stream).is_none() {
+            if playable_ts_stream(stream).is_none() {
                 continue;
             }
             if let Some(info) = ts_track_info(unit.stream_type, &unit.data)? {

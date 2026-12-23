@@ -569,69 +569,19 @@ fn accepts_stream_type(stream: TsStream, stream_type: u8) -> bool {
 /// unknown from the PMT, so `Any`, refined later by `CapsChanged`). `None` for
 /// a `stream_type` g2g does not forward.
 fn es_to_stream(es: &crate::mpegts::ElementaryStream) -> Option<Stream> {
-    let id = stream_id(es.pid);
-    let video = |codec| Caps::CompressedVideo {
-        codec,
-        width: Dim::Any,
-        height: Dim::Any,
-        framerate: Rate::Any,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-        pixel_aspect: g2g_core::PixelAspect::Any,
-        alignment: g2g_core::BitstreamAlignment::Unspecified,
+    let caps = match output_caps(es_to_ts_stream(es)?) {
+        Caps::CompressedVideo { codec, .. } => Caps::CompressedVideo {
+            codec,
+            width: Dim::Any,
+            height: Dim::Any,
+            framerate: Rate::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+            alignment: g2g_core::BitstreamAlignment::Unspecified,
+        },
+        caps => caps,
     };
-    let audio = |format| {
-        (
-            StreamType::Audio,
-            Caps::Audio {
-                format,
-                channels: 0,
-                sample_rate: 0,
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-            },
-        )
-    };
-    let (stream_type, caps) = match es.stream_type {
-        STREAM_TYPE_H264 => (StreamType::Video, video(VideoCodec::H264)),
-        STREAM_TYPE_H265 => (StreamType::Video, video(VideoCodec::H265)),
-        STREAM_TYPE_H266 => (StreamType::Video, video(VideoCodec::H266)),
-        STREAM_TYPE_MPEG4P2 => (StreamType::Video, video(VideoCodec::Mpeg4Part2)),
-        STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => {
-            (StreamType::Video, video(VideoCodec::Mpeg2))
-        }
-        STREAM_TYPE_AAC | STREAM_TYPE_AAC_LATM => audio(AudioFormat::Aac),
-        STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO => audio(AudioFormat::Mp2),
-        // 0x06 is a generic private PES; only an 'Opus' registration marks it
-        // as Opus (else g2g does not forward it).
-        STREAM_TYPE_PRIVATE_PES if es.opus.is_some() => audio(AudioFormat::Opus),
-        STREAM_TYPE_PRIVATE_PES if es.av1 => (StreamType::Video, video(VideoCodec::Av1)),
-        STREAM_TYPE_JPEG_XS if es.jpeg_xs.is_some() => {
-            (StreamType::Video, video(VideoCodec::JpegXs))
-        }
-        STREAM_TYPE_AC3 => audio(AudioFormat::Ac3),
-        STREAM_TYPE_EAC3 => audio(AudioFormat::Eac3),
-        STREAM_TYPE_DTS => audio(AudioFormat::Dts),
-        STREAM_TYPE_PRIVATE_PES if es.ac3 => audio(AudioFormat::Ac3),
-        STREAM_TYPE_PRIVATE_PES if es.ac4 => audio(AudioFormat::Ac4),
-        STREAM_TYPE_MPEGH_MHAS => audio(AudioFormat::MpeghMhas),
-        STREAM_TYPE_PRIVATE_PES if es.subtitling.is_some() => (
-            StreamType::Text,
-            Caps::SubPicture {
-                format: SubPictureFormat::DvbSub,
-            },
-        ),
-        STREAM_TYPE_PRIVATE_PES if es.teletext.is_some() => (
-            StreamType::Text,
-            Caps::Text {
-                format: g2g_core::TextFormat::Teletext,
-            },
-        ),
-        // KLV metadata: no dedicated StreamType kind, the caps classify it.
-        _ if es.klv => (StreamType::Unknown, Caps::Klv),
-        STREAM_TYPE_PRIVATE_PES if es.st2038 => (StreamType::Unknown, st2038_caps()),
-        _ if es.id3 => (StreamType::Unknown, Caps::Id3),
-        _ => return None,
-    };
-    Some(Stream::new(id, stream_type, caps))
+    Some(Stream::new(stream_id(es.pid), StreamType::of(&caps), caps))
 }
 
 // an audio frame is always a seek resync point, a video AU only when it carries an IDR or IRAP
@@ -822,28 +772,42 @@ pub(crate) fn ts_stream_to_str(stream: TsStream) -> &'static str {
 /// The [`TsStream`] a demuxer forwards for a PMT elementary stream, or `None` for
 /// one g2g does not forward. Takes the whole [`ElementaryStream`] because a private
 /// (0x06) stream is only Opus when its descriptors carried the 'Opus' registration.
-pub(crate) fn es_to_ts_stream(es: &crate::mpegts::ElementaryStream) -> Option<TsStream> {
-    match es.stream_type {
-        STREAM_TYPE_H264 => Some(TsStream::H264),
-        STREAM_TYPE_H265 => Some(TsStream::H265),
-        STREAM_TYPE_H266 => Some(TsStream::H266),
-        STREAM_TYPE_MPEG4P2 => Some(TsStream::Mpeg4Part2),
-        STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => Some(TsStream::Mpeg2),
-        STREAM_TYPE_AAC | STREAM_TYPE_AAC_LATM => Some(TsStream::Aac),
-        STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO => Some(TsStream::Mp2),
-        STREAM_TYPE_PRIVATE_PES if es.opus.is_some() => Some(TsStream::Opus),
-        STREAM_TYPE_PRIVATE_PES if es.av1 => Some(TsStream::Av1),
-        STREAM_TYPE_JPEG_XS if es.jpeg_xs.is_some() => Some(TsStream::JpegXs),
-        STREAM_TYPE_AC3 => Some(TsStream::Ac3),
-        STREAM_TYPE_EAC3 => Some(TsStream::Eac3),
-        STREAM_TYPE_DTS => Some(TsStream::Dts),
-        STREAM_TYPE_PRIVATE_PES if es.ac3 => Some(TsStream::Ac3),
-        STREAM_TYPE_MPEGH_MHAS => Some(TsStream::Mpegh),
-        // KLV and DVB subtitles stay out: this feeds the playbin fan-out, which
-        // builds A/V decode branches only (their ports are selected explicitly
-        // on a TsDemuxN port).
-        _ => None,
-    }
+fn es_to_ts_stream(es: &crate::mpegts::ElementaryStream) -> Option<TsStream> {
+    Some(match es.stream_type {
+        STREAM_TYPE_H264 => TsStream::H264,
+        STREAM_TYPE_H265 => TsStream::H265,
+        STREAM_TYPE_H266 => TsStream::H266,
+        STREAM_TYPE_MPEG4P2 => TsStream::Mpeg4Part2,
+        STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => TsStream::Mpeg2,
+        STREAM_TYPE_AAC | STREAM_TYPE_AAC_LATM => TsStream::Aac,
+        STREAM_TYPE_MPEG1_AUDIO | STREAM_TYPE_MPEG2_AUDIO => TsStream::Mp2,
+        STREAM_TYPE_JPEG_XS if es.jpeg_xs.is_some() => TsStream::JpegXs,
+        STREAM_TYPE_AC3 => TsStream::Ac3,
+        STREAM_TYPE_EAC3 => TsStream::Eac3,
+        STREAM_TYPE_DTS => TsStream::Dts,
+        STREAM_TYPE_MPEGH_MHAS => TsStream::Mpegh,
+        STREAM_TYPE_PRIVATE_PES if es.opus.is_some() => TsStream::Opus,
+        STREAM_TYPE_PRIVATE_PES if es.av1 => TsStream::Av1,
+        STREAM_TYPE_PRIVATE_PES if es.ac3 => TsStream::Ac3,
+        STREAM_TYPE_PRIVATE_PES if es.ac4 => TsStream::Ac4,
+        STREAM_TYPE_PRIVATE_PES if es.subtitling.is_some() => TsStream::DvbSub,
+        STREAM_TYPE_PRIVATE_PES if es.teletext.is_some() => TsStream::Teletext,
+        _ if es.klv => TsStream::Klv,
+        STREAM_TYPE_PRIVATE_PES if es.st2038 => TsStream::St2038,
+        _ if es.id3 => TsStream::Id3,
+        _ => return None,
+    })
+}
+
+// the audio and video streams a playbin branch or an HLS variant can carry, AC-4 has no decoder here
+pub(crate) fn playable_ts_stream(es: &crate::mpegts::ElementaryStream) -> Option<TsStream> {
+    es_to_ts_stream(es).filter(|&stream| {
+        stream != TsStream::Ac4
+            && matches!(
+                StreamType::of(&output_caps(stream)),
+                StreamType::Video | StreamType::Audio
+            )
+    })
 }
 
 /// One forwardable elementary stream discovered in a parsed transport stream:
@@ -877,7 +841,7 @@ pub fn forwardable_streams(demux: &mut TsDemuxer) -> Vec<TsStreamInfo> {
     demux
         .streams()
         .iter()
-        .filter_map(|es| Some(stream_info(es, es_to_ts_stream(es)?, &units)))
+        .filter_map(|es| Some(stream_info(es, playable_ts_stream(es)?, &units)))
         .collect()
 }
 
@@ -887,16 +851,8 @@ fn stream_info(
     stream: TsStream,
     units: &[EsUnit],
 ) -> TsStreamInfo {
-    let video = matches!(
-        stream,
-        TsStream::H264
-            | TsStream::H265
-            | TsStream::H266
-            | TsStream::Mpeg2
-            | TsStream::Mpeg4Part2
-            | TsStream::Av1
-    );
     let placeholder = output_caps(stream);
+    let video = StreamType::of(&placeholder) == StreamType::Video;
     let caps = units
         .iter()
         .filter(|unit| unit.pid == es.pid)
@@ -931,7 +887,7 @@ pub fn probe_streams(demux: &mut TsDemuxer) -> TsProbedStreams {
     for es in demux.streams() {
         if let Some(codec) = unsupported_codec(es, first_payload(es.pid)) {
             probed.unsupported.push(codec);
-        } else if let Some(stream) = es_to_ts_stream(es) {
+        } else if let Some(stream) = playable_ts_stream(es) {
             let info = stream_info(es, stream, &units);
             probed.forwardable.push(info);
         }
@@ -948,7 +904,8 @@ fn unsupported_codec(
     first_payload: Option<&[u8]>,
 ) -> Option<&'static str> {
     match es.stream_type {
-        STREAM_TYPE_PRIVATE_PES if es_to_ts_stream(es).is_none() => first_payload
+        STREAM_TYPE_PRIVATE_PES if es.ac4 => Some("ac4"),
+        STREAM_TYPE_PRIVATE_PES if playable_ts_stream(es).is_none() => first_payload
             .is_some_and(|payload| payload.starts_with(&DTS_CORE_SYNC))
             .then_some("dts"),
         stream_type => UNSUPPORTED_STREAM_TYPES
@@ -1310,12 +1267,16 @@ impl TsDemuxN {
     /// Apply any pending app selection: re-map port `i` to the stream named
     /// by the `i`-th selected id, re-arming that port's `CapsChanged` when its
     /// stream changes, and confirm the active ids on the bus. A no-op without a
-    /// controller, with no pending selection, or before the PMT is parsed (an id
-    /// resolves against the PMT's declared streams).
+    /// controller or a pending selection. A selection made before the PMT parses
+    /// stays pending (an id resolves against the PMT's declared streams).
     fn apply_stream_selection(&mut self) {
         let Some(ctrl) = &self.stream_select else {
             return;
         };
+        // the ids name PIDs of a PMT still to come
+        if self.demux.streams().is_empty() || self.pids_before_discontinuity.is_some() {
+            return;
+        }
         let Some(ids) = ctrl.take_pending() else {
             return;
         };
@@ -1549,7 +1510,7 @@ impl TsDemuxN {
             .demux
             .streams()
             .iter()
-            .filter(|es| es_to_ts_stream(es).is_some())
+            .filter(|es| playable_ts_stream(es).is_some())
             .all(|es| {
                 probe
                     .iter()
@@ -1987,18 +1948,7 @@ fn config_frame(blob: Vec<u8>, pts_ns: u64, seq: u64) -> Frame {
 fn resolve_ts_stream_id(demux: &TsDemuxer, id: &str) -> Option<(u16, TsStream)> {
     let pid: u16 = id.strip_prefix("mpegts-pid-")?.parse().ok()?;
     let es = demux.streams().iter().find(|e| e.pid == pid)?;
-    let stream = match es.stream_type {
-        STREAM_TYPE_H264 => TsStream::H264,
-        STREAM_TYPE_H265 => TsStream::H265,
-        STREAM_TYPE_H266 => TsStream::H266,
-        STREAM_TYPE_MPEG4P2 => TsStream::Mpeg4Part2,
-        STREAM_TYPE_MPEG1_VIDEO | STREAM_TYPE_MPEG2_VIDEO => TsStream::Mpeg2,
-        STREAM_TYPE_PRIVATE_PES if es.av1 => TsStream::Av1,
-        STREAM_TYPE_JPEG_XS if es.jpeg_xs.is_some() => TsStream::JpegXs,
-        STREAM_TYPE_AAC | STREAM_TYPE_AAC_LATM => TsStream::Aac,
-        _ => return None,
-    };
-    Some((pid, stream))
+    Some((pid, es_to_ts_stream(es)?))
 }
 
 // a private PES (0x06) carries a codec only when its PMT descriptors name it
@@ -2026,7 +1976,7 @@ fn nth_of_kind(demux: &TsDemuxer, kind: StreamType, index: usize) -> Option<(u16
     demux
         .streams()
         .iter()
-        .filter_map(|es| Some((es.pid, es_to_ts_stream(es)?)))
+        .filter_map(|es| Some((es.pid, playable_ts_stream(es)?)))
         .filter(|(_, stream)| StreamType::of(&output_caps(*stream)) == kind)
         .nth(index)
 }
