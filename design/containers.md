@@ -781,7 +781,8 @@ frame at or after each splice time, and at the end of an auto-return break
 (`scte35::SpliceKeyframes`). It sets the same flag as a request from downstream, so
 `dashsink splice-periods=true` after a transcode starts the Period on the splice frame.
 A cancelled splice, and a cue repeated after its splice, start none
-(`m2906_splice_keyframes`).
+(`m2906_splice_keyframes`). `SpliceKeyframes` also asks for one at the first frame
+after a `Flush` and after a `Segment` that does more than lower the start.
 
 `tsdemux` reassembles sections on any PMT stream of type 0x86, keeps those
 whose CRC checks out, and sends each on its video port just before the next

@@ -581,13 +581,18 @@ impl AsyncElement for OpenH264Enc {
         })
     }
 
+    fn reset_timeline(&mut self) {
+        // openh264's rate control goes on across an IDR
+        self.encoder = None;
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if self.encoder.is_none() {
+            if self.width == 0 {
                 return Err(G2gError::NotConfigured);
             }
             if self.splice_keyframes.starts_at(&packet)? {
@@ -603,6 +608,9 @@ impl AsyncElement for OpenH264Enc {
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
                     let pts_ns = frame.timing.pts_ns;
+                    if self.encoder.is_none() {
+                        self.open()?;
+                    }
                     if let Some(access_unit) = self.encode(i420, pts_ns)? {
                         self.emit(access_unit, pts_ns, out).await?;
                     }

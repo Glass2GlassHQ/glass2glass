@@ -8,8 +8,9 @@ use g2g_core::frame::Frame;
 use g2g_core::log::short_type_name;
 use g2g_core::memory::SystemSlice;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
-use g2g_core::{G2gError, MemoryDomain, PipelinePacket};
+use g2g_core::{G2gError, MemoryDomain, PipelinePacket, Segment};
 
+use crate::access_unit::lowers_start;
 use crate::bereader::{take_be_u16, take_be_u32};
 use crate::mpegcrc::{crc32_mpeg2, PSI_SECTION_CRC_INIT};
 use crate::mpegts::PES_CLOCK_HZ;
@@ -324,15 +325,17 @@ impl SplicePoints {
     }
 }
 
-// tells a video encoder which frames open at a splice, from the cues arriving with them
+// tells a video encoder which frames open at a splice or start a new timeline, from the packets arriving with them
 #[derive(Debug, Default)]
 pub struct SpliceKeyframes {
     points: SplicePoints,
     last_splice_ns: Option<u64>,
+    segment: Option<Segment>,
+    timeline_starts: bool,
 }
 
 impl SpliceKeyframes {
-    // whether `packet` is the first frame at or after a splice time, which has to be a keyframe
+    // whether `packet` is a frame that has to be a keyframe: the first at or after a splice time, a Flush or a new timeline
     pub fn starts_at(&mut self, packet: &PipelinePacket) -> Result<bool, G2gError> {
         match packet {
             PipelinePacket::SpliceInfo(cue) => {
@@ -348,9 +351,17 @@ impl SpliceKeyframes {
                     self.last_splice_ns = Some(reached_ns);
                 }
                 due
-            })),
+            }) | core::mem::take(&mut self.timeline_starts)),
             PipelinePacket::Flush => {
-                *self = Self::default();
+                *self = Self {
+                    timeline_starts: true,
+                    ..Self::default()
+                };
+                Ok(false)
+            }
+            PipelinePacket::Segment(segment) => {
+                let last = self.segment.replace(*segment);
+                self.timeline_starts |= last.is_some_and(|last| !lowers_start(&last, segment));
                 Ok(false)
             }
             _ => Ok(false),
@@ -380,6 +391,40 @@ impl SpliceKeyframes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::FrameTiming;
+
+    #[test]
+    fn a_new_timeline_opens_on_a_keyframe() {
+        const FRAME_NS: u64 = 40_000_000;
+        let segment = |start, base| {
+            PipelinePacket::Segment(Segment {
+                start,
+                base,
+                ..Segment::new()
+            })
+        };
+        let mut keyframes = SpliceKeyframes::default();
+        for (event, opens) in [
+            (segment(FRAME_NS, 0), false),
+            // only lowers the start
+            (segment(0, 0), false),
+            (segment(0, FRAME_NS), true),
+            (PipelinePacket::Flush, true),
+        ] {
+            keyframes.starts_at(&event).unwrap();
+            let starts = [0, 1].map(|index| {
+                let timing = FrameTiming {
+                    pts_ns: index * FRAME_NS,
+                    ..FrameTiming::default()
+                };
+                let frame = Frame::from_system_bytes(Vec::new(), timing, index);
+                keyframes
+                    .starts_at(&PipelinePacket::DataFrame(frame))
+                    .unwrap()
+            });
+            assert_eq!(starts, [opens, false], "{event:?}");
+        }
+    }
 
     // splice_insert for event 1 at pts 0x1_0000_0000
     fn splice_insert(pts_adjustment: u64) -> Vec<u8> {

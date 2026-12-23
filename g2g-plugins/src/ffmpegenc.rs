@@ -82,6 +82,7 @@ use crate::ffmpegdec::{open_hw_device, AvBufferRef};
 use crate::scte35::SpliceKeyframes;
 use crate::spsrewrite::{replace_rbsp_bits, rewrite_sps};
 use g2g_core::caps::framerate_q16_to_fraction;
+use g2g_core::element::BoxFuture;
 use g2g_core::log::short_type_name;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ColorRange, Colorimetry, ConfigureOutcome, Dim,
@@ -576,6 +577,7 @@ impl FfmpegVideoEnc {
             .open_as_with(codec, self.open_options())
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
         self.encoder = Some(opened);
+        self.force_keyframe = false;
         self.input_frame = None;
         self.pts_by_frameno.clear();
         self.frame_no = 0;
@@ -704,13 +706,31 @@ impl FfmpegVideoEnc {
         self.drain()
     }
 
-    /// Flush the encoder at EOS and return the remaining packets.
+    // the packets libavcodec still has, which takes no more frames after them
     fn flush(&mut self) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
-        if let Some(enc) = self.encoder.as_mut() {
-            enc.send_eof()
-                .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+        if self.frame_no == 0 {
+            return Ok(Vec::new());
         }
-        self.drain()
+        self.encoder
+            .as_mut()
+            .ok_or(G2gError::NotConfigured)?
+            .send_eof()
+            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+        let packets = self.drain()?;
+        self.close_used_encoder();
+        Ok(packets)
+    }
+
+    fn close_used_encoder(&mut self) {
+        if self.frame_no > 0 {
+            self.encoder = None;
+            self.frame_no = 0;
+        }
+    }
+
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let packets = self.flush()?;
+        self.emit(packets, out).await
     }
 
     /// Drain ready packets as `(annex_b_bytes, pts_ns)`, mapping the encoder PTS
@@ -1235,6 +1255,18 @@ impl AsyncElement for FfmpegVideoEnc {
         }
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.close_used_encoder();
+        self.pending.clear();
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -1258,6 +1290,9 @@ impl AsyncElement for FfmpegVideoEnc {
                             return Ok(());
                         }
                     }
+                    if self.encoder.is_none() {
+                        self.open_encoder()?;
+                    }
                     let pts_ns = frame.timing.pts_ns;
                     #[cfg(target_os = "linux")]
                     if let g2g_core::MemoryDomain::DmaBuf(dmabuf) = &frame.domain {
@@ -1271,19 +1306,8 @@ impl AsyncElement for FfmpegVideoEnc {
                     let packets = self.encode(slice, pts_ns)?;
                     self.emit(packets, out).await?;
                 }
-                PipelinePacket::Eos => {
-                    // Flush the encoder; the runner's transform arm forwards EOS.
-                    let packets = self.flush()?;
-                    self.emit(packets, out).await?;
-                }
-                // an encoder drained at Eos refuses frames, and the stream after a flush starts over
-                PipelinePacket::Flush => {
-                    if self.encoder.is_some() {
-                        self.open_encoder()?;
-                    }
-                    self.pending.clear();
-                    out.push(PipelinePacket::Flush).await?;
-                }
+                // the runner forwards EOS
+                PipelinePacket::Eos => self.finish_stream(out).await?,
                 PipelinePacket::CapsChanged(_) => {}
                 other => {
                     out.push(other).await?;
