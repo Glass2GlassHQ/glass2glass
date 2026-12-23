@@ -760,7 +760,10 @@ hold back frames ahead of the end of its last `Gap`, and of frames with one PTS 
 the `output_follows_input` pad comes last, so a cue reaches an overlay before the
 picture it starts at. The other pads' timestamps are shifted onto that pad's timeline
 where the two `Segment`s place running time 0 differently, as the video and text tracks of
-an MP4 with an edit list or a subtitle file next to a container do. An element wanting time-aligned
+an MP4 with an edit list or a subtitle file next to a container do. A `Segment`
+waits for the frames that came before it on its input, so each frame is placed and sent on
+under its own segment, and a `Flush` drops what its input has queued. A `Segment` that only
+lowers the start corrects the one before it. An element wanting time-aligned
 input, a multi-camera grid or PTS-synchronized compositor, gets it without
 hand-rolling its own aggregator. Per-input `Eos` (flush + the merged-EOS
 aggregation) and `CapsChanged` (MX-1 / MX-2 re-solve) are handled exactly as in

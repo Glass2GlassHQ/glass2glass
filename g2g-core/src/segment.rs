@@ -281,6 +281,18 @@ impl Segment {
         Some(self.base.saturating_add(scaled))
     }
 
+    // a demuxer lowers the start of a stream's segment when a later unit presents earlier
+    #[cfg(all(feature = "std", feature = "runtime"))]
+    pub(crate) fn lowers_start_of(&self, last: &Segment) -> bool {
+        let continued = Segment {
+            start: last.start,
+            time: last.time,
+            position: last.position,
+            ..*self
+        };
+        self.start <= last.start && continued == *last
+    }
+
     // at normal rate, for the segments of streams that play together
     #[cfg(all(feature = "std", feature = "runtime"))]
     pub(crate) fn running_time_at_zero(&self) -> i128 {
