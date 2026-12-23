@@ -289,7 +289,7 @@ impl<C: StartCodeCodec> StartCodeParse<C> {
             width: Dim::Fixed(info.width),
             height: Dim::Fixed(info.height),
             framerate: self.caps.framerate(info.framerate),
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: self.caps.colorimetry(g2g_core::Colorimetry::UNKNOWN),
             pixel_aspect: self.caps.pixel_aspect(info.pixel_aspect),
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         };

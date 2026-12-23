@@ -116,7 +116,7 @@ impl Av1Parse {
             width: Dim::Fixed(info.width),
             height: Dim::Fixed(info.height),
             framerate: self.caps.framerate(info.framerate_q16),
-            colorimetry: info.colorimetry,
+            colorimetry: self.caps.colorimetry(info.colorimetry),
             // AV1 has no sample aspect field, the container's ratio passes through
             pixel_aspect: self.caps.pixel_aspect(g2g_core::PixelAspect::Any),
             alignment: g2g_core::BitstreamAlignment::Unspecified,

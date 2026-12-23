@@ -302,7 +302,7 @@ impl<C: NalCodec> NalParse<C> {
             width: Dim::Fixed(info.width),
             height: Dim::Fixed(info.height),
             framerate: self.caps.framerate(info.framerate),
-            colorimetry: info.colorimetry,
+            colorimetry: self.caps.colorimetry(info.colorimetry),
             pixel_aspect: self.caps.pixel_aspect(info.pixel_aspect),
             alignment: self.output_alignment(),
         };

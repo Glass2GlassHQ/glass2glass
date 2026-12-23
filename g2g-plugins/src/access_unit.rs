@@ -5,7 +5,9 @@
 use alloc::vec::Vec;
 
 use g2g_core::frame::FrameTiming;
-use g2g_core::{Caps, G2gError, OutputSink, PipelinePacket, PixelAspect, Rate, Segment};
+use g2g_core::{
+    Caps, Colorimetry, G2gError, OutputSink, PipelinePacket, PixelAspect, Rate, Segment,
+};
 
 use crate::annexb::{find_start_code_prefix, START_CODE_PREFIX};
 
@@ -463,23 +465,29 @@ pub(crate) struct CapsRefinement {
     // read from upstream CapsChanged packets only, configure sees the fixated placeholder
     upstream_framerate_q16: Option<u32>,
     upstream_pixel_aspect: PixelAspect,
+    upstream_colorimetry: Colorimetry,
 }
 
 impl CapsRefinement {
     pub(crate) fn observe_upstream(&mut self, caps: &Caps) {
-        (self.upstream_framerate_q16, self.upstream_pixel_aspect) = match caps {
+        (
+            self.upstream_framerate_q16,
+            self.upstream_pixel_aspect,
+            self.upstream_colorimetry,
+        ) = match caps {
             Caps::CompressedVideo {
                 framerate,
                 pixel_aspect,
+                colorimetry,
                 ..
             } => {
                 let framerate_q16 = match framerate {
                     Rate::Fixed(q16) => Some(*q16),
                     _ => None,
                 };
-                (framerate_q16, *pixel_aspect)
+                (framerate_q16, *pixel_aspect, *colorimetry)
             }
-            _ => (None, PixelAspect::Any),
+            _ => (None, PixelAspect::Any, Colorimetry::UNKNOWN),
         };
     }
 
@@ -496,6 +504,13 @@ impl CapsRefinement {
             PixelAspect::Any => bitstream,
             upstream => upstream,
         }
+    }
+
+    // gst's parsers let the colour a container declared override the bitstream's
+    pub(crate) fn colorimetry(&self, bitstream: Colorimetry) -> Colorimetry {
+        self.upstream_colorimetry
+            .intersect(&bitstream)
+            .unwrap_or(self.upstream_colorimetry)
     }
 
     pub(crate) async fn refine(

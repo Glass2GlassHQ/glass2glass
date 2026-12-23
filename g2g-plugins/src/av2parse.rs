@@ -111,7 +111,6 @@ pub struct Av2Parse {
     framer: TemporalUnitFramer,
     sequence_header: Option<SequenceHeader>,
     stream_colorimetry: Option<Colorimetry>,
-    upstream_colorimetry: Colorimetry,
     clock: Option<DisplayOrderClock>,
     packets: PacketDemuxer,
     first_unit_stamped: bool,
@@ -152,7 +151,9 @@ impl Av2Parse {
             width: Dim::Fixed(sequence_header.width),
             height: Dim::Fixed(sequence_header.height),
             framerate: self.caps.framerate(None),
-            colorimetry: self.stream_colorimetry.unwrap_or(self.upstream_colorimetry),
+            colorimetry: self
+                .caps
+                .colorimetry(self.stream_colorimetry.unwrap_or_default()),
             // AV2 codes a pixel aspect only in a colour OBU field this parser skips
             pixel_aspect: self.caps.pixel_aspect(PixelAspect::Any),
             alignment: BitstreamAlignment::Unspecified,
@@ -309,9 +310,6 @@ impl AsyncElement for Av2Parse {
                 }
                 PipelinePacket::CapsChanged(caps) => {
                     self.caps.observe_upstream(&caps);
-                    if let Caps::CompressedVideo { colorimetry, .. } = &caps {
-                        self.upstream_colorimetry = *colorimetry;
-                    }
                     out.push(PipelinePacket::CapsChanged(caps)).await?;
                 }
                 PipelinePacket::Flush => {

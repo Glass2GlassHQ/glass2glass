@@ -15,8 +15,8 @@
 //! 16-bit `frame_width_minus_1` / `frame_height_minus_1`, all MSB-first, so it
 //! uses the shared `annexb::BitReader`. Dimensions are read only from key frames
 //! (`frame_type == 0`); inter and `show_existing_frame` frames carry none and
-//! forward without a caps change. VP9 has no framerate in the bitstream, so
-//! refined caps report `Rate::Any` (matching mkvdemux), refining only geometry.
+//! forward without a caps change. VP9 has no framerate or pixel aspect in
+//! the bitstream, so refined caps carry what an upstream `CapsChanged` declared.
 //! Intra-only inter frames (which can also resize) are a follow-up.
 
 use core::future::Future;
@@ -30,6 +30,7 @@ use g2g_core::{
     OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate, VideoCodec,
 };
 
+use crate::access_unit::CapsRefinement;
 use crate::annexb::BitReader;
 
 /// VP9 colour space signalling RGB (`CS_RGB`); its `color_config` branch omits
@@ -46,8 +47,7 @@ const CS_RGB: u32 = 7;
 #[derive(Debug, Default)]
 pub struct Vp9Parse {
     configured: bool,
-    last_emitted_caps: Option<Caps>,
-    keyframes_emitted: u64,
+    caps: CapsRefinement,
 }
 
 impl Vp9Parse {
@@ -58,7 +58,7 @@ impl Vp9Parse {
     /// Count of `CapsChanged` packets pushed downstream, for tests asserting
     /// re-emission is suppressed when the dimensions are unchanged.
     pub fn caps_changes_emitted(&self) -> u64 {
-        self.keyframes_emitted
+        self.caps.changes_emitted
     }
 }
 
@@ -133,26 +133,22 @@ impl AsyncElement for Vp9Parse {
                                 codec: VideoCodec::Vp9,
                                 width: Dim::Fixed(info.width),
                                 height: Dim::Fixed(info.height),
-                                framerate: Rate::Any,
-                                colorimetry: info.colorimetry,
-                                pixel_aspect: g2g_core::PixelAspect::Any,
+                                framerate: self.caps.framerate(None),
+                                colorimetry: self.caps.colorimetry(info.colorimetry),
+                                pixel_aspect: self.caps.pixel_aspect(g2g_core::PixelAspect::Any),
                                 alignment: g2g_core::BitstreamAlignment::Unspecified,
                             };
-                            if self.last_emitted_caps.as_ref() != Some(&new_caps) {
-                                out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                                    .await?;
-                                self.last_emitted_caps = Some(new_caps);
-                                self.keyframes_emitted += 1;
-                            }
+                            self.caps.refine(new_caps, out).await?;
                         }
                     }
                     out.push(PipelinePacket::DataFrame(frame)).await?;
                 }
                 PipelinePacket::CapsChanged(c) => {
+                    self.caps.observe_upstream(&c);
                     out.push(PipelinePacket::CapsChanged(c)).await?;
                 }
                 PipelinePacket::Flush => {
-                    self.last_emitted_caps = None;
+                    self.caps.forget();
                     out.push(PipelinePacket::Flush).await?;
                 }
                 // Segment is control: forward unchanged.
