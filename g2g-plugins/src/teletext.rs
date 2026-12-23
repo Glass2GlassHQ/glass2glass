@@ -373,8 +373,10 @@ pub struct TeletextDecoder {
     rows: [Option<[u8; COLUMNS]>; ROWS],
     /// The national option subset of the open page's header.
     national_option: u8,
-    /// PTS of the header that opened the page currently being received.
+    /// PTS of the header that opened the page on screen.
     open_pts: Option<u64>,
+    // rows of the magazine belong to the page on screen
+    receiving_rows: bool,
     open_ended: Option<OpenEndedCues>,
 }
 
@@ -391,6 +393,7 @@ impl TeletextDecoder {
             rows: [None; ROWS],
             national_option: 0,
             open_pts: None,
+            receiving_rows: false,
             open_ended: None,
         }
     }
@@ -481,6 +484,7 @@ impl TeletextDecoder {
     pub fn reset(&mut self) {
         self.rows = [None; ROWS];
         self.open_pts = None;
+        self.receiving_rows = false;
         self.set_open_ended(self.is_open_ended());
     }
 
@@ -495,22 +499,23 @@ impl TeletextDecoder {
             }
             let followed = self.page?;
             if header.page != followed {
-                // A header for another page of our magazine still ends ours: the
-                // rows behind it are that page's, so row capture has to stop or
-                // they leak into the page on screen.
+                // A header for another page of our magazine ends the transmission
+                // of ours, not its display: the rows behind it are that page's, so
+                // row capture has to stop or they leak into the page on screen.
                 if unit.magazine_number() == followed / 100 {
-                    return self.close(pts_ns);
+                    self.receiving_rows = false;
                 }
                 return None;
             }
             let closed = self.close(pts_ns);
             self.national_option = header.national_option;
             self.open_pts = Some(pts_ns);
+            self.receiving_rows = true;
             return closed;
         }
         // Rows only land while a header for the followed page has opened one,
         // so a row from another magazine's page cannot leak in.
-        if self.open_pts.is_some() && unit.magazine_number() == self.page? / 100 {
+        if self.receiving_rows && unit.magazine_number() == self.page? / 100 {
             if let Some(slot) = self.rows.get_mut(unit.packet as usize) {
                 *slot = Some(unit.data);
             }
@@ -753,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn a_header_for_another_page_of_the_magazine_ends_the_open_page() {
+    fn rows_behind_a_header_for_another_page_stay_off_the_page_on_screen() {
         let mut dec = TeletextDecoder::new();
         dec.select_page(888);
         dec.push(
@@ -772,15 +777,15 @@ mod tests {
             ]),
             2_000_000_000,
         );
+        assert!(cues.is_empty(), "the page is still on screen");
         assert_eq!(
-            cues,
-            Vec::from([TeletextCue {
+            dec.flush(3_000_000_000),
+            Some(TeletextCue {
                 pts_ns: 1_000_000_000,
-                duration_ns: 1_000_000_000,
+                duration_ns: 2_000_000_000,
                 text: String::from("SUBTITLE"),
-            }])
+            })
         );
-        assert_eq!(dec.flush(3_000_000_000), None, "no page is open any more");
     }
 
     #[test]
