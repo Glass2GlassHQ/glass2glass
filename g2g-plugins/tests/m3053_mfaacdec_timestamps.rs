@@ -19,6 +19,8 @@ const ADTS: &[u8] = include_bytes!("fixtures/aac_stereo_44100_adts.aac");
 const REFERENCE_PCM: &[u8] = include_bytes!("fixtures/aac_stereo_44100_adts.aac.s16le");
 const CHANNELS: usize = 2;
 const SAMPLES_PER_ACCESS_UNIT: usize = 1_024;
+// AAC-LC, 44100 Hz, stereo
+const AUDIO_SPECIFIC_CONFIG: [u8; 2] = [0x12, 0x10];
 const DECODER_DIFFERENCE: i32 = 2;
 const FIRST_START_NS: u64 = 10_000_000_000;
 const SECOND_START_NS: u64 = 5_000_000_000;
@@ -75,20 +77,25 @@ fn mean_difference(decoded: &[i32], reference: &[i32]) -> i32 {
     total / decoded.len() as i32
 }
 
+fn pts(frames: &[Frame], by_ns: u64) -> Vec<u64> {
+    frames
+        .iter()
+        .map(|frame| frame.timing.pts_ns + by_ns)
+        .collect()
+}
+
 // every access unit's samples at its own pts
 fn assert_decodes(frames: &[Frame], access_units: &[Frame], start_ns: u64) {
-    let pts = |frames: &[Frame], by_ns: u64| -> Vec<u64> {
-        frames
-            .iter()
-            .map(|frame| frame.timing.pts_ns + by_ns)
-            .collect()
-    };
     assert_eq!(pts(frames, 0), pts(access_units, start_ns));
     let reference = samples(REFERENCE_PCM);
     // the first access unit has no earlier one to overlap with
     for (frame, reference) in frames
         .iter()
-        .zip(reference.chunks_exact(SAMPLES_PER_ACCESS_UNIT * CHANNELS))
+        .zip(
+            reference
+                .as_chunks::<{ SAMPLES_PER_ACCESS_UNIT * CHANNELS }>()
+                .0,
+        )
         .skip(1)
     {
         let decoded = samples(frame.domain.as_system_slice().expect("system"));
@@ -121,6 +128,64 @@ async fn pcm_keeps_the_timestamps_of_its_access_units_on_each_side_of_a_segment(
     let first = frames(sink.packets);
     assert_decodes(&first, &access_units, FIRST_START_NS);
     assert_decodes(&second, &access_units, SECOND_START_NS);
+}
+
+#[tokio::test]
+async fn new_input_caps_mid_stream_lose_no_access_unit() {
+    let access_units = access_units().await;
+    let caps = elementary_audio_caps(AudioFormat::Aac);
+    let mut decoder = MfAacDecode::new().with_audio_specific_config(AUDIO_SPECIFIC_CONFIG);
+    decoder
+        .configure_pipeline(&caps)
+        .expect("configure the decoder");
+    let mut packets = at(&access_units, FIRST_START_NS);
+    let last_half = packets.split_off(packets.len() / 2);
+    let mut sink = CollectSink::default();
+    for packet in packets {
+        decoder.process(packet, &mut sink).await.expect("process");
+    }
+    decoder.configure_pipeline(&caps).expect("configure again");
+    let rest = [PipelinePacket::CapsChanged(caps)]
+        .into_iter()
+        .chain(last_half)
+        .chain([PipelinePacket::Eos]);
+    for packet in rest {
+        decoder.process(packet, &mut sink).await.expect("process");
+    }
+    assert_decodes(&frames(sink.packets), &access_units, FIRST_START_NS);
+}
+
+#[tokio::test]
+async fn a_damaged_access_unit_shifts_no_timestamp() {
+    let access_units = access_units().await;
+    let mut decoder = MfAacDecode::new();
+    decoder
+        .configure_pipeline(&elementary_audio_caps(AudioFormat::Aac))
+        .expect("configure the decoder");
+    let middle = &access_units[access_units.len() / 2];
+    let mut packets = at(&access_units, FIRST_START_NS);
+    let damaged = packets
+        .iter_mut()
+        .find_map(|packet| match packet {
+            PipelinePacket::DataFrame(frame)
+                if frame.timing.pts_ns == middle.timing.pts_ns + FIRST_START_NS =>
+            {
+                Some(frame)
+            }
+            _ => None,
+        })
+        .expect("the middle access unit");
+    let bytes = middle.domain.as_system_slice().expect("system");
+    *damaged = Frame::from_system_bytes(bytes[..bytes.len() / 2].to_vec(), damaged.timing, 0);
+    packets.push(PipelinePacket::Eos);
+    let mut sink = CollectSink::default();
+    for packet in packets {
+        decoder.process(packet, &mut sink).await.expect("process");
+    }
+    assert_eq!(
+        pts(&frames(sink.packets), 0),
+        pts(&access_units, FIRST_START_NS)
+    );
 }
 
 #[tokio::test]

@@ -283,6 +283,10 @@ impl AsyncElement for MfAacDecode {
         ) {
             return Err(G2gError::CapsMismatch);
         }
+        // a new transform loses the access unit the old one still has
+        if self.configured {
+            return Ok(ConfigureOutcome::Accepted);
+        }
 
         // SAFETY: COM/MF startup on the calling (owning) thread.
         unsafe {
