@@ -206,7 +206,12 @@ async fn mp4demux_edit_list_drops_the_aac_priming() {
         .expect("the demuxer sends the edit list as a segment");
     let unsegmented = demuxed
         .iter()
-        .filter(|packet| !matches!(packet, PipelinePacket::Segment(_)))
+        .filter(|packet| {
+            !matches!(
+                packet,
+                PipelinePacket::Segment(_) | PipelinePacket::Tags { .. }
+            )
+        })
         .map(|packet| match packet {
             PipelinePacket::DataFrame(frame) => data_frame(
                 frame
