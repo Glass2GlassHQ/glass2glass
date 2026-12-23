@@ -105,7 +105,7 @@ pub(crate) fn sample_rate_index(rate: u32) -> Option<u8> {
         .and_then(|index| u8::try_from(index).ok())
 }
 
-const ADTS_AUDIO_SPECIFIC_CONFIG_LEN: usize = 2;
+pub(crate) const ADTS_AUDIO_SPECIFIC_CONFIG_LEN: usize = 2;
 
 /// Synthesise the 2-byte AAC AudioSpecificConfig from an ADTS header.
 pub(crate) fn asc_from_adts(au: &[u8]) -> Option<[u8; ADTS_AUDIO_SPECIFIC_CONFIG_LEN]> {

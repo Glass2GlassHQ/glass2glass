@@ -37,6 +37,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
+use crate::aacparse::ADTS_AUDIO_SPECIFIC_CONFIG_LEN;
 use crate::mfcommon::{
     feed_sample, make_input_sample, mf_err, output_provides_samples, process_output,
     read_sample_bytes, send_drain_command, OutputPull,
@@ -80,6 +81,8 @@ pub struct MfAacDecode {
     sample_rate: u32,
     /// AudioSpecificConfig supplied before configuration.
     asc: Vec<u8>,
+    // read from the last ADTS header, a supplied `asc` can say more than one does
+    adts_config: Option<[u8; ADTS_AUDIO_SPECIFIC_CONFIG_LEN]>,
     // media foundation's aac decoder outputs one sample per access unit, one access unit late
     held: VecDeque<HeldInput>,
     output: PcmOutput,
@@ -104,6 +107,7 @@ impl MfAacDecode {
             channels: 0,
             sample_rate: 0,
             asc: Vec::new(),
+            adts_config: None,
             held: VecDeque::new(),
             output: PcmOutput::default(),
         }
@@ -127,6 +131,24 @@ impl MfAacDecode {
         self.state = Some(init_decoder(info.channels, info.sample_rate, asc)?);
         self.channels = info.channels;
         self.sample_rate = info.sample_rate;
+        Ok(())
+    }
+
+    async fn follow_adts_config(
+        &mut self,
+        config: [u8; ADTS_AUDIO_SPECIFIC_CONFIG_LEN],
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let changed = self.adts_config.is_some_and(|last| last != config);
+        if changed {
+            let mut decoded = Vec::new();
+            self.drain_eos(&mut decoded)?;
+            self.push_decoded(decoded, out).await?;
+        }
+        if changed || self.state.is_none() {
+            self.open(&config)?;
+        }
+        self.adts_config = Some(config);
         Ok(())
     }
 
@@ -319,9 +341,8 @@ impl AsyncElement for MfAacDecode {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let adts_config = crate::aacparse::asc_from_adts(slice);
-                    if let (None, Some(asc)) = (&self.state, adts_config) {
-                        self.open(&asc)?;
+                    if let Some(config) = crate::aacparse::asc_from_adts(slice) {
+                        self.follow_adts_config(config, out).await?;
                     }
                     let access_unit = crate::aacparse::strip_adts(slice);
                     self.held.push_back(HeldInput::AccessUnit(frame.timing));
