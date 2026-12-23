@@ -1855,6 +1855,9 @@ the others. The frames of an input that first arrives after a live file opened c
 move the ones already written: its frames presented ahead of the output's time 0 are
 dropped, as gst's `mpegtsmux` and `matroskamux` drop every frame ahead of its segment, and
 `flvmux` writes them at the segment start, as gst's does (`m2930_ts_flv_opening_decode_times`).
+The opening frames of reordered video that joins late wait until their decode times are
+known or the live deadline passes, as those of the first tracks do
+(`m3240_late_reordered_video`). One that decodes ahead of time 0 is written at 0.
 
 A later `Segment` counts too, such as the one at an `#EXT-X-DISCONTINUITY` or at a
 loop. `FirstSegmentTimeline` in `mux.rs` moves the frames behind it onto the timeline

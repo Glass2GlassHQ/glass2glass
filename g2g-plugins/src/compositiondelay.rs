@@ -6,7 +6,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
-use g2g_core::{Caps, Frame, FrameTiming, InputAggregator, VideoCodec};
+use g2g_core::{shifted_ns, Caps, Frame, FrameTiming, InputAggregator, VideoCodec};
 
 use crate::annexb::nal_units_any;
 use crate::mpegts::PES_CLOCK_HZ;
@@ -160,6 +160,15 @@ pub(crate) struct CompositionDelay {
 }
 
 impl CompositionDelay {
+    // to a whole delay of `delay_ns`, 0 is the earliest a frame can decode
+    fn move_to(&mut self, delay_ns: u64) {
+        let moved_ns = i128::from(delay_ns) - i128::from(self.delay_ns);
+        for dts_ns in &mut self.opening_dts_ns {
+            *dts_ns = shifted_ns(*dts_ns, moved_ns);
+        }
+        self.delay_ns = delay_ns;
+    }
+
     pub(crate) fn apply(&mut self, timing: &mut FrameTiming) {
         let delay_ns = self.delay_ns;
         match self.opening_dts_ns.pop_front() {
@@ -180,6 +189,13 @@ struct OpeningTrack {
 }
 
 impl OpeningTrack {
+    fn composition_delay(&self) -> CompositionDelay {
+        self.reorder
+            .map_or_else(CompositionDelay::default, |reorder| {
+                self.frames.composition_delay(reorder)
+            })
+    }
+
     fn may_still_be_timed(&self) -> bool {
         if self.ended {
             return false;
@@ -194,7 +210,8 @@ impl OpeningTrack {
 #[derive(Debug)]
 struct SettledDelays {
     tracks: Vec<CompositionDelay>,
-    without_a_stamped_frame: Vec<bool>,
+    // tracks with no stamped frame or whose opening frames had no decode times when the file opened
+    unplaced: Vec<bool>,
     // the time at the start of each track that lies before the output buffers' time 0
     ahead_of_output_ns: Vec<u64>,
     // where every input's segment start is in the file
@@ -204,12 +221,17 @@ struct SettledDelays {
 
 impl SettledDelays {
     // the delays are in frames already written, so a longer lead cuts the start of the late track
-    fn place_late_track(&mut self, input: usize, lead_ns: i128) {
+    fn place_late_track(&mut self, input: usize, track: &OpeningTrack, lead_ns: i128) {
         let ahead_ns = (lead_ns - i128::from(self.longest_lead_ns)).max(0);
         let delay_ns = i128::from(self.segment_start_ns) - lead_ns + ahead_ns;
-        self.tracks[input].delay_ns = delay_ns as u64;
+        let mut delay = track.composition_delay();
+        delay.move_to(delay_ns as u64);
+        for dts_ns in &mut delay.opening_dts_ns {
+            *dts_ns = dts_ns.saturating_sub(ahead_ns as u64);
+        }
+        self.tracks[input] = delay;
         self.ahead_of_output_ns[input] = ahead_ns as u64;
-        self.without_a_stamped_frame[input] = false;
+        self.unplaced[input] = false;
     }
 }
 
@@ -253,7 +275,11 @@ impl SharedCompositionDelay {
     }
 
     pub(crate) fn push(&mut self, input: usize, frame: Frame) {
-        if self.settled.is_none() {
+        let is_placed = self
+            .settled
+            .as_ref()
+            .is_some_and(|settled| !settled.unplaced[input]);
+        if !is_placed {
             let track = &mut self.tracks[input];
             if let (None, Some(codec), Some(bytes)) = (
                 track.reorder,
@@ -289,7 +315,7 @@ impl SharedCompositionDelay {
         };
         let still_opening = self.settled.is_none()
             && self.tracks.iter().any(OpeningTrack::may_still_be_timed)
-            && !first_stamped().is_some_and(is_due);
+            && !first_stamped().is_some_and(&is_due);
         if still_opening {
             return;
         }
@@ -297,15 +323,28 @@ impl SharedCompositionDelay {
         let settled = self
             .settled
             .get_or_insert_with(|| shared_delays(tracks, &segment_lead_ns));
-        for (input, mut frame) in self.waiting.drain(..) {
-            if settled.without_a_stamped_frame[input] {
-                if let Some(lead_ns) = segment_lead_ns(input) {
-                    settled.place_late_track(input, lead_ns);
-                }
+        for (input, track) in tracks.iter().enumerate() {
+            let Some(lead_ns) = segment_lead_ns(input).filter(|_| settled.unplaced[input]) else {
+                continue;
+            };
+            let mut stamped = self
+                .waiting
+                .iter()
+                .filter(|(of, frame)| *of == input && frame.timing.pts().is_some());
+            if !track.may_still_be_timed() || stamped.next().is_some_and(|(_, first)| is_due(first))
+            {
+                settled.place_late_track(input, track, lead_ns);
+            }
+        }
+        for (input, mut frame) in core::mem::take(&mut self.waiting) {
+            if settled.unplaced[input] && segment_lead_ns(input).is_some() {
+                self.waiting.push((input, frame));
+                continue;
             }
             let ahead_ns = settled.ahead_of_output_ns[input];
             if let Some(pts_ns) = frame.timing.pts() {
                 if pts_ns < ahead_ns && self.early_frames == EarlyFrames::Dropped {
+                    settled.tracks[input].opening_dts_ns.pop_front();
                     continue;
                 }
                 frame.timing.pts_ns = pts_ns.saturating_sub(ahead_ns);
@@ -339,16 +378,8 @@ fn shared_delays(
     tracks: &[OpeningTrack],
     segment_lead_ns: impl Fn(usize) -> Option<i128>,
 ) -> SettledDelays {
-    let mut delays: Vec<CompositionDelay> = tracks
-        .iter()
-        .map(|track| {
-            track
-                .reorder
-                .map_or_else(CompositionDelay::default, |reorder| {
-                    track.frames.composition_delay(reorder)
-                })
-        })
-        .collect();
+    let mut delays: Vec<CompositionDelay> =
+        tracks.iter().map(OpeningTrack::composition_delay).collect();
     let stamped_leads_ns: Vec<Option<i128>> = (0..tracks.len()).map(segment_lead_ns).collect();
     let leads_ns: Vec<i128> = stamped_leads_ns
         .iter()
@@ -363,16 +394,15 @@ fn shared_delays(
         .unwrap_or(0)
         .max(0);
     for (delay, lead_ns) in delays.iter_mut().zip(&leads_ns) {
-        let track_delay_ns = (segment_start_ns - lead_ns) as u64;
-        let added_ns = track_delay_ns - delay.delay_ns;
-        for dts_ns in &mut delay.opening_dts_ns {
-            *dts_ns = dts_ns.saturating_add(added_ns);
-        }
-        delay.delay_ns = track_delay_ns;
+        delay.move_to((segment_start_ns - lead_ns) as u64);
     }
     SettledDelays {
         tracks: delays,
-        without_a_stamped_frame: stamped_leads_ns.iter().map(Option::is_none).collect(),
+        unplaced: stamped_leads_ns
+            .iter()
+            .zip(tracks)
+            .map(|(lead_ns, track)| lead_ns.is_none() || track.may_still_be_timed())
+            .collect(),
         ahead_of_output_ns: alloc::vec![0; tracks.len()],
         segment_start_ns: segment_start_ns as u64,
         longest_lead_ns: longest_lead_ns as u64,
