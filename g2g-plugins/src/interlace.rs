@@ -15,9 +15,10 @@ use g2g_core::time::NANOS_PER_SECOND;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat,
+    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
 };
 
+use crate::access_unit::lowers_start;
 use crate::deinterlace::FORMATS;
 use crate::messagemeta::{append_messages, next_output_meta};
 use crate::pixel::{frame_byte_size, tight_plane};
@@ -124,6 +125,7 @@ pub struct Interlacer {
     cadence_start_ns: Option<u64>,
     fields_since_start: u64,
     unpaired_field: Option<UnpairedField>,
+    last_segment: Option<Segment>,
 }
 
 impl Default for Interlacer {
@@ -147,6 +149,7 @@ impl Interlacer {
             cadence_start_ns: None,
             fields_since_start: 0,
             unpaired_field: None,
+            last_segment: None,
         }
     }
 
@@ -395,6 +398,16 @@ impl AsyncElement for Interlacer {
                     self.restart_cadence();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    let same_timeline = self
+                        .last_segment
+                        .is_some_and(|last| lowers_start(&last, &segment));
+                    if !same_timeline {
+                        self.restart_cadence();
+                    }
+                    self.last_segment = Some(segment);
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 PipelinePacket::Eos => self.restart_cadence(),
                 other => {

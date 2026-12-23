@@ -2806,7 +2806,7 @@ and `Interleaved` or `InterleavedBottomFieldFirst`, where gst writes
 `interlace-mode=mixed` for the telecine patterns. Timestamps are even within one
 pattern and restart from the input frame that opens the next one. Both fields of
 an output that come from one input frame leave in that frame's own buffer. A last
-field without a partner is dropped. An output
+field without a partner is dropped. A new segment starts the pattern again. An output
 carries the captions of each input frame whose first field it has, so the two frames of
 a `1:1` output leave with both sets. Interlaced input fails negotiation.
 
