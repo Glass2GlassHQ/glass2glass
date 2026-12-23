@@ -530,6 +530,11 @@ tags, else `short-name`, cut at seven UTF-16 units. A service location descripto
 lists the program's PIDs. The MGT lists the TVCT and its size. The STT is the
 wall clock at the first access unit plus the stream time since then, as GPS
 seconds with the leap second offset that `dashsink`'s ATSC 3.0 table also uses.
+Its daylight saving fields come from `time-zone`, a POSIX TZ string with its rule
+(`EST5EDT,M3.2.0,M11.1.0`), so no time zone database is needed. `atsctime.rs`
+works out the status, the offset and the next change for this table and for
+`dashsink atsc-time-zone`. A change is announced 28 days ahead: ANSI/SCTE 65
+annex E says less than one month, and the shortest month keeps the day unique.
 An AC-3 stream's PMT entry has the A/52 audio stream descriptor, read from the
 stream's first frame, behind the `AC-3` registration. An E-AC-3 stream has the
 ATSC E-AC-3 descriptor (tag 0xCC) behind the `EAC3` one, always as a complete

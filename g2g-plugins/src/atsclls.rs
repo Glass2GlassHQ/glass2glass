@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use g2g_core::G2gError;
 
 use crate::atscpsip::TAI_MINUS_UTC_SECONDS;
+use crate::atsctime::StationTime;
 use crate::fetch::MAX_MANIFEST_BYTES;
 use crate::losslesscompress::{gzip, inflate_gzip};
 use crate::xmlutil::xml_escape;
@@ -40,12 +41,6 @@ pub(crate) struct ChannelNumber {
     pub(crate) minor: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StationTime {
-    pub(crate) utc_offset_minutes: i16,
-    pub(crate) daylight_saving: bool,
-}
-
 fn low_level_table(table_id: u8, xml: &str) -> Result<Vec<u8>, G2gError> {
     // table group 0 of one, and version 1
     let mut table = Vec::from([table_id, 0, 0, 1]);
@@ -56,17 +51,25 @@ fn low_level_table(table_id: u8, xml: &str) -> Result<Vec<u8>, G2gError> {
 // A/331 6.4
 pub(crate) fn system_time_table(station: StationTime) -> Result<Vec<u8>, G2gError> {
     let minutes = station.utc_offset_minutes.unsigned_abs();
+    let next_change = station.next_change.map(|change| {
+        alloc::format!(
+            " dsDayOfMonth=\"{}\" dsHour=\"{}\"",
+            change.day_of_month,
+            change.hour
+        )
+    });
     let xml = alloc::format!(
         concat!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
             "<SystemTime xmlns=\"tag:atsc.org,2016:XMLSchemas/ATSC3/Delivery/SYSTIME/1.0/\"",
-            " currentUtcOffset=\"{tai_minus_utc}\" utcLocalOffset=\"{sign}PT{hours}H{minutes}M\" dsStatus=\"{daylight}\"/>\n",
+            " currentUtcOffset=\"{tai_minus_utc}\" utcLocalOffset=\"{sign}PT{hours}H{minutes}M\" dsStatus=\"{daylight}\"{next_change}/>\n",
         ),
         tai_minus_utc = TAI_MINUS_UTC_SECONDS,
         sign = if station.utc_offset_minutes < 0 { "-" } else { "" },
         hours = minutes / 60,
         minutes = minutes % 60,
         daylight = station.daylight_saving,
+        next_change = next_change.unwrap_or_default(),
     );
     low_level_table(SYSTEM_TIME_TABLE_ID, &xml)
 }

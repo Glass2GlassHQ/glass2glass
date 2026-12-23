@@ -3812,10 +3812,8 @@ impl TsMuxer {
         let start_27mhz = *psip.start_27mhz.get_or_insert(now_27mhz);
         let system_time = psip.start_unix_seconds.map(|start| {
             let elapsed_seconds = now_27mhz.saturating_sub(start_27mhz) / SYSTEM_CLOCK_HZ as u64;
-            crate::atscpsip::system_time_table(
-                start + elapsed_seconds,
-                psip.settings.daylight_saving,
-            )
+            let now = start + elapsed_seconds;
+            crate::atscpsip::system_time_table(now, psip.settings.time_zone.station_time(now))
         });
         for section in channel_tables.into_iter().flatten().chain(system_time) {
             psip.continuity_counter =

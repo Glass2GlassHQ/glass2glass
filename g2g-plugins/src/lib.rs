@@ -401,6 +401,7 @@ pub mod tagproperty;
 // MPEG-TS muxer element (no_std): N elementary streams -> Caps::ByteStream{MpegTs},
 // the inverse of tsdemux.
 mod atscpsip;
+mod atsctime;
 pub mod tsmuxn;
 // Closable pass-through: drops data while `drop=true`, for muting one tee branch.
 pub mod valve;

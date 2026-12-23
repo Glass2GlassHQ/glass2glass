@@ -59,6 +59,7 @@ use crate::aacparse::{
     muxer_audio_specific_config, opens_loas_frame,
 };
 use crate::atscpsip::{AtscSettings, MAX_MAJOR_CHANNEL, MAX_MINOR_CHANNEL, MAX_SHORT_NAME_UNITS};
+use crate::atsctime::{TimeZone, DEFAULT_TIME_ZONE};
 use crate::audioframe::{ac3_audio_stream_descriptor, eac3_audio_stream_descriptor};
 use crate::compositiondelay::SharedCompositionDelay;
 #[cfg(feature = "std")]
@@ -296,11 +297,11 @@ static ATSC_PROPERTIES: &[PropertySpec] = &[
     )
     .with_default("g2g"),
     PropertySpec::new(
-        "daylight-saving",
-        PropKind::Bool,
-        "daylight saving time is in effect, written in the system time table",
+        "time-zone",
+        PropKind::Str,
+        "the station's time zone, for the daylight saving fields of the system time table: a POSIX TZ string with its rule, for example EST5EDT,M3.2.0,M11.1.0",
     )
-    .with_default("false"),
+    .with_default(DEFAULT_TIME_ZONE),
     LIVE_MUX_LATENCY_PROPERTY,
 ];
 
@@ -920,8 +921,9 @@ impl TsMux {
                 }
                 settings.short_name = String::from(short_name);
             }
-            "daylight-saving" => {
-                settings.daylight_saving = value.as_bool().ok_or(PropError::Type)?
+            "time-zone" => {
+                let zone = value.as_str().ok_or(PropError::Type)?;
+                settings.time_zone = TimeZone::parse(zone).ok_or(PropError::Value)?;
             }
             _ => return Err(PropError::Unknown),
         }
@@ -934,7 +936,7 @@ impl TsMux {
             "major-channel" => PropValue::Uint(u64::from(settings.major_channel)),
             "minor-channel" => PropValue::Uint(u64::from(settings.minor_channel)),
             "short-name" => PropValue::Str(settings.short_name.clone()),
-            "daylight-saving" => PropValue::Bool(settings.daylight_saving),
+            "time-zone" => PropValue::Str(settings.time_zone.as_str().into()),
             _ => return None,
         })
     }
@@ -1570,7 +1572,7 @@ impl MultiInputElement for TsMux {
                 }
                 Ok(())
             }
-            "major-channel" | "minor-channel" | "short-name" | "daylight-saving" => {
+            "major-channel" | "minor-channel" | "short-name" | "time-zone" => {
                 self.set_atsc_property(name, &value)
             }
             _ => self.deadline.set_property(name, value),

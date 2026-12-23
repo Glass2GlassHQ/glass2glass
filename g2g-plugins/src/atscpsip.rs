@@ -5,6 +5,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::atsctime::{StationTime, TimeZone};
 use crate::mpegts::{mpeg_crc32, PSI_CRC_LEN, PSI_CURRENT_NEXT_RESERVED, PSI_SECTION_HEADER_LEN};
 
 pub(crate) const PID_PSIP: u16 = 0x1FFB;
@@ -36,7 +37,7 @@ pub(crate) struct AtscSettings {
     pub(crate) minor_channel: u16,
     // of a program without a service name in its tags
     pub(crate) short_name: String,
-    pub(crate) daylight_saving: bool,
+    pub(crate) time_zone: TimeZone,
 }
 
 impl Default for AtscSettings {
@@ -45,7 +46,7 @@ impl Default for AtscSettings {
             major_channel: 1,
             minor_channel: 1,
             short_name: String::from("g2g"),
-            daylight_saving: false,
+            time_zone: TimeZone::default(),
         }
     }
 }
@@ -128,14 +129,17 @@ pub(crate) fn channel_tables(
     Some([master_guide, channel_table])
 }
 
-pub(crate) fn system_time_table(unix_seconds: u64, daylight_saving: bool) -> Vec<u8> {
+pub(crate) fn system_time_table(unix_seconds: u64, station: StationTime) -> Vec<u8> {
     let gps_seconds =
         unix_seconds.saturating_sub(GPS_EPOCH_UNIX_SECONDS) + u64::from(GPS_MINUS_UTC_SECONDS);
     let mut body = alloc::vec![0];
     body.extend_from_slice(&(gps_seconds as u32).to_be_bytes());
     body.push(GPS_MINUS_UTC_SECONDS);
-    // the day and hour of the next change stay 0, which means none this month
-    body.extend_from_slice(&[u8::from(daylight_saving) << 7 | 0x60, 0]);
+    let (day_of_month, hour) = station
+        .next_change
+        .map_or((0, 0), |change| (change.day_of_month, change.hour));
+    let status = u8::from(station.daylight_saving) << 7;
+    body.extend_from_slice(&[status | 0x60 | day_of_month, hour]);
     section(TABLE_ID_SYSTEM_TIME, 0, 0, &body)
 }
 

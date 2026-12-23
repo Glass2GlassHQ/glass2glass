@@ -68,8 +68,7 @@ async fn the_tables_have_the_service_and_the_station_time() {
         ("atsc-service-category", PropValue::Uint(2)),
         ("atsc-major-channel", PropValue::Uint(28)),
         ("atsc-minor-channel", PropValue::Uint(3)),
-        ("atsc-utc-offset", PropValue::Int(-270)),
-        ("atsc-daylight-saving", PropValue::Bool(true)),
+        ("atsc-time-zone", PropValue::Str("<-0430>4:30".into())),
     ] {
         sink.set_property(name, value).unwrap();
     }
@@ -98,7 +97,7 @@ async fn the_tables_have_the_service_and_the_station_time() {
     for attribute in [
         "currentUtcOffset=\"37\"",
         "utcLocalOffset=\"-PT4H30M\"",
-        "dsStatus=\"true\"",
+        "dsStatus=\"false\"",
     ] {
         assert!(system_time.contains(attribute), "{system_time}");
     }
@@ -111,7 +110,7 @@ fn numbers_a_receiver_cannot_use_are_refused() {
     for (name, value) in [
         ("atsc-major-channel", PropValue::Uint(1000)),
         ("atsc-service-category", PropValue::Uint(4)),
-        ("atsc-utc-offset", PropValue::Int(i64::MIN)),
+        ("atsc-time-zone", PropValue::Str("EST5EDT".into())),
     ] {
         let refused = sink.set_property(name, value);
         assert!(matches!(refused, Err(PropError::Value)), "{name}");

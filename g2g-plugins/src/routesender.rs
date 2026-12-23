@@ -16,11 +16,11 @@ use std::time::Instant;
 
 use tokio::sync::{oneshot, watch};
 
-use g2g_core::G2gError;
+use g2g_core::{G2gError, PipelineClock};
 
-use crate::atsclls::{
-    service_list_table, system_time_table, AtscService, StationTime, LLS_ENDPOINT,
-};
+use crate::atsclls::{service_list_table, system_time_table, AtscService, LLS_ENDPOINT};
+use crate::atsctime::TimeZone;
+use crate::clock::UnixEpochClock;
 use crate::filesink::io_err;
 use crate::flutewrite::FluteObject;
 use crate::fmp4segment::segment_bits_per_second;
@@ -129,7 +129,7 @@ pub(crate) struct RouteDestination {
     pub(crate) multicast_ifaces: Vec<String>,
     // announced on the ATSC 3.0 low level signalling address
     pub(crate) service: Option<AtscService>,
-    pub(crate) station_time: StationTime,
+    pub(crate) time_zone: TimeZone,
 }
 
 impl RouteDestination {
@@ -167,10 +167,8 @@ impl RouteDestination {
         let source = probe.local_addr().map_err(io_err)?.ip();
         Ok(Some(Announcement {
             socket: self.socket(LLS_ENDPOINT).map_err(io_err)?,
-            tables: [
-                system_time_table(self.station_time)?,
-                service_list_table(service, self.session, source)?,
-            ],
+            time_zone: self.time_zone.clone(),
+            service_list: service_list_table(service, self.session, source)?,
             next_send: Instant::now(),
         }))
     }
@@ -179,7 +177,8 @@ impl RouteDestination {
 #[derive(Debug)]
 struct Announcement {
     socket: UdpSocket,
-    tables: [Vec<u8>; 2],
+    time_zone: TimeZone,
+    service_list: Vec<u8>,
     next_send: Instant,
 }
 
@@ -187,7 +186,11 @@ impl Announcement {
     fn send_due(&mut self) -> io::Result<Instant> {
         let now = Instant::now();
         if now >= self.next_send {
-            for table in &self.tables {
+            let unix_seconds = UnixEpochClock.now_ns() / 1_000_000_000;
+            let station = self.time_zone.station_time(unix_seconds);
+            let system_time = system_time_table(station)
+                .map_err(|error| io::Error::other(alloc::format!("{error:?}")))?;
+            for table in [&system_time, &self.service_list] {
                 self.socket.send_to(table, LLS_ENDPOINT)?;
             }
             self.next_send = now + ANNOUNCEMENT_PERIOD;

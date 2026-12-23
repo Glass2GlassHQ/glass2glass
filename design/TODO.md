@@ -285,8 +285,6 @@ libraries installed.
 - ROUTE: FEC repair packets.
 - `routesrc unicast-repair-hosts`: a DVB-MABR segment whose File Delivery Table was
   lost too, whose name only the MPD gives.
-- `dashsink atsc-service-id`: the `dsDayOfMonth` and `dsHour` of the next daylight
-  saving change in the system time table.
 - `dashsink atsc-service-id`: the signed low level signalling tables of A/360, which
   A/331 requires of a broadcast.
 - `hlsmultivariantsink` `VIDEO-RANGE=HLG` for a backward compatible HLG stream,
@@ -365,8 +363,7 @@ libraries installed.
   in from its own table.
 - **`atscmux`:** E-AC-3 streams with associated services in independent
   substreams 1 to 3, which needs their `bsmod`, the event tables
-  (EIT, ETT), a rating table (RRT), and the day and hour of the next daylight
-  saving change in the STT.
+  (EIT, ETT), and a rating table (RRT).
 - **`mxfmux`:** VC-3 and D-10 pictures, A-law and AES3 sound,
   VANC, OP-Atom, the picture's colorimetry labels, start timecode from the
   frames, one edit unit for the two fields of an H.264 field picture pair, and

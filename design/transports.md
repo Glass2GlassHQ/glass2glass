@@ -2216,7 +2216,7 @@ a service list table, gzipped XML after a four-byte header, to 224.0.23.60:4937
 every second, naming the ROUTE session of the service, and a system time table
 with the offset of TAI from UTC. `atsc-global-service-id`, `atsc-service-category`,
 `atsc-major-channel` and `atsc-minor-channel` go into the service list, and
-`atsc-utc-offset` and `atsc-daylight-saving` into the system time. `routesrc` with an empty
+`atsc-time-zone` into the system time. `routesrc` with an empty
 `address` waits for a table listing the service in its own `atsc-service-id`, or
 any ROUTE service, and joins the session named there. `route-ttl-mc=0` keeps the
 session and its announcement on the host.

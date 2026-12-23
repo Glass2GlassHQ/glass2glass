@@ -10,7 +10,8 @@ use alloc::vec::Vec;
 use g2g_core::log::Target;
 use g2g_core::{g2g_error, G2gError, PropError, PropKind, PropValue, PropertySpec};
 
-use crate::atsclls::{AtscService, ChannelNumber, StationTime, MAX_SHORT_SERVICE_NAME_LEN};
+use crate::atsclls::{AtscService, ChannelNumber, MAX_SHORT_SERVICE_NAME_LEN};
+use crate::atsctime::{TimeZone, DEFAULT_TIME_ZONE};
 use crate::routesender::RouteDestination;
 use crate::udpsocket::comma_list;
 
@@ -24,7 +25,6 @@ const DEFAULT_BROADCAST_STREAM_ID: u16 = 800;
 // A/331 table 6.4: linear audio and video, linear audio alone, and app-based
 const MEDIA_SERVICE_CATEGORIES: core::ops::RangeInclusive<u8> = 1..=3;
 const MAX_CHANNEL_NUMBER: u16 = 999;
-const UTC_OFFSET_MINUTES: core::ops::RangeInclusive<i16> = -14 * 60..=14 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SessionProtocol {
@@ -72,8 +72,7 @@ pub(crate) struct RouteSettings {
     // 0 announces no channel number
     atsc_major_channel: u16,
     atsc_minor_channel: u16,
-    atsc_utc_offset_minutes: i16,
-    atsc_daylight_saving: bool,
+    atsc_time_zone: TimeZone,
 }
 
 impl Default for RouteSettings {
@@ -94,8 +93,7 @@ impl Default for RouteSettings {
             atsc_service_category: *MEDIA_SERVICE_CATEGORIES.start(),
             atsc_major_channel: 0,
             atsc_minor_channel: 0,
-            atsc_utc_offset_minutes: 0,
-            atsc_daylight_saving: false,
+            atsc_time_zone: TimeZone::default(),
         }
     }
 }
@@ -199,10 +197,7 @@ impl RouteSettings {
                 category: self.atsc_service_category,
                 channel,
             }),
-            station_time: StationTime {
-                utc_offset_minutes: self.atsc_utc_offset_minutes,
-                daylight_saving: self.atsc_daylight_saving,
-            },
+            time_zone: self.atsc_time_zone.clone(),
         })
     }
 
@@ -241,15 +236,8 @@ impl RouteSettings {
             }
             "atsc-major-channel" => self.atsc_major_channel = channel_number(value)?,
             "atsc-minor-channel" => self.atsc_minor_channel = channel_number(value)?,
-            "atsc-utc-offset" => {
-                let minutes = value.as_int().ok_or(PropError::Type)?;
-                self.atsc_utc_offset_minutes = i16::try_from(minutes)
-                    .ok()
-                    .filter(|minutes| UTC_OFFSET_MINUTES.contains(minutes))
-                    .ok_or(PropError::Value)?;
-            }
-            "atsc-daylight-saving" => {
-                self.atsc_daylight_saving = value.as_bool().ok_or(PropError::Type)?;
+            "atsc-time-zone" => {
+                self.atsc_time_zone = TimeZone::parse(text(value)?).ok_or(PropError::Value)?;
             }
             _ => return Err(PropError::Unknown),
         }
@@ -273,8 +261,7 @@ impl RouteSettings {
             "atsc-service-category" => PropValue::Uint(u64::from(self.atsc_service_category)),
             "atsc-major-channel" => PropValue::Uint(u64::from(self.atsc_major_channel)),
             "atsc-minor-channel" => PropValue::Uint(u64::from(self.atsc_minor_channel)),
-            "atsc-utc-offset" => PropValue::Int(i64::from(self.atsc_utc_offset_minutes)),
-            "atsc-daylight-saving" => PropValue::Bool(self.atsc_daylight_saving),
+            "atsc-time-zone" => PropValue::Str(self.atsc_time_zone.as_str().into()),
             _ => return None,
         })
     }
@@ -373,16 +360,9 @@ pub(crate) const ATSC_MINOR_CHANNEL_PROPERTY: PropertySpec = PropertySpec::new(
 )
 .with_default("0")
 .with_range("0", "999");
-pub(crate) const ATSC_UTC_OFFSET_PROPERTY: PropertySpec = PropertySpec::new(
-    "atsc-utc-offset",
-    PropKind::Int,
-    "minutes the station's time zone is ahead of UTC, for the ATSC 3.0 system time table",
+pub(crate) const ATSC_TIME_ZONE_PROPERTY: PropertySpec = PropertySpec::new(
+    "atsc-time-zone",
+    PropKind::Str,
+    "the station's time zone, for the ATSC 3.0 system time table: a POSIX TZ string with its daylight saving rule, for example EST5EDT,M3.2.0,M11.1.0",
 )
-.with_default("0")
-.with_range("-840", "840");
-pub(crate) const ATSC_DAYLIGHT_SAVING_PROPERTY: PropertySpec = PropertySpec::new(
-    "atsc-daylight-saving",
-    PropKind::Bool,
-    "whether daylight saving time is in effect at the station, for the ATSC 3.0 system time table",
-)
-.with_default("false");
+.with_default(DEFAULT_TIME_ZONE);
