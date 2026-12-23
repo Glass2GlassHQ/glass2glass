@@ -303,7 +303,9 @@ so a malformed block yields no triples.
 `Cea608` decodes the legacy line-21 path, `cc_type` 0 and 1: a 15x32 character
 grid with pop-on, roll-up and paint-on modes, PAC row and indent positioning, the
 basic, special and extended-Western-European character sets, and channel
-selection over CC1 to CC4 with the other channel's interleaved codes ignored.
+selection over CC1 to CC4 with the other channel's interleaved codes ignored. A PAC
+in roll-up mode moves the window on screen to its row. Each row has the colour of the
+last text written on it, and XDS packets on field 2 are skipped.
 
 `Cea708` decodes the DTVCC path, `cc_type` 2 and 3. It reassembles the DTVCC
 packets from the triples, splits them into service blocks, and runs the selected

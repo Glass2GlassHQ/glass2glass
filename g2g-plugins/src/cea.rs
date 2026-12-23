@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 use g2g_core::{ClosedCaptionFormat, VideoCodec};
 
 use crate::annexb::add_emulation_prevention;
-use crate::subparse::{Cue, CueSettings, TextAlign};
+use crate::subparse::{span_style, Cue, CueSettings, TextAlign};
 
 /// One closed-caption byte triple extracted from a `cc_data` block: a two-bit
 /// `cc_type` and the two caption data bytes. `cc_type` 0/1 select CEA-608 line-21
@@ -349,17 +349,19 @@ fn percent_of(value: usize, whole: usize) -> usize {
 #[derive(Debug, Clone)]
 struct Screen {
     rows: [[char; COLS]; ROWS],
+    row_colors: [Option<[u8; 4]>; ROWS],
 }
 
 impl Screen {
     fn new() -> Self {
         Self {
             rows: [[' '; COLS]; ROWS],
+            row_colors: [None; ROWS],
         }
     }
 
     fn clear(&mut self) {
-        self.rows = [[' '; COLS]; ROWS];
+        *self = Self::new();
     }
 
     fn is_empty(&self) -> bool {
@@ -374,9 +376,12 @@ impl Screen {
 
     /// Derive cue placement: vertical from the topmost non-blank row, horizontal
     /// from the smallest leading-space count, alignment left (CEA-608 is left-set).
-    fn settings(&self, color: Option<[u8; 4]>) -> CueSettings {
+    fn settings(&self) -> CueSettings {
         let mut first_row = None;
         let mut min_indent = COLS;
+        let mut colors = Vec::new();
+        let mut spans = Vec::new();
+        let mut text_len = 0;
         for (i, r) in self.rows.iter().enumerate() {
             let line: String = r.iter().collect();
             if line.trim().is_empty() {
@@ -387,6 +392,23 @@ impl Screen {
             }
             let indent = line.len() - line.trim_start().len();
             min_indent = min_indent.min(indent);
+            let color = self.row_colors[i];
+            let row_end = text_len + line.trim().len();
+            if color.is_some() {
+                let style = CueSettings {
+                    color,
+                    ..CueSettings::default()
+                };
+                spans.push(span_style(&style, text_len, row_end));
+            }
+            colors.push(color);
+            // the line break after the row
+            text_len = row_end + 1;
+        }
+        let mut color = None;
+        if colors.windows(2).all(|pair| pair[0] == pair[1]) {
+            color = colors.first().copied().flatten();
+            spans.clear();
         }
         let line = first_row.map(|r| ((r as u32 * 100) / (ROWS as u32 - 1)) as u8);
         let position = (min_indent < COLS).then(|| ((min_indent as u32 * 100) / COLS as u32) as u8);
@@ -395,6 +417,7 @@ impl Screen {
             line,
             align: TextAlign::Start,
             color,
+            spans,
             ..CueSettings::default()
         }
     }
@@ -427,12 +450,14 @@ pub struct Cea608 {
     /// Current write row (1..=15) and column (0..=31).
     row: usize,
     col: usize,
-    /// Current text colour (from a PAC / mid-row code), applied to finished cues.
+    /// Current text colour (from a PAC / mid-row code), given to the row it is written on.
     color: Option<[u8; 4]>,
     /// PTS of the pair currently being decoded (so writes can stamp `disp_start`).
     cur_pts: u64,
     /// Last control pair, to drop the immediate doubled retransmission.
     last_ctrl: Option<(u8, u8)>,
+    // inside an XDS packet, the program data that shares line-21 field 2 with CC3 and CC4
+    in_extended_data: bool,
     out: Vec<Cue>,
 }
 
@@ -464,6 +489,7 @@ impl Cea608 {
             color: None,
             cur_pts: 0,
             last_ctrl: None,
+            in_extended_data: false,
             out: Vec::new(),
         }
     }
@@ -480,7 +506,7 @@ impl Cea608 {
                 text,
                 line_percent: percent_of(row, ROWS) as u8,
                 position_percent: percent_of(indent, COLS) as u8,
-                color: self.color,
+                color: self.disp.row_colors[row],
             })
             .collect()
     }
@@ -496,7 +522,7 @@ impl Cea608 {
     }
 
     fn visible_text(&self) -> Option<(String, CueSettings)> {
-        (!self.disp.is_empty()).then(|| (self.disp.text(), self.disp.settings(self.color)))
+        (!self.disp.is_empty()).then(|| (self.disp.text(), self.disp.settings()))
     }
 
     /// Decode one `(cc_data_1, cc_data_2)` pair seen at running time `pts_ns`. The
@@ -510,6 +536,15 @@ impl Cea608 {
         if b0 == 0 {
             // A null first byte is padding.
             return;
+        }
+        if self.selected.field() == CEA608_FIELD_2 {
+            // CTA-608 ends an XDS packet with 0x0F, and a caption control code interrupts one
+            match b0 {
+                0x01..=0x0E => self.in_extended_data = true,
+                0x0F..=0x1F => self.in_extended_data = false,
+                _ if self.in_extended_data => return,
+                _ => {}
+            }
         }
         if (0x10..=0x1F).contains(&b0) {
             // Control codes are transmitted twice; act on the first, drop the
@@ -558,7 +593,8 @@ impl Cea608 {
                 0x40..=0x7F => self.pac(b0, b1),
                 _ => {}
             },
-            0x14 => match b1 {
+            // CTA-608 field 2 has its miscellaneous control codes at 0x15
+            0x14 | 0x15 => match b1 {
                 0x20..=0x2F => self.misc_control(b1, pts_ns),
                 0x40..=0x7F => self.pac(b0, b1),
                 _ => {}
@@ -568,7 +604,7 @@ impl Cea608 {
                 0x40..=0x7F => self.pac(b0, b1),
                 _ => {}
             },
-            0x10 | 0x15 | 0x16 if (0x40..=0x7F).contains(&b1) => self.pac(b0, b1),
+            0x10 | 0x16 if (0x40..=0x7F).contains(&b1) => self.pac(b0, b1),
             _ => {}
         }
     }
@@ -578,9 +614,13 @@ impl Cea608 {
     fn pac(&mut self, b0: u8, b1: u8) {
         let Some(row) = pac_row(b0, b1) else { return };
         self.row = row as usize;
+        if self.mode == Mode::RollUp {
+            self.move_roll_up_window(self.row.max(self.roll_rows));
+        }
         if b1 & 0x10 != 0 {
-            // Indent form: columns in groups of four.
+            // Indent form: columns in groups of four, always white.
             self.col = (((b1 & 0x0E) >> 1) as usize) * 4;
+            self.color = None;
         } else {
             // Style form: the second byte selects the colour.
             self.col = 0;
@@ -588,9 +628,28 @@ impl Cea608 {
         }
     }
 
+    // the captions on screen move with the base row
+    fn move_roll_up_window(&mut self, base_row: usize) {
+        if base_row != self.base_row {
+            self.snapshot(self.cur_pts);
+            let shown = core::mem::replace(&mut self.disp, Screen::new());
+            let height = self.roll_rows.min(self.base_row).min(base_row);
+            let from = self.base_row - height..self.base_row;
+            let to = base_row - height..base_row;
+            self.disp.rows[to.clone()].copy_from_slice(&shown.rows[from.clone()]);
+            self.disp.row_colors[to].copy_from_slice(&shown.row_colors[from]);
+            self.base_row = base_row;
+            self.restart_shown(self.cur_pts);
+        }
+        self.row = base_row;
+    }
+
     /// A mid-row style code sets the colour and occupies one cell (a space).
     fn mid_row(&mut self, b1: u8) {
-        self.color = pac_color((b1 & 0x0E) >> 1);
+        let style = (b1 & 0x0E) >> 1;
+        if style != ITALICS {
+            self.color = pac_color(style);
+        }
         self.put_char(' ');
     }
 
@@ -600,12 +659,15 @@ impl Cea608 {
             0x20 => self.mode = Mode::PopOn, // RCL: resume caption loading
             0x21 => self.backspace(),        // BS
             0x25..=0x27 => {
-                // RU2/RU3/RU4: enter roll-up with a 2/3/4-row window at the base row.
-                self.mode = Mode::RollUp;
+                // RU2/RU3/RU4: enter roll-up with a 2/3/4-row window, or resize the one on screen.
+                if self.mode != Mode::RollUp || self.disp.is_empty() {
+                    self.mode = Mode::RollUp;
+                    self.base_row = ROWS;
+                    self.col = 0;
+                    self.color = None;
+                }
                 self.roll_rows = (b1 - 0x23) as usize;
-                self.base_row = ROWS;
-                self.row = ROWS;
-                self.col = 0;
+                self.move_roll_up_window(self.base_row.max(self.roll_rows));
             }
             0x29 => self.mode = Mode::PaintOn, // RDC: resume direct captioning
             0x2C => {
@@ -636,10 +698,10 @@ impl Cea608 {
             return;
         }
         self.snapshot(now);
-        for r in 1..ROWS {
-            self.disp.rows[r - 1] = self.disp.rows[r];
-        }
+        self.disp.rows.copy_within(1.., 0);
         self.disp.rows[ROWS - 1] = [' '; COLS];
+        self.disp.row_colors.copy_within(1.., 0);
+        self.disp.row_colors[ROWS - 1] = None;
         // CEA-608 roll-up erases a row once it scrolls above the 2, 3 or 4 row window
         let rows_above_window = self.base_row.saturating_sub(self.roll_rows);
         for row in &mut self.disp.rows[..rows_above_window] {
@@ -677,14 +739,18 @@ impl Cea608 {
     fn put_char(&mut self, c: char) {
         let r = self.row.clamp(1, ROWS) - 1;
         let col = self.col.min(COLS - 1);
-        match self.mode {
-            Mode::PopOn => self.back.rows[r][col] = c,
+        let screen = match self.mode {
+            Mode::PopOn => &mut self.back,
             _ => {
                 if self.disp_start.is_none() {
                     self.disp_start = Some(self.cur_pts);
                 }
-                self.disp.rows[r][col] = c;
+                &mut self.disp
             }
+        };
+        screen.rows[r][col] = c;
+        if c != ' ' {
+            screen.row_colors[r] = self.color;
         }
         self.col = (self.col + 1).min(COLS);
     }
@@ -700,7 +766,7 @@ impl Cea608 {
             start_ns: start,
             end_ns,
             text: self.disp.text(),
-            settings: self.disp.settings(self.color),
+            settings: self.disp.settings(),
         });
     }
 }
@@ -724,6 +790,9 @@ fn pac_row(b0: u8, b1: u8) -> Option<u8> {
     let second = if b1 & 0x20 != 0 { 1 } else { 0 };
     Some(base + second)
 }
+
+// the CEA-608 style index after the seven colours
+const ITALICS: u8 = 7;
 
 /// Map a CEA-608 colour index (PAC / mid-row style bits) to an opaque RGBA, or
 /// `None` for white / italics (no override; the overlay uses its default).
