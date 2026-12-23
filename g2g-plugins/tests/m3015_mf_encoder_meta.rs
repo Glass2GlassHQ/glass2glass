@@ -15,8 +15,8 @@ use g2g_core::{
     G2gError, Graph, Interlace, OutputSink, PipelineClock, PipelinePacket, PixelAspect, Rate,
     RawVideoFormat, VideoCodec,
 };
-use g2g_plugins::ccinsert::CcInsert;
 use g2g_plugins::cea::{extract_cc_data, CcTriple};
+use g2g_plugins::codecccinserter::{H264CcInserter, H265CcInserter};
 use g2g_plugins::mfencode::MfEncode;
 
 const WIDTH: u32 = 1920;
@@ -138,11 +138,15 @@ async fn check_encoder(new_encoder: fn() -> MfEncode) {
     let mut graph: Graph<GraphNode> = Graph::new();
     let source = graph.add_source(GraphNode::source(DescribedPictures));
     let encode = graph.add_transform(GraphNode::element(new_encoder()));
-    let insert = graph.add_muxer(GraphNode::muxer(CcInsert::from_meta()), 1);
+    let inserter = match codec {
+        VideoCodec::H265 => GraphNode::element(H265CcInserter::new()),
+        _ => GraphNode::element(H264CcInserter::new()),
+    };
+    let insert = graph.add_transform(inserter);
     let sink = graph.add_sink(GraphNode::element(encoded.clone()));
     graph.link(source, encode).unwrap();
-    graph.link(encode, insert.input(0)).unwrap();
-    graph.link(insert.output(), sink).unwrap();
+    graph.link(encode, insert).unwrap();
+    graph.link(insert, sink).unwrap();
     run_graph(graph, &NullClock, 4)
         .await
         .expect("the graph runs");
