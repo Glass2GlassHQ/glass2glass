@@ -6,11 +6,25 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3230: `vulkanvideodec` refuses 10-bit and 4:4:4 H.264.
+- M3229: `d3d12h264dec` keeps pictures in order when a stream jumps back to an H.264 recovery point.
+- M3228: the `vulkanvideodec` tests pass on RADV.
 - M3227: `avmux_au` and `wavenc` refuse new caps after the header.
 - M3226: the `playbin` target latency test plays its lines side by side.
 - M3225: `gapless_playbin` and encrypted HLS and DASH streams plug the demuxer and decoder of the stream inside.
 - M3224: `mp4src` plays the part of the file its edit list presents.
 - M3223: `vulkanvideodec` keeps pictures in order when a stream jumps back to an H.265 CRA picture or an H.264 recovery point.
+- M3222: `mfh264dec` and `mfh265dec` send a gap behind the pictures they hold.
+- M3221: audio encoders and filters end their stream ahead of a gap.
+- M3220: video decoders send a gap behind the pictures they hold.
+- M3219: `vpxenc` codes the pictures it holds at new caps, loops, gaps and splices.
+- M3218: video encoders start with a keyframe after a seek or a new segment.
+- M3217: `ivtc` and `deinterlace` send the pictures they hold ahead of a gap or new caps.
+- M3216: captions and overlays from before a loop or a seek no longer show after it.
+- M3215: `concat` no longer sends the flush of an input that waits for its turn.
+- M3214: `streammux` sends the last batch ahead of a loop or a caps change.
+- M3213: `compositor` overlays keep moving when the video loops, and are drawn at the size they came in.
+- M3212: mixers, compositors and `streammux` send one flush on after a seek.
 - M3211: `avimux` with one input and `aiffmux` refuse new caps after the first frame.
 - M3210: `speed` keeps its timestamps when a segment only lowers its start.
 - M3209: audio parsers, caption extractors and `ffmpegdec` send what they hold ahead of a gap.
