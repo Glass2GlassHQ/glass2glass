@@ -27,6 +27,10 @@
 //! `keyframe: false`), so the check applies only to a secondary whose negotiated
 //! caps are compressed video, where cutting mid-GOP really is undecodable.
 //!
+//! A flush of the main stream ends its open span, and the recording goes on at the
+//! next keyframe where the recorded time had got to. A seek flushes every stream,
+//! each at its own place, so a secondary counts its flushes against the main's.
+//!
 //! Each stream is its own arm, and a secondary parks until the main advances, so
 //! every branch needs enough link capacity to hold the frames in flight, the same
 //! reason gst asks for a `queue` per pad.
@@ -35,31 +39,35 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::linkedstreams::{NamedGroups, SharedState};
+use crate::linkedstreams::{
+    FlushPair, FollowingFrame, LinkedStream, NamedGroups, SharedState, Step,
+};
 
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
     g2g_error, AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment,
 };
 
 /// The stop timestamp of the span the group is still recording into.
 const SPAN_OPEN: u64 = u64::MAX;
 
 /// Where the group is in the keyframe handshake, gst's `RecordingState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum RecordState {
+    #[default]
     Stopped,
     Starting,
     Recording,
     Stopping,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct GroupState {
     record: bool,
     state: RecordState,
@@ -70,7 +78,19 @@ struct GroupState {
     /// The keyframe-aligned `[start, stop)` spans the main stream decided, in
     /// order. The last is [`SPAN_OPEN`] while recording.
     spans: Vec<(u64, u64)>,
+    /// The recorded time of all spans before the main stream's last flush.
+    recorded_before_flush_ns: u64,
+    /// Where the output segment starts, once a span opened after the last flush.
+    output_start_ns: Option<u64>,
     main_claimed: bool,
+    secondaries: BTreeMap<u64, FlushPair>,
+    next_secondary: u64,
+}
+
+#[derive(Debug, PartialEq)]
+struct RecordedPlace {
+    pts_ns: u64,
+    segment: Segment,
 }
 
 /// The shared record decision one or more [`ToggleRecord`] elements act on.
@@ -105,14 +125,7 @@ impl RecordGroup {
 
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            shared: SharedState::new(GroupState {
-                record: false,
-                state: RecordState::Stopped,
-                main_position_ns: 0,
-                main_ended: false,
-                spans: Vec::new(),
-                main_claimed: false,
-            }),
+            shared: SharedState::new(GroupState::default()),
         })
     }
 
@@ -134,12 +147,6 @@ impl RecordGroup {
         )
     }
 
-    /// The recorded spans as `[start, stop)` timestamps, the last stop
-    /// [`SPAN_OPEN`] while recording.
-    fn spans(&self) -> Vec<(u64, u64)> {
-        self.shared.lock().spans.clone()
-    }
-
     fn claim_main(&self) -> Result<(), PropError> {
         let mut state = self.shared.lock();
         if state.main_claimed {
@@ -153,30 +160,51 @@ impl RecordGroup {
         self.shared.lock().main_claimed = false;
     }
 
-    /// Run the main stream's state machine over one frame. `Some(output_pts)`
-    /// forwards it, `None` drops it.
-    fn main_frame(&self, pts_ns: u64, end_ns: u64, keyframe: bool) -> Option<u64> {
-        self.shared
-            .update(|state| state.main_frame(pts_ns, end_ns, keyframe))
+    fn add_secondary(&self) -> u64 {
+        let mut state = self.shared.lock();
+        let secondary = state.next_secondary;
+        state.next_secondary += 1;
+        state.secondaries.insert(secondary, FlushPair::default());
+        secondary
     }
 
-    /// The main stream will not advance again, so an open span ends where it
-    /// stopped and every parked secondary can decide.
-    fn main_ended(&self) {
-        self.shared.update(GroupState::main_ended);
+    fn remove_secondary(&self, secondary: u64) {
+        self.shared.lock().secondaries.remove(&secondary);
     }
 
-    /// Park until the main stream has passed `end_ns`, so a secondary frame
-    /// ending there can be decided.
-    async fn await_main(&self, end_ns: u64) {
+    /// Park until the main stream has passed `end_ns`, then decide the secondary
+    /// frame that ends there. `None` drops it.
+    async fn secondary_frame(
+        &self,
+        secondary: u64,
+        pts_ns: u64,
+        end_ns: u64,
+        upstream: &Segment,
+    ) -> Option<RecordedPlace> {
+        self.shared.update(|state| {
+            state.flushes_of(secondary).arrive(LinkedStream::Following);
+        });
         self.shared
-            .wait_for(|state| state.decidable(end_ns).then_some(()))
-            .await;
+            .wait_for_step(
+                |state| state.flushes_of(secondary),
+                |state| state.secondary_step(secondary, pts_ns, end_ns, upstream),
+            )
+            .await
     }
 }
 
 impl GroupState {
-    fn main_frame(&mut self, pts_ns: u64, end_ns: u64, keyframe: bool) -> Option<u64> {
+    /// Run the main stream's state machine over one frame. `None` drops it.
+    fn main_frame(
+        &mut self,
+        pts_ns: u64,
+        end_ns: u64,
+        keyframe: bool,
+        upstream: &Segment,
+    ) -> Option<RecordedPlace> {
+        for flushes in self.secondaries.values_mut() {
+            flushes.arrive(LinkedStream::Deciding);
+        }
         match (self.state, self.record) {
             (RecordState::Stopped, true) => self.state = RecordState::Starting,
             (RecordState::Recording, false) => self.state = RecordState::Stopping,
@@ -187,6 +215,13 @@ impl GroupState {
             RecordState::Starting => {
                 // Recording can only begin on an independently decodable frame.
                 if keyframe {
+                    if self.output_start_ns.is_none() {
+                        let before_segment_ns = upstream.start.saturating_sub(pts_ns);
+                        self.output_start_ns = Some(
+                            self.recorded_before_flush_ns
+                                .saturating_add(before_segment_ns),
+                        );
+                    }
                     self.spans.push((pts_ns, SPAN_OPEN));
                     self.state = RecordState::Recording;
                     true
@@ -210,13 +245,32 @@ impl GroupState {
             }
         };
         self.main_position_ns = self.main_position_ns.max(end_ns);
-        forward
-            .then(|| recorded_before(&self.spans, pts_ns))
-            .flatten()
+        forward.then(|| self.place(pts_ns, upstream)).flatten()
     }
 
+    /// The main stream will not advance again, so an open span ends where it
+    /// stopped and every parked secondary can decide.
     fn main_ended(&mut self) {
         self.main_ended = true;
+        self.close_open_span();
+    }
+
+    fn main_flushed(&mut self) {
+        self.close_open_span();
+        for (start_ns, stop_ns) in self.spans.drain(..) {
+            self.recorded_before_flush_ns = self
+                .recorded_before_flush_ns
+                .saturating_add(stop_ns - start_ns);
+        }
+        self.output_start_ns = None;
+        self.main_position_ns = 0;
+        self.main_ended = false;
+        for flushes in self.secondaries.values_mut() {
+            flushes.flush(LinkedStream::Deciding);
+        }
+    }
+
+    fn close_open_span(&mut self) {
         let position = self.main_position_ns;
         if let Some(span) = self.spans.last_mut() {
             if span.1 == SPAN_OPEN {
@@ -226,26 +280,59 @@ impl GroupState {
         self.state = RecordState::Stopped;
     }
 
-    fn decidable(&self, end_ns: u64) -> bool {
-        self.main_ended || self.main_position_ns >= end_ns
+    fn flushes_of(&mut self, secondary: u64) -> &mut FlushPair {
+        self.secondaries
+            .get_mut(&secondary)
+            .expect("a configured secondary is in its group")
     }
-}
 
-/// The output timestamp of a frame at `pts_ns`, which is the recorded time before
-/// it, or `None` when no span covers it. Every member derives its timeline from
-/// this one function, so the streams stay aligned across a pause.
-fn recorded_before(spans: &[(u64, u64)], pts_ns: u64) -> Option<u64> {
-    let mut before = 0u64;
-    for &(start, stop) in spans {
-        if pts_ns < start {
-            return None;
-        }
-        if pts_ns < stop {
-            return Some(before.saturating_add(pts_ns - start));
-        }
-        before = before.saturating_add(stop - start);
+    fn secondary_step(
+        &mut self,
+        secondary: u64,
+        pts_ns: u64,
+        end_ns: u64,
+        upstream: &Segment,
+    ) -> Option<Step<Option<RecordedPlace>>> {
+        let covered = self.main_position_ns >= end_ns;
+        let main_ended = self.main_ended;
+        let step = self
+            .flushes_of(secondary)
+            .following_step(covered, main_ended)?;
+        Some(step.map(|frame| match frame {
+            FollowingFrame::Decidable => self.place(pts_ns, upstream),
+            FollowingFrame::FromBeforeTheFlush => None,
+        }))
     }
-    None
+
+    /// Where a frame at `pts_ns` lands in the output: at the recorded time before
+    /// it, or `None` when no span covers it. Every member derives its timeline
+    /// from this one function, so the streams stay aligned across a pause.
+    fn place(&self, pts_ns: u64, upstream: &Segment) -> Option<RecordedPlace> {
+        let mut before_ns = self.recorded_before_flush_ns;
+        for &(start_ns, stop_ns) in &self.spans {
+            if pts_ns < start_ns {
+                return None;
+            }
+            if pts_ns < stop_ns {
+                let recorded_at =
+                    |at_ns: u64| before_ns.saturating_add(at_ns.saturating_sub(start_ns));
+                let output_start_ns = self.output_start_ns?;
+                return Some(RecordedPlace {
+                    pts_ns: recorded_at(pts_ns),
+                    segment: Segment {
+                        base: 0,
+                        start: output_start_ns,
+                        stop: upstream.stop.map(recorded_at),
+                        time: i64::try_from(output_start_ns).unwrap_or(i64::MAX),
+                        position: output_start_ns,
+                        ..*upstream
+                    },
+                });
+            }
+            before_ns = before_ns.saturating_add(stop_ns - start_ns);
+        }
+        None
+    }
 }
 
 static RECORD_GROUPS: NamedGroups<RecordGroup> = NamedGroups::new();
@@ -266,7 +353,12 @@ pub struct ToggleRecord {
     main: bool,
     /// Whether this element holds its group's single main slot.
     claimed_main: bool,
+    /// The slot of a configured secondary in its group.
+    secondary: Option<u64>,
     is_live: bool,
+    upstream_segment: Segment,
+    /// The segment written since the last flush, when timestamps are rewritten.
+    output_segment: Option<Segment>,
     /// Whether every frame on this stream begins its own decodable unit, which
     /// only compressed video does not. A recording may start or stop anywhere on
     /// such a stream, and a secondary needs no keyframe flags at all.
@@ -299,7 +391,10 @@ impl ToggleRecord {
             group_name,
             main,
             claimed_main: false,
+            secondary: None,
             is_live: false,
+            upstream_segment: Segment::new(),
+            output_segment: None,
             all_keyframes: false,
             forwarded: 0,
             configured: false,
@@ -343,6 +438,18 @@ impl ToggleRecord {
             self.claimed_main = false;
         }
     }
+
+    fn join_as_secondary(&mut self) {
+        if self.configured && !self.main && self.secondary.is_none() {
+            self.secondary = Some(self.group.add_secondary());
+        }
+    }
+
+    fn leave_as_secondary(&mut self) {
+        if let Some(secondary) = self.secondary.take() {
+            self.group.remove_secondary(secondary);
+        }
+    }
 }
 
 impl Default for ToggleRecord {
@@ -356,6 +463,7 @@ impl Default for ToggleRecord {
 impl Drop for ToggleRecord {
     fn drop(&mut self) {
         self.drop_main_slot();
+        self.leave_as_secondary();
     }
 }
 
@@ -402,6 +510,7 @@ impl AsyncElement for ToggleRecord {
         // `keyframe`.
         self.all_keyframes = !matches!(absolute_caps, Caps::CompressedVideo { .. });
         self.configured = true;
+        self.join_as_secondary();
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -436,21 +545,32 @@ impl AsyncElement for ToggleRecord {
                         return Err(G2gError::CapsMismatch);
                     }
                     let end_ns = pts_ns.saturating_add(frame.timing.duration_ns);
-                    let out_pts = if self.main {
-                        self.group.main_frame(pts_ns, end_ns, keyframe)
-                    } else {
-                        self.group.await_main(end_ns).await;
-                        recorded_before(&self.group.spans(), pts_ns)
+                    let upstream = &self.upstream_segment;
+                    let place = match self.secondary {
+                        Some(secondary) => {
+                            self.group
+                                .secondary_frame(secondary, pts_ns, end_ns, upstream)
+                                .await
+                        }
+                        None => self
+                            .group
+                            .shared
+                            .update(|state| state.main_frame(pts_ns, end_ns, keyframe, upstream)),
                     };
-                    let Some(out_pts) = out_pts else {
+                    let Some(place) = place else {
                         return Ok(());
                     };
                     if !self.is_live {
-                        // The gaps are eaten, so both timestamps move back by
-                        // however much never made it into a recording.
-                        let eaten = pts_ns - out_pts;
-                        frame.timing.pts_ns = out_pts;
-                        frame.timing.map_dts(|dts_ns| dts_ns.saturating_sub(eaten));
+                        if self.output_segment != Some(place.segment) {
+                            self.output_segment = Some(place.segment);
+                            out.push(PipelinePacket::Segment(place.segment)).await?;
+                        }
+                        // The gaps are eaten, so both timestamps move by the
+                        // same amount.
+                        let shift =
+                            |ns: u64| ns.saturating_add(place.pts_ns).saturating_sub(pts_ns);
+                        frame.timing.pts_ns = place.pts_ns;
+                        frame.timing.map_dts(shift);
                     }
                     self.forwarded += 1;
                     out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -460,7 +580,25 @@ impl AsyncElement for ToggleRecord {
                 // still parked stops waiting.
                 PipelinePacket::Eos => {
                     if self.main {
-                        self.group.main_ended();
+                        self.group.shared.update(GroupState::main_ended);
+                    }
+                }
+                PipelinePacket::Flush => {
+                    self.group.shared.update(|state| match self.secondary {
+                        Some(secondary) => {
+                            state.flushes_of(secondary).flush(LinkedStream::Following);
+                        }
+                        None => state.main_flushed(),
+                    });
+                    self.upstream_segment = Segment::new();
+                    self.output_segment = None;
+                    out.push(PipelinePacket::Flush).await?;
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.upstream_segment = segment;
+                    // rewritten timestamps need a segment of their own, which goes out with the next frame
+                    if self.is_live {
+                        out.push(PipelinePacket::Segment(segment)).await?;
                     }
                 }
                 other => {
@@ -501,6 +639,7 @@ impl AsyncElement for ToggleRecord {
                 }
                 let held_main = self.claimed_main;
                 self.drop_main_slot();
+                self.leave_as_secondary();
                 self.group = if name.is_empty() {
                     RecordGroup::new()
                 } else {
@@ -510,14 +649,17 @@ impl AsyncElement for ToggleRecord {
                 if held_main {
                     self.take_main_slot()?;
                 }
+                self.join_as_secondary();
                 Ok(())
             }
             "main" => {
                 self.main = value.as_bool().ok_or(PropError::Type)?;
                 if self.main {
+                    self.leave_as_secondary();
                     self.take_main_slot()?;
                 } else {
                     self.drop_main_slot();
+                    self.join_as_secondary();
                 }
                 Ok(())
             }
@@ -831,12 +973,12 @@ mod tests {
 
         // The main stream has not produced anything, so the secondary's first
         // frame is undecidable and it must wait.
-        assert!(!group.shared.lock().decidable(FRAME_NS));
+        assert!(group.shared.lock().main_position_ns < FRAME_NS);
 
         group.set_record(true);
         main.process(frame(0, true), &mut main_out).await.unwrap();
         assert!(
-            group.shared.lock().decidable(FRAME_NS),
+            group.shared.lock().main_position_ns >= FRAME_NS,
             "the main stream covers frame 0"
         );
 

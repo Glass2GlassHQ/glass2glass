@@ -1695,6 +1695,17 @@ With `is-live=false` every member subtracts the same quantity, the recorded time
 before its own timestamp, so the not-recording gaps vanish and the streams stay
 aligned across a pause. `is-live=true` passes timestamps through.
 
+A flush of the main stream closes its open span. If `record` is still set, the next
+keyframe opens a new one, and the output goes on at the recorded time so far, as
+gst's does after a flush while stopped. Each secondary counts its flushes against the
+main stream's with the `FlushPair` that `avwait` uses, so a secondary frame from
+before a seek is dropped and one from after it waits for the main stream's flush.
+
+Rewritten timestamps get their own segment, sent ahead of the first recorded frame.
+It starts at the recorded time so far with base 0, plus the part of the first span
+that lies before the input segment, and it has the input segment's stop. With
+`is-live=true` the input's segments pass unchanged.
+
 Two departures from GStreamer. GStreamer blocks a non-live upstream while paused
 where g2g drops, because a g2g source keeps producing. And GStreamer rejects any
 delta frame on a secondary pad where g2g rejects one only when that pad's caps

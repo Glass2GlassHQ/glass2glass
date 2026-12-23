@@ -19,7 +19,9 @@ use g2g_core::{
 };
 
 use crate::audioconvert::RAW_AUDIO_FORMATS;
-use crate::linkedstreams::{NamedGroups, SharedState};
+use crate::linkedstreams::{
+    FlushPair, FollowingFrame, LinkedStream, NamedGroups, SharedState, Step,
+};
 use crate::pcmclip::clip_pcm_frame;
 use crate::timeoverlay::format_timecode;
 
@@ -71,24 +73,8 @@ struct WaitState {
     has_audio: bool,
     first_audio_ns: Option<u64>,
     audio_ended: bool,
-    // seeks flush both streams, and the two flushes arrive at different times
-    video_flushes: u64,
-    audio_flushes: u64,
-    // counted above although no flush had arrived, so a late one is not counted again
-    assumed_video_flushes: u64,
-    assumed_audio_flushes: u64,
-    // of the stream with fewer flushes, since the other one flushed
-    frames_since_other_flushed: u32,
-}
-
-// links hold a few frames each, unless a `queue max-size-buffers` is set to more
-const MOST_FRAMES_BEFORE_OWN_FLUSH: u32 = 64;
-
-#[derive(Debug)]
-enum Step<T> {
-    Go(T),
-    // the other stream has ended, and only a flush can continue it
-    OtherEnded,
+    // the video decides and the audio follows
+    flushes: FlushPair,
 }
 
 fn count_order(timecode: &TimecodeMeta) -> (u8, u8, u8, u16) {
@@ -220,14 +206,8 @@ impl WaitState {
         self.passed.clear();
         self.video_known_to_ns = None;
         self.video_ended = false;
-        self.assumed_audio_flushes = 0;
-        if self.assumed_video_flushes > 0 {
-            self.assumed_video_flushes -= 1;
-        } else {
-            self.video_flushes += 1;
-        }
-        self.frames_since_other_flushed = 0;
-        if self.audio_flushes < self.video_flushes {
+        self.flushes.flush(LinkedStream::Deciding);
+        if self.flushes.awaits_flush_of(LinkedStream::Following) {
             self.first_audio_ns = None;
         }
         change
@@ -236,40 +216,13 @@ impl WaitState {
     fn flush_audio(&mut self) {
         self.first_audio_ns = None;
         self.audio_ended = false;
-        self.assumed_video_flushes = 0;
-        if self.assumed_audio_flushes > 0 {
-            self.assumed_audio_flushes -= 1;
-        } else {
-            self.audio_flushes += 1;
-        }
-        self.frames_since_other_flushed = 0;
-    }
-
-    fn take_flush_as_one_sided(&mut self) {
-        let flushes = self.video_flushes.max(self.audio_flushes);
-        self.assumed_video_flushes += flushes - self.video_flushes;
-        self.assumed_audio_flushes += flushes - self.audio_flushes;
-        self.video_flushes = flushes;
-        self.audio_flushes = flushes;
-        self.frames_since_other_flushed = 0;
-    }
-
-    fn other_was_not_flushed(&self) -> bool {
-        self.frames_since_other_flushed > MOST_FRAMES_BEFORE_OWN_FLUSH
-    }
-
-    fn arrive_video(&mut self) {
-        if self.video_flushes < self.audio_flushes {
-            self.frames_since_other_flushed += 1;
-        }
+        self.flushes.flush(LinkedStream::Following);
     }
 
     fn arrive_audio(&mut self, start_ns: u64) {
-        let before_own_flush = self.audio_flushes < self.video_flushes;
-        if before_own_flush {
-            self.frames_since_other_flushed += 1;
-        }
-        if !before_own_flush || self.other_was_not_flushed() {
+        self.flushes.arrive(LinkedStream::Following);
+        let before_own_flush = self.flushes.awaits_flush_of(LinkedStream::Following);
+        if !before_own_flush || self.flushes.other_was_not_flushed() {
             self.first_audio_ns.get_or_insert(start_ns);
         }
     }
@@ -279,36 +232,25 @@ impl WaitState {
         let waits = self.settings.mode == AvWaitMode::VideoFirst
             && self.has_audio
             && self.first_audio_ns.is_none()
-            && self.video_flushes >= self.audio_flushes;
-        match (waits, self.audio_ended) {
-            (false, _) => Some(Step::Go(())),
-            (true, true) if self.video_flushes == self.audio_flushes => Some(Step::Go(())),
-            (true, true) => Some(Step::OtherEnded),
-            (true, false) => None,
+            && !self.flushes.awaits_flush_of(LinkedStream::Deciding);
+        if !waits {
+            return Some(Step::Go(()));
         }
+        let awaits_audio_flush = self.flushes.awaits_flush_of(LinkedStream::Following);
+        self.audio_ended.then_some(match awaits_audio_flush {
+            true => Step::OtherEnded,
+            false => Step::Go(()),
+        })
     }
 
     // the spans that decide an audio buffer, none for one from before a seek, `None` while it has to wait
     fn audio_step(&mut self, end_ns: u64) -> Option<Step<Vec<PassedSpan>>> {
-        if self.audio_flushes > self.video_flushes {
-            if self.video_ended {
-                return Some(Step::OtherEnded);
-            }
-            if !self.other_was_not_flushed() {
-                return None;
-            }
-            self.take_flush_as_one_sided();
-        }
         let covered = self.video_known_to_ns.is_some_and(|known| known >= end_ns);
-        if self.audio_flushes < self.video_flushes {
-            if !covered {
-                return Some(Step::Go(Vec::new()));
-            }
-            if self.other_was_not_flushed() {
-                self.take_flush_as_one_sided();
-            }
-        }
-        (covered || self.video_ended).then(|| Step::Go(self.passed.clone()))
+        let step = self.flushes.following_step(covered, self.video_ended)?;
+        Some(step.map(|frame| match frame {
+            FollowingFrame::Decidable => self.passed.clone(),
+            FollowingFrame::FromBeforeTheFlush => Vec::new(),
+        }))
     }
 }
 
@@ -335,20 +277,6 @@ impl WaitGroup {
 
     pub fn set_recording(&self, recording: bool) {
         self.shared.lock().settings.recording = recording;
-    }
-
-    async fn wait_for_step<T>(&self, mut step: impl FnMut(&mut WaitState) -> Option<Step<T>>) -> T {
-        let mut yields = 0;
-        loop {
-            match self.shared.wait_for(&mut step).await {
-                Step::Go(decision) => return decision,
-                Step::OtherEnded if yields < MOST_FRAMES_BEFORE_OWN_FLUSH => {
-                    yields += 1;
-                    tokio::task::yield_now().await;
-                }
-                Step::OtherEnded => self.shared.update(WaitState::take_flush_as_one_sided),
-            }
-        }
     }
 }
 
@@ -427,13 +355,17 @@ impl AvWait {
     }
 
     async fn gate_video(&mut self, frame: Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        self.group.shared.update(WaitState::arrive_video);
+        self.group
+            .shared
+            .update(|state| state.flushes.arrive(LinkedStream::Deciding));
         let Some(start_ns) = self.segment.to_running_time(frame.timing.pts_ns) else {
             return Ok(());
         };
         let timecode = frame.meta.get::<TimecodeMeta>().copied();
         let shared = &self.group.shared;
-        self.group.wait_for_step(|state| state.video_step()).await;
+        shared
+            .wait_for_step(|state| &mut state.flushes, |state| state.video_step())
+            .await;
         let duration_ns = frame.timing.duration_ns;
         let (change, passing, waits_for_timecode) = shared.update(|state| {
             let change = state.take_video(start_ns, duration_ns, timecode);
@@ -477,7 +409,8 @@ impl AvWait {
             .update(|state| state.arrive_audio(start_ns));
         let passed = self
             .group
-            .wait_for_step(|state| state.audio_step(end_ns))
+            .shared
+            .wait_for_step(|state| &mut state.flushes, |state| state.audio_step(end_ns))
             .await;
         let overlapping: Vec<PassedSpan> = passed
             .into_iter()
