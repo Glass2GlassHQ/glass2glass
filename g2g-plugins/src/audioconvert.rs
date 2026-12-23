@@ -69,10 +69,12 @@ pub struct AudioConvert {
     target_format: Option<AudioFormat>,
     /// Target channel count, or `None` for caps-driven.
     target_channels: Option<u8>,
-    /// Output format/channels resolved from the negotiated output caps (a
-    /// downstream capsfilter), set by `configure_output`. Used when the matching
-    /// target is caps-driven; `None` until then.
-    resolved: Option<(AudioFormat, u8)>,
+    /// Output format resolved from the negotiated output caps (a downstream
+    /// capsfilter), set by `configure_output`. Used when the format target is
+    /// caps-driven; `None` until then.
+    resolved_format: Option<AudioFormat>,
+    // `None` where the negotiated output has the input's count: both can be the placeholder for an unknown one
+    remixed_channels: Option<u8>,
     /// Input format/channels/rate of the configured stream, updated by a
     /// mid-stream `CapsChanged`.
     input: Option<(AudioFormat, u8, u32)>,
@@ -110,7 +112,8 @@ impl AudioConvert {
         Self {
             target_format: None,
             target_channels: None,
-            resolved: None,
+            resolved_format: None,
+            remixed_channels: None,
             input: None,
             input_layout: ChannelLayout::UNSPECIFIED,
             output_layout: ChannelLayout::UNSPECIFIED,
@@ -129,15 +132,15 @@ impl AudioConvert {
     /// format (auto), else the input format (passthrough).
     fn out_format(&self, in_format: AudioFormat) -> AudioFormat {
         self.target_format
-            .or(self.resolved.map(|(f, _)| f))
+            .or(self.resolved_format)
             .unwrap_or(in_format)
     }
 
     /// Effective output channel count: the property when set, else the
-    /// caps-resolved count (auto), else the input count (passthrough).
+    /// negotiated remix (auto), else the input count (passthrough).
     fn out_channels(&self, in_channels: u8) -> u8 {
         self.target_channels
-            .or(self.resolved.map(|(_, c)| c))
+            .or(self.remixed_channels)
             .unwrap_or(in_channels)
     }
 
@@ -155,7 +158,7 @@ impl AudioConvert {
     /// the target count's conventional layout, which is what an unspecified
     /// layout already means.
     fn out_layout(&self, in_channels: u8, out_channels: u8) -> ChannelLayout {
-        if !self.output_layout.is_unspecified() {
+        if self.output_layout.channels() == out_channels {
             return self.output_layout;
         }
         if in_channels == out_channels {
@@ -369,7 +372,9 @@ impl AsyncElement for AudioConvert {
         if !pcm_formats().contains(format) || *channels == ANY_CHANNELS {
             return Err(G2gError::CapsMismatch);
         }
-        self.resolved = Some((*format, *channels));
+        let (_, input_channels, _) = self.input.ok_or(G2gError::NotConfigured)?;
+        self.resolved_format = Some(*format);
+        self.remixed_channels = Some(*channels).filter(|count| *count != input_channels);
         self.output_layout = *channel_layout;
         Ok(())
     }
