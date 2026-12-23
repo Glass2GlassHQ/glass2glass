@@ -151,6 +151,29 @@ mod tests {
         }
 
         #[test]
+        fn each_picture_has_the_duration_and_keyframe_flag_of_its_unit() {
+            let mut units = encode("pred-struct=2");
+            for packet in &mut units {
+                if let PipelinePacket::DataFrame(unit) = packet {
+                    unit.timing.duration_ns = unit.timing.pts_ns + 1;
+                }
+            }
+            let timings = |packets: &[PipelinePacket]| {
+                let timing = |packet: &PipelinePacket| match packet {
+                    PipelinePacket::DataFrame(Frame { timing, .. }) => {
+                        Some((timing.pts_ns, timing.duration_ns, timing.keyframe))
+                    }
+                    _ => None,
+                };
+                packets.iter().filter_map(timing).collect::<Vec<_>>()
+            };
+            let mut expected = timings(&units);
+            expected.sort_unstable();
+            assert!(expected.iter().any(|(.., keyframe)| !keyframe));
+            assert_eq!(timings(&decode(units)), expected);
+        }
+
+        #[test]
         fn a_flush_drops_the_pictures_from_before_it() {
             let restarted = encode("pred-struct=2");
             let last_unit = pts(&restarted).len() / 2;

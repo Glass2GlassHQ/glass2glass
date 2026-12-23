@@ -480,6 +480,9 @@ packet's units are spread between the previous packet's pts and its earliest one
 dav2d outputs its last pictures only after an explicit end of stream, where dav1d
 needs none.
 
+Frame threads and reordering put several units ahead of a picture, so its keyframe flag
+and duration are looked up by the pts of the unit it was decoded from.
+
 `dav2ddec` output is byte-identical to libavm's `avmdec` on ten `svtav2enc`
 streams of 90 pictures: all six formats, the default settings, a bitrate target,
 low delay and open-loop keyframes.

@@ -31,6 +31,7 @@ macro_rules! dav1d_api_decoder {
 
         use crate::decoderinputs::DecoderInputs;
         use crate::inputstamp::InputStamp;
+        use crate::ptsmap::PendingByPts;
         use g2g_core::frame::{Frame, FrameTiming};
         use g2g_core::memory::SystemSlice;
         use g2g_core::{
@@ -108,9 +109,9 @@ macro_rules! dav1d_api_decoder {
             emitted_caps: Option<Caps>,
             sequence: u64,
             configured: bool,
-            /// Timing of the newest input unit, whose fields other than pts the
-            /// EOS drain's pictures take.
-            last_timing: FrameTiming,
+            unit_timings: PendingByPts<FrameTiming>,
+            // one unit can decode to several pictures
+            last_decoded_unit: FrameTiming,
             input_stamps: DecoderInputs,
         }
 
@@ -141,7 +142,8 @@ macro_rules! dav1d_api_decoder {
                     emitted_caps: None,
                     sequence: 0,
                     configured: false,
-                    last_timing: FrameTiming::default(),
+                    unit_timings: PendingByPts::default(),
+                    last_decoded_unit: FrameTiming::default(),
                     input_stamps: DecoderInputs::default(),
                 }
             }
@@ -229,17 +231,19 @@ macro_rules! dav1d_api_decoder {
                 }
             }
 
-            /// Push `frames` as caps-checked output, each at its own pts with the
-            /// other fields of `timing`, the shared tail of the per-unit decode
+            /// Push `frames` as caps-checked output, each with the timing of the
+            /// unit it was decoded from, the shared tail of the per-unit decode
             /// and the EOS drain.
             async fn emit(
                 &mut self,
                 frames: DecodedFrames,
-                timing: FrameTiming,
                 out: &mut dyn OutputSink,
             ) -> Result<(), G2gError> {
                 for picture in frames {
                     let input = self.input_stamps.take(picture.pts_ns);
+                    if let Some(unit) = self.unit_timings.take(picture.pts_ns) {
+                        self.last_decoded_unit = unit;
+                    }
                     if !input.segment_presents(picture.pts_ns) {
                         g2g_core::g2g_log!(
                             g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
@@ -262,7 +266,7 @@ macro_rules! dav1d_api_decoder {
                             pts_ns: picture.pts_ns,
                             dts_ns: picture.pts_ns,
                             arrival_ns: input.arrival_ns,
-                            ..timing
+                            ..self.last_decoded_unit
                         },
                         sequence: self.sequence,
                         meta: input.meta,
@@ -414,6 +418,7 @@ macro_rules! dav1d_api_decoder {
                         PipelinePacket::DataFrame(frame) => {
                             let slice = frame.domain.require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                             self.input_stamps.insert(frame.timing.pts_ns, InputStamp::of(&frame));
+                            self.unit_timings.insert(frame.timing.pts_ns, frame.timing);
                             let decoder = self.decoder.as_mut().ok_or(G2gError::NotConfigured)?;
                             let unit = slice.to_vec();
                             let frames = Self::feed(
@@ -422,8 +427,7 @@ macro_rules! dav1d_api_decoder {
                                 frame.timing.pts_ns,
                                 self.input_colorimetry,
                             )?;
-                            self.last_timing = frame.timing;
-                            self.emit(frames, frame.timing, out).await?;
+                            self.emit(frames, out).await?;
                         }
                         // An upstream parser refines the colour description
                         // mid-stream, after configure saw the container's caps.
@@ -447,8 +451,7 @@ macro_rules! dav1d_api_decoder {
                                 signal_end_of_stream(decoder);
                                 let mut frames = DecodedFrames::new();
                                 Self::drain_ready(decoder, &mut frames, self.input_colorimetry)?;
-                                let timing = self.last_timing;
-                                self.emit(frames, timing, out).await?;
+                                self.emit(frames, out).await?;
                             }
                             self.input_stamps.send_all_segments(out).await?;
                             out.push(PipelinePacket::Eos).await?;
@@ -459,6 +462,7 @@ macro_rules! dav1d_api_decoder {
                                 // dav1d-rs keeps flushed pictures readable, and none of them may follow the Flush
                                 Self::drain_ready(decoder, &mut DecodedFrames::new(), self.input_colorimetry)?;
                             }
+                            self.unit_timings = PendingByPts::default();
                             self.input_stamps.flush(out).await?;
                         }
                         other => {
@@ -623,6 +627,47 @@ macro_rules! av1_decoder_tests {
                     decoded_pictures(&unflushed),
                     "after the Flush the decoder outputs the restarted stream and nothing held from before"
                 );
+            }
+
+            #[test]
+            fn each_picture_has_the_duration_and_keyframe_flag_of_its_unit() {
+                let demuxed = run(
+                    &mut IvfDemux::new(),
+                    &Caps::ByteStream { encoding: ByteStreamEncoding::Ivf },
+                    &[FLUSH_FIXTURE],
+                );
+                let coded = first_caps(&demuxed.packets).expect("the demuxer reports the stream");
+                let mut decoder = $ty::new();
+                decoder.configure_pipeline(&coded).unwrap();
+                let mut sink = CollectSink::default();
+                let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let timings = |packets: &[PipelinePacket]| -> Vec<(u64, u64, bool)> {
+                    packets
+                        .iter()
+                        .filter_map(|packet| match packet {
+                            PipelinePacket::DataFrame(Frame { timing, .. }) => {
+                                Some((timing.pts_ns, timing.duration_ns, timing.keyframe))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                };
+                let mut units = demuxed.packets;
+                let frames = units.iter_mut().filter_map(|packet| match packet {
+                    PipelinePacket::DataFrame(frame) => Some(frame),
+                    _ => None,
+                });
+                for (frame, index) in frames.zip(0u64..) {
+                    frame.timing.duration_ns = index + 1;
+                    frame.timing.keyframe = index == 0;
+                }
+                let expected = timings(&units);
+                for packet in units {
+                    runtime.block_on(decoder.process(packet, &mut sink)).unwrap();
+                }
+                runtime.block_on(decoder.process(PipelinePacket::Eos, &mut sink)).unwrap();
+                assert!(expected.len() > 1);
+                assert_eq!(timings(&sink.packets), expected);
             }
 
             #[test]
