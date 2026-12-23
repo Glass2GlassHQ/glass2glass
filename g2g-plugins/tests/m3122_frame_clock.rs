@@ -9,7 +9,8 @@ use g2g_core::time::ticks_to_ns;
 use g2g_core::{AsyncElement, AudioFormat, FrameTiming, PipelinePacket, Segment};
 use g2g_plugins::aacparse::AacParse;
 use g2g_plugins::ac3parse::Ac3Parse;
-use g2g_plugins::typefind::elementary_audio_caps;
+use g2g_plugins::amrparse::AmrParse;
+use g2g_plugins::typefind::{elementary_audio_caps, sniff_caps};
 
 mod adts_common;
 mod ffprobe;
@@ -121,4 +122,46 @@ async fn a_loop_back_to_zero_restarts_the_times_and_a_lowered_start_does_not() {
         assert_eq!(starts(&out)[..2], [first_pts_ns, first_pts_ns + frame_ns]);
         assert_eq!(starts(&out)[2..], second_starts);
     }
+}
+
+#[tokio::test]
+async fn amrparse_sends_its_last_frame_ahead_of_a_loop_and_restarts_the_times() {
+    const MAGIC: &[u8] = b"#!AMR\n";
+    const FRAMES: u64 = 11;
+    const FRAME_NS: u64 = 20_000_000;
+    let file = std::fs::read(fixture_path("amr_nb_440hz_11frames.amr")).unwrap();
+    let mut parser = AmrParse::new();
+    parser
+        .configure_pipeline(&sniff_caps(&file).unwrap())
+        .unwrap();
+    let mut out = CollectSink::default();
+    let looped = Segment {
+        base: TEN_SECONDS_NS,
+        ..Segment::new()
+    };
+    for packet in [
+        PipelinePacket::Segment(Segment::new()),
+        timed(&file, TEN_SECONDS_NS),
+        PipelinePacket::Segment(looped),
+        timed(&file[MAGIC.len()..], 0),
+        PipelinePacket::Eos,
+    ] {
+        parser.process(packet, &mut out).await.unwrap();
+    }
+    let loop_at = out
+        .packets
+        .iter()
+        .position(|packet| matches!(packet, PipelinePacket::Segment(s) if *s == looped))
+        .unwrap();
+    let second_pass = Captured::from(CollectSink {
+        packets: out.packets.split_off(loop_at),
+    });
+    let pass_from = |start_ns: u64| -> Vec<u64> {
+        (0..FRAMES)
+            .map(|frame| start_ns + frame * FRAME_NS)
+            .collect()
+    };
+    // the sample entry goes out ahead of the first frame
+    assert_eq!(starts(&out.into())[1..], pass_from(TEN_SECONDS_NS));
+    assert_eq!(starts(&second_pass), pass_from(0));
 }

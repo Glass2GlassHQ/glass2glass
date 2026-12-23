@@ -241,6 +241,11 @@ impl AmrParse {
             }
             return Ok(());
         }
+        let mut chunk_offset = 0;
+        for frame in &undecided {
+            self.clock.note_chunk(0, chunk_offset, &frame.timing);
+            chunk_offset += frame.domain.as_system_slice().map_or(0, <[u8]>::len) as u64;
+        }
         self.open_storage(band, out).await?;
         self.buf.drain(..magic.len());
         self.buf_offset = magic.len() as u64;
@@ -404,6 +409,14 @@ impl AsyncElement for AmrParse {
                     if forward {
                         out.push(PipelinePacket::Flush).await?;
                     }
+                }
+                // the held frame is timed by the segment before this one
+                PipelinePacket::Segment(segment) => {
+                    if self.storage == Some(true) {
+                        self.drain(true, out).await?;
+                    }
+                    self.clock.note_segment(&segment);
+                    out.push(PipelinePacket::Segment(segment)).await?;
                 }
                 // AMR's rate and channel count are fixed by its band, which these caps state
                 PipelinePacket::CapsChanged(_) => {}
