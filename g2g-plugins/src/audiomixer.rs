@@ -99,7 +99,7 @@ impl AudioMixer {
 
     /// Place an input buffer on the timeline: sum its samples into `acc` at the
     /// sample-frame its PTS maps to, and advance the input's coverage.
-    fn accumulate_frame(&mut self, input: usize, pts_ns: u64, bytes: &[u8]) {
+    fn accumulate_frame(&mut self, input: usize, pts_ns: Option<u64>, bytes: &[u8]) {
         let bytes_per_frame = self.channels * 2;
         if bytes_per_frame == 0 {
             return;
@@ -111,7 +111,9 @@ impl AudioMixer {
         // Continuous append when the PTS is at or behind the input's own
         // position (zero / duplicate / slightly-behind PTS); honor a forward
         // gap otherwise.
-        let pts_frame = ns_to_samples(pts_ns, self.sample_rate);
+        let pts_frame = pts_ns.map_or(self.acc_start, |pts_ns| {
+            ns_to_samples(pts_ns, self.sample_rate)
+        });
         let start = pts_frame.max(self.end_frame[input]);
 
         if !self.started {
@@ -200,13 +202,13 @@ impl MultiInputElement for AudioMixer {
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        Ok(upstream_caps.clone())
+        upstream_caps.intersect(&self.output)
     }
 
-    /// Each input accepts whatever upstream offers; `configure_pipeline` enforces
-    /// S16LE, matching `InterleaveMux`'s native per-input wildcard.
+    /// Samples are summed as they come, so every input carries the output's
+    /// rate and channel count.
     fn caps_constraint_as_input(&self, _input: usize) -> CapsConstraint<'_> {
-        CapsConstraint::AcceptsAny
+        CapsConstraint::Accepts(CapsSet::one(self.output.clone()))
     }
 
     /// The merged output caps are fixed at construction (the negotiated S16LE
@@ -220,7 +222,7 @@ impl MultiInputElement for AudioMixer {
         _input: usize,
         absolute_caps: &Caps,
     ) -> Result<ConfigureOutcome, G2gError> {
-        match absolute_caps {
+        match absolute_caps.intersect(&self.output)? {
             Caps::Audio {
                 format: AudioFormat::PcmS16Le,
                 ..
@@ -254,18 +256,20 @@ impl MultiInputElement for AudioMixer {
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let pts_ns = frame.timing.pts_ns;
-                    self.accumulate_frame(input, pts_ns, bytes);
+                    self.accumulate_frame(input, frame.timing.pts(), bytes);
                 }
                 // A per-input Eos is informational: the runner emits the single
                 // merged Eos once every input ends (the InterleaveMux contract).
                 // The finished input stops driving the timeline; its place mixes
                 // as silence past its coverage.
                 PipelinePacket::Eos => self.done[input] = true,
+                // the inputs of one seek flush one after another, and what came after the first flush stays
+                PipelinePacket::Flush if self.end_frame[input] == 0 => {}
                 PipelinePacket::Flush => {
                     self.acc.clear();
                     self.acc_start = 0;
                     self.started = false;
+                    self.emitted_any = false;
                     self.end_frame.iter_mut().for_each(|e| *e = 0);
                 }
                 // Output caps are fixed; per-input caps / segments are not
