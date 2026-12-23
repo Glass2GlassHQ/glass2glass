@@ -15,7 +15,7 @@ use g2g_core::time::NANOS_PER_SECOND;
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     InputAggregator, MemoryDomain, MultiInputElement, OutputSink, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, RawVideoFormat, Segment,
+    PropKind, PropValue, PropertySpec, RawVideoFormat, Segment, MOST_PICTURES_AHEAD,
 };
 
 use crate::jointflush::{FanInEvent, JointFlush};
@@ -386,7 +386,8 @@ impl MultiInputElement for Smpte {
     }
 
     fn may_read_input(&self, input: usize) -> bool {
-        self.joint_flush.may_read_input(input).unwrap_or(true)
+        let has_room = self.inputs.queued(input) < MOST_PICTURES_AHEAD;
+        self.joint_flush.may_read_input(input).unwrap_or(has_room)
     }
 
     fn output_caps(&self) -> Result<Caps, G2gError> {

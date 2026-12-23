@@ -4,8 +4,9 @@
 
 //! Stream concatenation (`concat`). Plays its N inputs one after another: input
 //! 0 forwards until it ends, then input 1, and so on, producing a single output
-//! stream (the g2g analog of GStreamer's `concat`). Frames arriving on an input
-//! that is not yet active are buffered until its turn. `no_std`.
+//! stream (the g2g analog of GStreamer's `concat`). An input is not read before its
+//! turn, unless the source of the active one also feeds it: then its frames are
+//! buffered. `no_std`.
 //!
 //! With `adjust-base` (default) each input's timestamps are offset by the total
 //! duration of the inputs before it, so the streams play back-to-back on a
@@ -22,8 +23,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use g2g_core::{
-    Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, MultiInputElement,
-    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, JointRestart,
+    MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    MOST_PICTURES_AHEAD,
 };
 
 /// # Example
@@ -42,6 +44,8 @@ pub struct Concat {
     /// Packets that arrived on an input before it became active.
     pending: Vec<Vec<PipelinePacket>>,
     ended: Vec<bool>,
+    // a waiting input is read after a seek until its `Flush` has dropped what it sent before
+    flushes: JointRestart,
     /// Cumulative timeline offset for the active input (sum of prior spans).
     base_offset_ns: u64,
     /// Largest `pts + duration` forwarded for the active input so far.
@@ -58,6 +62,7 @@ impl Concat {
             configured: vec![None; inputs],
             pending: (0..inputs).map(|_| Vec::new()).collect(),
             ended: vec![false; inputs],
+            flushes: JointRestart::new(inputs),
             base_offset_ns: 0,
             active_end_ns: 0,
         }
@@ -124,6 +129,12 @@ impl MultiInputElement for Concat {
         self.inputs
     }
 
+    fn may_read_input(&self, input: usize) -> bool {
+        let is_flushing =
+            self.flushes.awaits(input) && self.pending[input].len() < MOST_PICTURES_AHEAD;
+        input <= self.active || is_flushing
+    }
+
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         Ok(upstream_caps.clone())
     }
@@ -188,6 +199,19 @@ impl MultiInputElement for Concat {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
+            match &packet {
+                PipelinePacket::Flush => self.flushes.note_restart(input),
+                PipelinePacket::DataFrame(_) | PipelinePacket::Gap { .. }
+                    if self.flushes.awaits(input) =>
+                {
+                    self.flushes.note_frame(input)
+                }
+                PipelinePacket::Eos => self.flushes.note_end(input),
+                _ => {}
+            }
+            if self.flushes.is_settled() {
+                self.flushes.reset();
+            }
             match packet {
                 PipelinePacket::Eos => {
                     self.ended[input] = true;

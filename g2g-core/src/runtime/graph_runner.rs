@@ -71,7 +71,7 @@ use crate::error::G2gError;
 use crate::fanout::{
     DuplexInbound, DynMultiDuplexSession, DynMultiOutputSource, MultiDuplexSession,
     MultiInputElement, MultiOutputElement, MultiOutputSink, MultiOutputSinkExt, MultiOutputSource,
-    MultiSenderSink, ReverseChannel,
+    MultiSenderSink, ReverseChannel, MOST_PICTURES_AHEAD,
 };
 use crate::format_element::{CapsConstraint, CapsPreferences};
 use crate::frame::{Frame, PipelinePacket};
@@ -6729,6 +6729,14 @@ impl MuxBeta {
         self.out_alloc = mux.propose_allocation_for_output(out_caps);
     }
 
+    fn carries_video(&self, slot: usize) -> bool {
+        let caps = self.pads.get(slot).map(|pad| &pad.caps);
+        matches!(
+            caps,
+            Some(Caps::RawVideo { .. } | Caps::CompressedVideo { .. })
+        )
+    }
+
     fn pad_demand(
         &self,
         mux: &(dyn DynMultiInputElement + '_),
@@ -7328,6 +7336,8 @@ struct InputTimeline {
     segments: VecDeque<Option<OpenedSegment>>,
     // on the timeline of the next frame to arrive
     quiet_until_ns: i128,
+    // a sparse input that sent nothing for `LONGEST_SILENCE_NS`, so the merge goes on without it
+    is_silent: bool,
 }
 
 impl InputTimeline {
@@ -7335,6 +7345,7 @@ impl InputTimeline {
         Self {
             segments: VecDeque::from([None]),
             quiet_until_ns: 0,
+            is_silent: false,
         }
     }
 
@@ -7369,6 +7380,23 @@ impl InputTimeline {
     fn note_gap(&mut self, pts_ns: u64, duration_ns: u64) {
         let end_ns = i128::from(pts_ns) + i128::from(duration_ns);
         self.quiet_until_ns = self.quiet_until_ns.max(end_ns);
+        self.is_silent = false;
+    }
+}
+
+// how long the merge by timestamp waits for a sparse input while another one is paused
+const LONGEST_SILENCE_NS: u64 = 1_000_000_000;
+
+async fn unless_past<T>(
+    deadline: Option<(&dyn DynAsyncClock, u64)>,
+    wake: impl core::future::Future<Output = T>,
+) -> Option<T> {
+    let Some((clock, deadline_ns)) = deadline else {
+        return Some(wake.await);
+    };
+    match select2(wake, clock.sleep_until_ns(deadline_ns)).await {
+        Either::Left(woken) => Some(woken),
+        Either::Right(()) => None,
     }
 }
 
@@ -7384,6 +7412,11 @@ impl InputTimeline {
 /// grid / PTS-synchronized compositor would otherwise hand-roll. `Eos` (per-input
 /// flush + aggregation) and `CapsChanged` (MX-1 / MX-2) are otherwise handled as in
 /// [`muxer_arm`].
+///
+/// A video input with [`MOST_PICTURES_AHEAD`] packets queued is paused, like one the
+/// element pauses with `may_read_input`. While one is paused the arm waits
+/// `LONGEST_SILENCE_NS` for an [`input_is_sparse`](MultiInputElement::input_is_sparse)
+/// input, and then releases frames without it.
 ///
 /// The deadline tick works as in [`muxer_arm`] (busy check per iteration plus the
 /// parked race, via [`ArmTick`]), except that it comes after the merged-`Eos`
@@ -7431,6 +7464,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
     let mut next = 0usize;
     let mut control_open = true;
     let mut tick = ArmTick::new(ticker, &mux as &dyn DynMultiInputElement);
+    let mut silence_ends_ns: Option<u64> = None;
     beta.seed(&mux as &dyn DynMultiInputElement, &current_output);
     loop {
         // An input attached mid-run joins before the next release round, as in
@@ -7465,10 +7499,10 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
             let followed = followed_slot.and_then(|slot| timelines[slot].releasing());
             let shift_ns = |slot: usize| timelines[slot].shift_onto(followed);
             let every_empty_input_quiet_until_ns = (0..input_count)
-                .filter(|&slot| open[slot] && agg.queued(slot) == 0)
+                .filter(|&slot| open[slot] && agg.queued(slot) == 0 && !timelines[slot].is_silent)
                 .map(|slot| timelines[slot].quiet_until_ns + shift_ns(slot))
                 .min()
-                .unwrap_or(0);
+                .unwrap_or(i128::MAX);
             let earliest = agg.take_earliest_or_due_by(
                 |(item, slot)| {
                     let pts_ns = item.pts_ns().map(|pts_ns| pts_ns + shift_ns(*slot));
@@ -7589,8 +7623,35 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
         }
         // the merge waits for an input with nothing queued, so that one is always read
         let readable = readable_inputs.select(&open, tick.is_some(), |slot| {
-            agg.queued(slot) == 0 || mux.may_read_input(pad_rxs[slot].0)
+            let is_full = agg.queued(slot) >= MOST_PICTURES_AHEAD && beta.carries_video(slot);
+            // `JointRestart` takes more frames than the limit to settle a lone `Flush`
+            agg.queued(slot) == 0
+                || flushes.is_waiting()
+                || (!is_full && mux.may_read_input(pad_rxs[slot].0))
         });
+        let one_is_paused = (0..input_count).any(|slot| open[slot] && !readable[slot]);
+        let waits_for_sparse = |timelines: &[InputTimeline], slot: usize| {
+            open[slot]
+                && agg.queued(slot) == 0
+                && !timelines[slot].is_silent
+                && mux.input_is_sparse(pad_rxs[slot].0)
+        };
+        let is_held_up =
+            one_is_paused && (0..input_count).any(|slot| waits_for_sparse(&timelines, slot));
+        let silence = ticker.filter(|_| is_held_up).map(|clock| {
+            let end_ns = clock.now_ns().saturating_add(LONGEST_SILENCE_NS);
+            (clock, *silence_ends_ns.get_or_insert(end_ns))
+        });
+        if silence.is_none() {
+            silence_ends_ns = None;
+        }
+        if silence.is_some_and(|(clock, end_ns)| clock.now_ns() >= end_ns) {
+            for slot in 0..input_count {
+                timelines[slot].is_silent |= waits_for_sparse(&timelines, slot);
+            }
+            silence_ends_ns = None;
+            continue;
+        }
         // A packet already waiting is taken without building the park below.
         let (slot, maybe) = if let Some((slot, packet)) = muxer_try_recv(&pad_rxs, readable, next) {
             (slot, Some(packet))
@@ -7606,8 +7667,9 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 next,
                 pad_adds.as_ref(),
             );
-            let Some(parked) = park_or_tick(park, tick.as_mut(), &mut mux, &mut adapter).await?
-            else {
+            let park = unless_past(silence, park);
+            let parked = park_or_tick(park, tick.as_mut(), &mut mux, &mut adapter).await?;
+            let Some(parked) = parked.flatten() else {
                 continue;
             };
             let woken = settle_wake(

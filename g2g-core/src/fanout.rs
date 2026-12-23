@@ -887,6 +887,10 @@ pub trait MultiOutputElement: ElementBound {
     }
 }
 
+/// How many pictures a fan-in queues for an input while it waits for another one, about
+/// a second of them. More is not read until the other input catches up.
+pub const MOST_PICTURES_AHEAD: usize = 32;
+
 /// Multi-input element trait variant: an N-input, 1-output element (a
 /// muxer). The mirror of [`MultiOutputElement`]. Negotiation is **per
 /// input** — each input pad narrows and fixates its own caps — and the
@@ -915,6 +919,16 @@ pub trait MultiInputElement: ElementBound {
     /// and `CapsChanged` are still delivered as they occur; the merge holds only
     /// `DataFrame`s. Inputs are assumed monotonic in PTS (the merge invariant).
     fn input_pts_ordered(&self) -> bool {
+        false
+    }
+
+    /// Whether `input` can send nothing for a long time without a `Gap`, as a
+    /// subtitle track can. The merge of [`input_pts_ordered`](Self::input_pts_ordered)
+    /// waits a second for such an input once another one is paused, and then merges
+    /// without it until its next `Gap` or `Flush`. That takes a clock that can sleep
+    /// ([`PipelineClock::as_ticker`](crate::PipelineClock::as_ticker)). It waits for
+    /// every other input as long as it takes. Default `false`.
+    fn input_is_sparse(&self, _input: usize) -> bool {
         false
     }
 
@@ -1068,7 +1082,9 @@ pub trait MultiInputElement: ElementBound {
     /// Whether the runner may read the next packet of `input` now, asked before
     /// every read. While it is `false` the input's link fills up and its source
     /// waits, so an element that queues one input until the others arrive bounds
-    /// its memory with it. Default `true`.
+    /// its memory with it. Default `true`. The merge of
+    /// [`input_pts_ordered`](Self::input_pts_ordered) pauses a video input with
+    /// [`MOST_PICTURES_AHEAD`] packets queued by itself.
     ///
     /// Inputs fed by one source are paused only when the answer is `false` for
     /// all of them, since a source that waits on one of its branches sends

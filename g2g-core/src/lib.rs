@@ -339,7 +339,7 @@ pub use pad_template::{
 pub use fanout::{
     DuplexInbound, Gate, GateHandle, Merger, MergerHandle, MultiDuplexSession, MultiInputElement,
     MultiOutputElement, MultiOutputSink, MultiOutputSinkExt, MultiOutputSource, MultiSenderSink,
-    PushToFuture, ReverseChannel, Router, RouterHandle,
+    PushToFuture, ReverseChannel, Router, RouterHandle, MOST_PICTURES_AHEAD,
 };
 
 #[cfg(feature = "dyn-slot")]

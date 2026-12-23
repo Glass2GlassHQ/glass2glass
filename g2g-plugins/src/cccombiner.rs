@@ -242,6 +242,10 @@ impl MultiInputElement for CcCombiner {
         true
     }
 
+    fn input_is_sparse(&self, input: usize) -> bool {
+        input == Self::CAPTION
+    }
+
     /// The merged output is the video pad's stream (the same pixels, now carrying
     /// caption meta), so the solver derives the output caps from pad 0.
     fn output_follows_input(&self) -> Option<usize> {

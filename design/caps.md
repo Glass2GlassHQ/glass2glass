@@ -829,6 +829,21 @@ that has sent nothing counts as standing where the output starts. In `audiomixer
 `audiointerleave` a `Gap` moves its input to the end of the gap (`m3183_queued_inputs`).
 `livesync sync=true` pauses its input while it holds a buffer.
 
+Fan-ins that queue pictures take at most `MOST_PICTURES_AHEAD` (32) for one input, about a
+second of them (`m3234_picture_limits`). `smpte`, `streammux`, `shapewipe`, `alphacombine` and the
+batchers count them in `may_read_input`. The PTS-ordered arm counts them itself for every input
+with raw or compressed video caps, so `videocompare`, `textoverlay`, `subpictureoverlay`,
+`ccinsert`, `cccombiner` and `onvifmetadatacombiner` need no code for it. `concat` does not read an
+input before its turn, except after a `Flush` until that input has flushed too.
+
+A subtitle, caption or metadata input can be silent for minutes without a `Gap`. An element names
+such an input with `input_is_sparse`. When a video input is paused and a sparse one has sent
+nothing for a second, the arm goes on without the sparse one until its next `Gap` or `Flush`. A cue
+that comes later than that is drawn from the next picture on. The second is measured on the graph's
+clock, so without a clock that can sleep the video waits. Text from the source of the video is
+waited for as long as it takes, since that group is never paused. gst's `textoverlay` waits for ever
+by default (`wait-text=true`).
+
 **A seek flushes the inputs one after another.** `audiomixer`, `interleave`,
 `audiointerleave`, `smpte` and `streammux` pass every packet through `JointFlush`
 (`jointflush.rs`), which counts with `JointRestart` as the PTS-ordered arm does. From the first `Flush` on it holds all packets and pauses the inputs that

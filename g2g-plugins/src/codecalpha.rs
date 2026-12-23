@@ -16,10 +16,11 @@ use g2g_core::runtime::{PadKind, PadRequest};
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, Frame, G2gError,
     MultiInputElement, MultiOutputElement, MultiOutputSink, OutputSink, PipelinePacket,
-    RawVideoFormat, Segment, VideoCodec,
+    RawVideoFormat, Segment, VideoCodec, MOST_PICTURES_AHEAD,
 };
 
 use crate::access_unit::lowers_start;
+use crate::jointflush::FlushLead;
 use crate::st2038ancdemux::{forward_to_every_port, push_to_ports};
 use crate::st2038extractor::{extractor_ports, name_extractor_ports, ports_where, ExtractorPort};
 use crate::uncompressedvideo::raw_video_placeholder_caps;
@@ -229,7 +230,19 @@ struct InputTimeline {
     last_segment: Option<Segment>,
 }
 
+impl StreamPosition {
+    fn join(&mut self, other: &InputTimeline) {
+        self.flushes = other.flushes;
+        self.segments = other.segments;
+    }
+}
+
 impl InputTimeline {
+    fn join(&mut self, other: &Self) {
+        self.flushes = other.flushes;
+        self.segments = other.segments;
+    }
+
     fn at(&mut self, pts_ns: u64) -> StreamPosition {
         self.segment_has_pictures = true;
         StreamPosition {
@@ -283,6 +296,8 @@ pub struct AlphaCombine {
     alpha_planes: VecDeque<AlphaPlane>,
     color_timeline: InputTimeline,
     alpha_timeline: InputTimeline,
+    // of alpha against colour
+    flush_lead: FlushLead,
     // every alpha picture up to this one has arrived
     alpha_known_to: Option<StreamPosition>,
     alpha_ended: bool,
@@ -332,6 +347,42 @@ impl AlphaCombine {
         let mut combined = Frame::from_system_bytes(picture, frame.timing, frame.sequence);
         combined.meta = frame.meta;
         Ok(combined)
+    }
+
+    fn flush_leads(&self) -> bool {
+        self.flush_lead.is_ahead() || self.flush_lead.is_behind()
+    }
+
+    fn note_color_picture(&mut self) {
+        let alpha_had_flushed = self.flush_leads();
+        self.flush_lead.note_frame_of_other();
+        if !alpha_had_flushed || self.flush_leads() {
+            return;
+        }
+        // alpha flushed alone, so the colour of its new pictures is that of the old timeline
+        self.alpha_timeline.join(&self.color_timeline);
+        let planes = self
+            .alpha_planes
+            .iter_mut()
+            .map(|plane| &mut plane.position);
+        for position in planes.chain(&mut self.alpha_known_to) {
+            position.join(&self.color_timeline);
+        }
+    }
+
+    fn note_alpha_picture(&mut self) {
+        let color_had_flushed = self.flush_leads();
+        self.flush_lead.note_frame();
+        if !color_had_flushed || self.flush_leads() {
+            return;
+        }
+        // colour flushed alone, so its new pictures take the alpha of the old timeline
+        self.color_timeline.join(&self.alpha_timeline);
+        for held in &mut self.held_color {
+            if let HeldColor::Frame { position, .. } = held {
+                position.join(&self.alpha_timeline);
+            }
+        }
     }
 
     async fn release_color(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -392,12 +443,14 @@ impl AlphaCombine {
                 self.alpha_planes.clear();
                 self.alpha_known_to = None;
                 self.alpha_timeline.flush();
+                self.flush_lead.flushed();
                 self.alpha_ended = false;
                 return Ok(());
             }
             _ => return Ok(()),
         };
         self.alpha_known_to = self.alpha_known_to.max(Some(position));
+        self.note_alpha_picture();
         Ok(())
     }
 }
@@ -410,6 +463,14 @@ impl MultiInputElement for AlphaCombine {
 
     fn input_count(&self) -> usize {
         2
+    }
+
+    // alpha older than the colour that is held is read on, since that colour waits for it
+    fn may_read_input(&self, input: usize) -> bool {
+        match input {
+            Self::COLOR => self.held_color.len() < MOST_PICTURES_AHEAD,
+            _ => !self.held_color.is_empty() || self.alpha_planes.len() < MOST_PICTURES_AHEAD,
+        }
     }
 
     fn input_domains(&self) -> DomainSet {
@@ -505,6 +566,7 @@ impl MultiInputElement for AlphaCombine {
                 (Self::COLOR, PipelinePacket::Flush) => {
                     self.held_color.clear();
                     self.color_timeline.flush();
+                    self.flush_lead.other_flushed();
                     out.push(PipelinePacket::Flush).await?;
                 }
                 // each frame's caps are announced when it is released
@@ -517,6 +579,7 @@ impl MultiInputElement for AlphaCombine {
                         input,
                         position,
                     });
+                    self.note_color_picture();
                 }
                 (Self::COLOR, PipelinePacket::Segment(segment)) => {
                     self.color_timeline.follow_segment(segment);
