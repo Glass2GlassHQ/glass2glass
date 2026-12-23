@@ -23,6 +23,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ffi::c_int;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     HardwareError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, PropError,
@@ -67,6 +68,8 @@ pub struct VpxEnc {
     caps_sent: bool,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
     splice_keyframes: SpliceKeyframes,
+    // libvpx starts on a keyframe and takes a new bitrate only in a new encoder
+    encoder_is_stale: bool,
     configured: bool,
 }
 
@@ -106,6 +109,7 @@ impl VpxEnc {
             caps_sent: false,
             input_arrivals: Default::default(),
             splice_keyframes: SpliceKeyframes::default(),
+            encoder_is_stale: false,
             configured: false,
         }
     }
@@ -158,6 +162,7 @@ impl VpxEnc {
             self.height,
             self.bitrate_kbps,
         )?);
+        self.encoder_is_stale = false;
         Ok(())
     }
 
@@ -172,8 +177,8 @@ impl VpxEnc {
         Ok(enc.drain_packets())
     }
 
-    /// Flush the encoder at EOS and return the remaining packets, consuming the
-    /// libvpx context (a fresh `configure_pipeline` would rebuild it).
+    /// Flush the encoder and return the remaining packets, consuming the
+    /// libvpx context.
     fn flush(&mut self) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
         let Some(mut enc) = self.enc.take() else {
             return Ok(Vec::new());
@@ -208,19 +213,21 @@ impl VpxEnc {
         // libvpx context starts on a keyframe, and takes the new rate with it. The
         // rebuild is cheap for the software codecs; bitrate is hysteresis-gated
         // 20% like `Av1Enc` so BWE noise cannot thrash it.
-        let mut rebuild = feedback.requests_keyframe();
+        self.encoder_is_stale |= feedback.requests_keyframe();
         if let Some(bps) = feedback.bitrate_bps {
             let target_kbps = (bps / 1000).max(1);
             let current = self.bitrate_kbps.max(1);
             if (target_kbps as i64 - current as i64).unsigned_abs() * 5 >= current as u64 {
                 self.bitrate_kbps = target_kbps;
-                rebuild = true;
+                self.encoder_is_stale = true;
             }
         }
-        if rebuild && self.enc.is_some() {
-            self.build_encoder()?;
-        }
         Ok(())
+    }
+
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let packets = self.flush()?;
+        self.emit(packets, out).await
     }
 }
 
@@ -548,6 +555,17 @@ impl AsyncElement for VpxEnc {
         }
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.enc = None;
+    }
+
     fn process<'a>(
         &'a mut self,
         packet: PipelinePacket,
@@ -557,9 +575,7 @@ impl AsyncElement for VpxEnc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            if self.splice_keyframes.starts_at(&packet)? && self.enc.is_some() {
-                self.build_encoder()?;
-            }
+            self.encoder_is_stale |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     self.input_arrivals
@@ -567,19 +583,22 @@ impl AsyncElement for VpxEnc {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    if self.encoder_is_stale {
+                        self.finish_stream(out).await?;
+                    }
+                    if self.enc.is_none() {
+                        self.build_encoder()?;
+                    }
                     let packets = self.encode(slice, frame.timing.pts_ns)?;
                     self.emit(packets, out).await?;
                 }
-                PipelinePacket::Eos => {
-                    // Flush libvpx; the runner's transform arm forwards EOS.
-                    let packets = self.flush()?;
-                    self.emit(packets, out).await?;
+                // the runner forwards EOS
+                PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
-                PipelinePacket::Flush => {
-                    self.build_encoder()?;
-                    out.push(PipelinePacket::Flush).await?;
-                }
                 other => {
                     out.push(other).await?;
                 }
