@@ -6,12 +6,14 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/fan_in_output.rs"]
+mod fan_in_output;
 #[path = "common/text_overlay.rs"]
 mod text_overlay;
 
 use std::time::Duration;
 
-use collect_sink::CollectSink;
+use fan_in_output::sent;
 use g2g_core::frame::Frame;
 use g2g_core::{
     AudioFormat, Caps, ChannelLayout, ClosedCaptionFormat, FrameTiming, MultiInputElement,
@@ -39,17 +41,6 @@ fn gap(index: usize) -> PipelinePacket {
         pts_ns: at(index),
         duration_ns: PICTURE_NS,
     }
-}
-
-async fn sent(
-    element: &mut impl MultiInputElement,
-    packets: impl IntoIterator<Item = (usize, PipelinePacket)>,
-) -> Vec<PipelinePacket> {
-    let mut sink = CollectSink::default();
-    for (input, packet) in packets {
-        element.process(input, packet, &mut sink).await.unwrap();
-    }
-    sink.packets
 }
 
 fn has_frame(packets: &[PipelinePacket]) -> bool {

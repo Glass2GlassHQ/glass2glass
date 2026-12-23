@@ -6,6 +6,8 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/idle_source.rs"]
+mod idle_source;
 #[path = "common/text_overlay.rs"]
 mod text_overlay;
 
@@ -22,6 +24,7 @@ use g2g_core::{
     MultiOutputSource, PipelinePacket,
 };
 use g2g_plugins::audiomixer::AudioMixer;
+use idle_source::until_idle;
 use text_overlay::ZeroClock;
 
 // one sample lasts a millisecond
@@ -34,7 +37,6 @@ const LIMIT_MS: u64 = 1_000;
 const LINK_CAPACITY: usize = 4;
 // the link, the buffer its source waits to push, and the one that went over the limit
 const BUFFERS_PAST_THE_LIMIT: u64 = LINK_CAPACITY as u64 + 2;
-const IDLE_TURNS: usize = 50;
 const HANG: Duration = Duration::from_secs(10);
 
 const PCM: Caps = Caps::Audio {
@@ -64,18 +66,6 @@ struct TwoTracks {
     pushed: Pushed,
     // waits for that source before each buffer, and keeps how far it got ahead
     other: Option<(Pushed, Pushed)>,
-}
-
-async fn until_idle(pushed: &Pushed) -> u64 {
-    let mut last = pushed.load(Ordering::SeqCst);
-    let mut idle_turns = 0;
-    while idle_turns < IDLE_TURNS {
-        tokio::task::yield_now().await;
-        let now = pushed.load(Ordering::SeqCst);
-        idle_turns = if now == last { idle_turns + 1 } else { 0 };
-        last = now;
-    }
-    last
 }
 
 impl MultiOutputSource for TwoTracks {

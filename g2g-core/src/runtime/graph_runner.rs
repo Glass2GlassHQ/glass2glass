@@ -6289,7 +6289,6 @@ async fn admit_runtime_pad<E: MultiInputElement>(
     Ok(true)
 }
 
-// the inputs of `node` that share a source
 fn source_groups<N>(vg: &ValidatedGraph<N>, node: NodeId) -> Vec<SourceGroup> {
     let mut groups: Vec<SourceGroup> = Vec::new();
     for (slot, &edge) in vg.in_edges(node).iter().enumerate() {

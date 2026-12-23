@@ -6,11 +6,13 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/fan_in_output.rs"]
+mod fan_in_output;
 #[path = "common/text_overlay.rs"]
 mod text_overlay;
 
-use collect_sink::CollectSink;
-use g2g_core::{MultiInputElement, PipelinePacket, MOST_FRAMES_BEFORE_A_RESTART};
+use fan_in_output::sent;
+use g2g_core::{PipelinePacket, MOST_FRAMES_BEFORE_A_RESTART};
 use g2g_plugins::mux::InterleaveMux;
 use text_overlay::{at, black_picture, rgba};
 
@@ -25,16 +27,13 @@ fn flush(input: usize) -> (usize, PipelinePacket) {
 }
 
 // the pts of each picture that leaves the funnel, in pictures
-async fn sent(
+async fn pictures_sent(
     funnel: &mut InterleaveMux,
     packets: impl IntoIterator<Item = (usize, PipelinePacket)>,
 ) -> Vec<Option<u64>> {
-    let mut sink = CollectSink::default();
-    for (input, packet) in packets {
-        funnel.process(input, packet, &mut sink).await.unwrap();
-    }
-    let packets = sink.packets.iter();
+    let packets = sent(funnel, packets).await;
     packets
+        .iter()
         .map(|packet| match packet {
             PipelinePacket::DataFrame(frame) => Some(frame.timing.pts_ns / at(1)),
             PipelinePacket::Flush => FLUSH,
@@ -59,7 +58,7 @@ async fn a_seek_sends_one_flush_and_no_frame_from_before_it() {
             (0, PipelinePacket::Eos),
         ];
         assert_eq!(
-            sent(&mut funnel, packets).await,
+            pictures_sent(&mut funnel, packets).await,
             [FLUSH, Some(after as u64), Some(after as u64)]
         );
     }
@@ -68,10 +67,13 @@ async fn a_seek_sends_one_flush_and_no_frame_from_before_it() {
 #[tokio::test]
 async fn an_input_that_flushes_alone_goes_on_beside_the_other() {
     let mut funnel = InterleaveMux::new(2, rgba());
-    assert_eq!(sent(&mut funnel, [flush(0)]).await, [FLUSH]);
+    assert_eq!(pictures_sent(&mut funnel, [flush(0)]).await, [FLUSH]);
     let pictures = MOST_FRAMES_BEFORE_A_RESTART + 1;
     let both = (0..pictures).flat_map(|index| [picture(0, index), picture(1, index)]);
     let packets = both.chain([(0, PipelinePacket::Eos), (1, PipelinePacket::Eos)]);
-    assert_eq!(sent(&mut funnel, packets).await.len(), 2 * pictures);
-    assert_eq!(sent(&mut funnel, [flush(0)]).await, [FLUSH]);
+    assert_eq!(
+        pictures_sent(&mut funnel, packets).await.len(),
+        2 * pictures
+    );
+    assert_eq!(pictures_sent(&mut funnel, [flush(0)]).await, [FLUSH]);
 }

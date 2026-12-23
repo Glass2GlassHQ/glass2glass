@@ -31,7 +31,6 @@ impl PadTimeline {
         }
     }
 
-    // running time where a `Gap` ends
     pub(crate) fn gap_end(&self, pts_ns: u64, duration_ns: u64) -> Option<u64> {
         let stop_ns = self.segment.and_then(|segment| segment.stop);
         let end_ns = pts_ns.saturating_add(duration_ns);

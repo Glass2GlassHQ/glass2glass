@@ -6,6 +6,8 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/idle_source.rs"]
+mod idle_source;
 
 use std::collections::VecDeque;
 use std::future::{ready, Ready};
@@ -26,6 +28,7 @@ use g2g_plugins::audiomixer::AudioMixer;
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::interleave::Interleave;
 use g2g_plugins::livesync::LiveSync;
+use idle_source::{turn, until_idle};
 
 // one sample lasts a millisecond
 const RATE: u32 = 1_000;
@@ -36,7 +39,6 @@ const LIMIT_MS: u64 = 1_000;
 const LINK_CAPACITY: usize = 4;
 // the link, the buffer its source waits to push, and the one that went over the limit
 const BUFFERS_PAST_THE_LIMIT: u64 = LINK_CAPACITY as u64 + 2;
-const IDLE_TURNS: usize = 50;
 const HANG: Duration = Duration::from_secs(20);
 
 fn pcm(channels: u8, sample_rate: u32) -> Caps {
@@ -71,29 +73,6 @@ enum Step {
     WaitFor(Pushed, u64),
     // once the other source waits, keeps the most packets it was ahead of this one
     NoteLead(Pushed, Arc<AtomicU64>),
-}
-
-async fn turn() {
-    let mut yielded = false;
-    std::future::poll_fn(|context| {
-        if std::mem::replace(&mut yielded, true) {
-            return std::task::Poll::Ready(());
-        }
-        context.waker().wake_by_ref();
-        std::task::Poll::Pending
-    })
-    .await;
-}
-
-async fn until_idle(pushed: &Pushed) {
-    let mut last = pushed.load(Ordering::SeqCst);
-    let mut idle_turns = 0;
-    while idle_turns < IDLE_TURNS {
-        turn().await;
-        let now = pushed.load(Ordering::SeqCst);
-        idle_turns = if now == last { idle_turns + 1 } else { 0 };
-        last = now;
-    }
 }
 
 struct Input {

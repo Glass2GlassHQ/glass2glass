@@ -844,8 +844,8 @@ with raw or compressed video caps, so `videocompare`, `textoverlay`, `subpicture
 `ccinsert`, `cccombiner` and `onvifmetadatacombiner` need no code for it. `concat` does not read an
 input before its turn, except after a `Flush` until that input has flushed too.
 
-A subtitle, caption or metadata input can be silent for minutes without a `Gap`. An element names
-such an input with `input_is_sparse`. When a video input is paused and a sparse one has sent
+A subtitle, caption or metadata input can be silent for minutes without a `Gap`.
+`input_is_sparse` is true for such an input. When a video input is paused and a sparse one has sent
 nothing for a second, the arm goes on without the sparse one until its next `Gap` or `Flush`. A cue
 that comes later than that is drawn from the next picture on. The second is measured on the graph's
 clock, so without a clock that can sleep the video waits. Text from the source of the video is

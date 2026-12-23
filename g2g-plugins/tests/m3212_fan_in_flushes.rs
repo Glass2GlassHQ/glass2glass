@@ -6,8 +6,10 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/fan_in_output.rs"]
+mod fan_in_output;
 
-use collect_sink::CollectSink;
+use fan_in_output::sent;
 use g2g_core::frame::Frame;
 use g2g_core::{
     AudioFormat, Caps, ChannelLayout, Colorimetry, Dim, FrameTiming, Interlace, MultiInputElement,
@@ -34,17 +36,6 @@ fn frame(pts_ns: u64, bytes: Vec<u8>) -> PipelinePacket {
 
 fn sample(pts_ns: u64, value: i16) -> PipelinePacket {
     frame(pts_ns, value.to_le_bytes().to_vec())
-}
-
-async fn sent<E: MultiInputElement>(
-    element: &mut E,
-    packets: impl IntoIterator<Item = (usize, PipelinePacket)>,
-) -> Vec<PipelinePacket> {
-    let mut sink = CollectSink::default();
-    for (input, packet) in packets {
-        element.process(input, packet, &mut sink).await.unwrap();
-    }
-    sink.packets
 }
 
 fn bytes_of(packets: &[PipelinePacket]) -> Vec<&[u8]> {

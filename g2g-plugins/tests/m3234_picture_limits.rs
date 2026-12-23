@@ -6,8 +6,12 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/fan_in_output.rs"]
+mod fan_in_output;
 #[path = "common/hls_mux_fixture.rs"]
 mod hls_mux_fixture;
+#[path = "common/idle_source.rs"]
+mod idle_source;
 #[path = "common/text_overlay.rs"]
 mod text_overlay;
 
@@ -18,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use collect_sink::CollectSink;
+use fan_in_output::sent;
 use g2g_core::element::BoxFuture;
 use g2g_core::runtime::{run_graph, GraphNodeRef, SourceLoop};
 use g2g_core::{
@@ -30,13 +35,13 @@ use g2g_plugins::codecalpha::AlphaCombine;
 use g2g_plugins::concat::Concat;
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::textoverlay::TextOverlayN;
+use idle_source::until_idle;
 use text_overlay::{at, black_picture, cue, has_text, overlay_by, rgba, ZeroClock, HEIGHT, WIDTH};
 
 const PICTURES: u64 = 200;
 const LINK_CAPACITY: usize = 4;
 // the link, the picture its source waits to push, and the one that filled the queue
 const PAST_THE_LIMIT: u64 = LINK_CAPACITY as u64 + 2;
-const IDLE_TURNS: usize = 50;
 const HANG: Duration = Duration::from_secs(20);
 
 fn raw(format: RawVideoFormat) -> Caps {
@@ -48,6 +53,12 @@ fn raw(format: RawVideoFormat) -> Caps {
         *of_caps = format;
     }
     caps
+}
+
+fn utf8() -> Caps {
+    Caps::Text {
+        format: TextFormat::Utf8,
+    }
 }
 
 fn i420() -> Caps {
@@ -69,18 +80,6 @@ fn picture(caps: &Caps, index: usize) -> PipelinePacket {
         ..FrameTiming::default()
     };
     PipelinePacket::DataFrame(Frame::from_system_bytes(bytes, timing, 0))
-}
-
-async fn turn() {
-    let mut yielded = false;
-    std::future::poll_fn(|context| {
-        if std::mem::replace(&mut yielded, true) {
-            return std::task::Poll::Ready(());
-        }
-        context.waker().wake_by_ref();
-        std::task::Poll::Pending
-    })
-    .await;
 }
 
 // the packets a source has handed over
@@ -131,15 +130,8 @@ source!(Pictures, |self, out| {
 });
 
 source!(Silent, |self, out| {
-    let mut last = 0;
-    let mut idle_turns = 0;
-    while idle_turns < IDLE_TURNS {
-        turn().await;
-        let now = self.other.load(Ordering::SeqCst);
-        idle_turns = if now == last { idle_turns + 1 } else { 0 };
-        last = now;
-    }
-    self.other_waited_at.store(last, Ordering::SeqCst);
+    let waited_at = until_idle(&self.other).await;
+    self.other_waited_at.store(waited_at, Ordering::SeqCst);
     if matches!(&self.caps, Caps::RawVideo { .. }) {
         out.push(picture(&self.caps, 0)).await?;
     }
@@ -148,9 +140,6 @@ source!(Silent, |self, out| {
 // a fan-in, the caps of its two inputs, the input that has its pictures early, and how many it takes
 fn cases() -> Vec<(&'static str, [Caps; 2], usize, u64)> {
     let limit = MOST_PICTURES_AHEAD as u64;
-    let text = Caps::Text {
-        format: TextFormat::Utf8,
-    };
     let captions = Caps::ClosedCaption {
         format: ClosedCaptionFormat::Cea708,
     };
@@ -159,10 +148,10 @@ fn cases() -> Vec<(&'static str, [Caps; 2], usize, u64)> {
         ("smpte", [i420(), i420()], 0, limit),
         ("smpte", [i420(), i420()], 1, limit),
         ("streammux", [i420(), i420()], 0, limit),
-        ("textoverlay", [rgba(), text.clone()], 0, limit),
+        ("textoverlay", [rgba(), utf8()], 0, limit),
         ("subpictureoverlay", [rgba(), rgba()], 0, limit),
         ("subpictureoverlay", [rgba(), rgba()], 1, limit),
-        ("ccinsert", [hls_mux_fixture::h264_caps(), text], 0, limit),
+        ("ccinsert", [hls_mux_fixture::h264_caps(), utf8()], 0, limit),
         ("cccombiner", [i420(), captions], 0, limit),
         ("shapewipe", [rgba(), gray], 0, limit),
         ("alphacombine", [i420(), i420()], 0, limit),
@@ -219,12 +208,6 @@ async fn a_video_input_that_runs_ahead_waits() {
             "{name}, input {early}: {waited_at} of {PICTURES} pictures"
         );
         assert_eq!(pushed.load(Ordering::SeqCst), PICTURES, "{name}");
-    }
-}
-
-fn utf8() -> Caps {
-    Caps::Text {
-        format: TextFormat::Utf8,
     }
 }
 
@@ -295,30 +278,19 @@ async fn pictures_wait_for_late_text_from_their_own_source() {
         .await
         .expect("the video stopped")
         .unwrap();
-    let shown: Vec<bool> = frames(sink).iter().map(has_text).collect();
+    let shown: Vec<bool> = frames(sink.packets).iter().map(has_text).collect();
     assert_eq!(shown[..3], [true, true, false]);
     assert_eq!(shown.len() as u64, PICTURES);
 }
 
-fn frames(sink: CollectSink) -> Vec<Frame> {
-    let packets = sink.packets.into_iter();
+fn frames(packets: Vec<PipelinePacket>) -> Vec<Frame> {
     packets
+        .into_iter()
         .filter_map(|packet| match packet {
             PipelinePacket::DataFrame(frame) => Some(frame),
             _ => None,
         })
         .collect()
-}
-
-async fn sent(
-    element: &mut impl MultiInputElement,
-    packets: impl IntoIterator<Item = (usize, PipelinePacket)>,
-) -> Vec<Frame> {
-    let mut sink = CollectSink::default();
-    for (input, packet) in packets {
-        element.process(input, packet, &mut sink).await.unwrap();
-    }
-    frames(sink)
 }
 
 #[tokio::test]
@@ -333,11 +305,8 @@ async fn a_waiting_concat_input_is_read_up_to_the_flush_of_a_seek() {
     )
     .await;
     assert!(!concat.may_read_input(1));
-    let played = sent(
-        &mut concat,
-        [(0, PipelinePacket::Eos), (1, black_picture(at(1)))],
-    )
-    .await;
+    let last = [(0, PipelinePacket::Eos), (1, black_picture(at(1)))];
+    let played = frames(sent(&mut concat, last).await);
     assert_eq!(played.len(), 1);
     assert_eq!(played[0].timing.pts_ns, at(1));
 }
@@ -366,7 +335,7 @@ async fn alphacombine_goes_on_when_one_input_flushes_alone() {
         sent(&mut element, [(flushed, PipelinePacket::Flush)]).await;
         let after = 1..=MOST_FRAMES_BEFORE_A_RESTART + 1;
         sent(&mut element, after.clone().flat_map(pair)).await;
-        let next = sent(&mut element, pair(after.end() + 1)).await;
+        let next = frames(sent(&mut element, pair(after.end() + 1)).await);
         let alpha = |frame: &Frame| *frame.domain.as_system_slice().unwrap().last().unwrap();
         let last = next.last().expect("the pictures go on");
         assert_eq!((last.timing.pts_ns, alpha(last)), (at(after.end() + 1), 77));

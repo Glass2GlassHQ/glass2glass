@@ -6,8 +6,10 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/fan_in_output.rs"]
+mod fan_in_output;
 
-use collect_sink::CollectSink;
+use fan_in_output::sent;
 use g2g_core::frame::Frame;
 use g2g_core::{
     AudioFormat, Caps, ChannelLayout, FrameTiming, MultiInputElement, PipelinePacket, Seek, Segment,
@@ -50,17 +52,6 @@ fn segment(start_ms: u64, base_ms: u64) -> PipelinePacket {
         base: base_ms * MS,
         ..Segment::new()
     })
-}
-
-async fn sent<const PACKETS: usize>(
-    mixer: &mut AudioMixer,
-    packets: [(usize, PipelinePacket); PACKETS],
-) -> Vec<PipelinePacket> {
-    let mut sink = CollectSink::default();
-    for (input, packet) in packets {
-        mixer.process(input, packet, &mut sink).await.unwrap();
-    }
-    sink.packets
 }
 
 // timestamp in milliseconds and samples of each frame
