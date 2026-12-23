@@ -1023,6 +1023,11 @@ fn put_caps(w: &mut Writer, c: &Caps) {
             w.str(fmtp.as_deref().unwrap_or_default());
             put_original_caps(w, media.as_deref());
         }
+        Caps::Json { format } => {
+            w.u8(JSON_TAG);
+            w.bool(format.is_some());
+            w.str(format.as_deref().unwrap_or_default());
+        }
     }
 }
 
@@ -1097,6 +1102,7 @@ const BATCH_TAG: u8 = 10;
 const LOSSLESSLY_COMPRESSED_TAG: u8 = 13;
 const GDP_TAG: u8 = 14;
 const RTP_TAG: u8 = 15;
+const JSON_TAG: u8 = 16;
 
 fn get_caps(r: &mut Reader) -> Result<Caps, WireError> {
     Ok(match r.u8()? {
@@ -1190,6 +1196,13 @@ fn get_caps(r: &mut Reader) -> Result<Caps, WireError> {
             original: get_original_caps(r)?,
         },
         RTP_TAG => get_rtp_caps(r)?,
+        JSON_TAG => {
+            let is_stated = r.bool()?;
+            let format = r.str()?;
+            Caps::Json {
+                format: is_stated.then_some(format),
+            }
+        }
         _ => return Err(WireError::BadTag),
     })
 }
@@ -2225,6 +2238,10 @@ mod tests {
                 original: Some(Box::new(Caps::Klv)),
             },
             Caps::Gdp { original: None },
+            Caps::Json { format: None },
+            Caps::Json {
+                format: Some("cea608".into()),
+            },
             Caps::Rtp {
                 format: None,
                 payload_type: None,

@@ -519,7 +519,7 @@ unless it says otherwise.
   stream part selects, which needs a `preset` property on the encoders first),
   `switchbin`, `insertbin`, `msesrc`.
 - **IPC:** `proxysink` / `proxysrc`.
-- **gst-plugins-rs:** the hyphenation `dictionary` of `textwrap`, `jsongstenc` / `jsongstparse`,
+- **gst-plugins-rs:** the hyphenation `dictionary` of `textwrap`, seeks in `jsongstparse`,
   `ndisrc` / `ndisink`, `originalbuffersave` / `originalbufferrestore`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, `sctpenc` / `sctpdec`
   outside WebRTC, `avtp*` (IEEE 1722).

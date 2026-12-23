@@ -21,8 +21,8 @@ use crate::caps::{
     RIFF_VIDEO_TAG_FIELD,
 };
 use crate::caps::{
-    RtpPayloadFormat, ALL_BAYER_FORMATS, GDP_MEDIA_TYPE, NON_BAYER_RAW_VIDEO_FORMATS,
-    RTP_MEDIA_TYPE,
+    RtpPayloadFormat, ALL_BAYER_FORMATS, GDP_MEDIA_TYPE, JSON_MEDIA_TYPE,
+    NON_BAYER_RAW_VIDEO_FORMATS, RTP_MEDIA_TYPE,
 };
 use crate::channels::ChannelLayout;
 
@@ -548,6 +548,11 @@ impl CapsSet {
                 clock_rate: stated_value(fv("clock-rate"))?,
                 fmtp: None,
                 media: None,
+            }));
+        }
+        if media == JSON_MEDIA_TYPE {
+            return Some(CapsSet::one(Caps::Json {
+                format: stated_value(fv("format"))?,
             }));
         }
         if media == GDP_MEDIA_TYPE {

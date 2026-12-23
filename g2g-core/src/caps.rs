@@ -194,12 +194,19 @@ pub enum Caps {
         fmtp: Option<String>,
         media: Option<Box<Caps>>,
     },
+    // a JSON value per frame (gst `application/x-json`), `format` names its schema, `None` when not stated
+    #[cfg(feature = "alloc")]
+    Json {
+        format: Option<String>,
+    },
 }
 
 #[cfg(feature = "alloc")]
 pub(crate) const GDP_MEDIA_TYPE: &str = "application/x-gdp";
 #[cfg(feature = "alloc")]
 pub(crate) const RTP_MEDIA_TYPE: &str = "application/x-rtp";
+#[cfg(feature = "alloc")]
+pub(crate) const JSON_MEDIA_TYPE: &str = "application/x-json";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LosslessCompression {
@@ -273,7 +280,8 @@ impl Caps {
             Caps::Batch { .. }
             | Caps::LosslesslyCompressed { .. }
             | Caps::Gdp { .. }
-            | Caps::Rtp { .. } => false,
+            | Caps::Rtp { .. }
+            | Caps::Json { .. } => false,
         }
     }
 
@@ -469,6 +477,10 @@ impl Caps {
                 fmtp: intersect_stated(fmtp_a, fmtp_b)?,
                 media: intersect_original(media_a, media_b)?,
             }),
+            #[cfg(feature = "alloc")]
+            (Caps::Json { format: a }, Caps::Json { format: b }) => Ok(Caps::Json {
+                format: intersect_stated(a, b)?,
+            }),
             _ => Err(G2gError::CapsMismatch),
         }
     }
@@ -607,6 +619,8 @@ impl Caps {
             }),
             Caps::Tensor { .. } => Ok(self.clone()),
             #[cfg(feature = "alloc")]
+            Caps::Json { .. } => Ok(self.clone()),
+            #[cfg(feature = "alloc")]
             Caps::Batch { streams } => Ok(Caps::Batch {
                 streams: streams.iter().map(Caps::fixate).collect::<Result<_, _>>()?,
             }),
@@ -707,7 +721,8 @@ impl Caps {
             Caps::Batch { .. }
             | Caps::LosslesslyCompressed { .. }
             | Caps::Gdp { .. }
-            | Caps::Rtp { .. } => None,
+            | Caps::Rtp { .. }
+            | Caps::Json { .. } => None,
         }
     }
 
@@ -862,6 +877,14 @@ impl Caps {
                 }
                 if let Some(clock_rate) = clock_rate {
                     s.push_str(&format!(",clock-rate={clock_rate}"));
+                }
+                s
+            }
+            Caps::Json { format } => {
+                let mut s = String::from(JSON_MEDIA_TYPE);
+                if let Some(format) = format {
+                    s.push_str(",format=");
+                    s.push_str(format);
                 }
                 s
             }

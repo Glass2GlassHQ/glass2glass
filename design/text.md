@@ -584,6 +584,15 @@ answer comes from the state a lazy DFA of the pattern is in after the text so fa
 cues go out as one with the time of the last. Held text is also replaced at the end of
 the stream, which gst leaves out.
 
+### jsongstenc and jsongstparse
+
+`jsongstenc` writes each `Caps::Json` buffer as a line,
+`{"Buffer":{"pts":0,"duration":2000000000,"data":...}}`, after a `Header` line with the
+`format` of the caps, and `jsongstparse` reads such lines back into timed buffers. The
+lines are the ones gst's elements write and read. The JSON of a buffer is copied as it
+is, apart from line breaks between its tokens, which would end the line. A duration
+nobody stated is `null`. `jsongstparse` sends a `Gap` for the time between two buffers.
+
 ### Text digest
 
 `TextDigest` (`textdigest`) joins the `Text{Utf8}` frames of a `window-seconds`

@@ -109,6 +109,7 @@ cargo check -p g2g-plugins --no-default-features
 | `VideoCompare` (perceptual hash distance between streams, posted on the bus) | `videocompare` | none |
 | `TextWrap` (`textwrap`: text cues broken into lines, pure Rust) | `text-wrap` | none |
 | `TextRegex` (`regex`: regular expression replacement in text cues, pure Rust) | `text-regex` | none |
+| `JsonGstEnc` / `JsonGstParse` (`jsongstenc`, `jsongstparse`: timed JSON as lines, pure Rust) | `json-lines` | none |
 | `ColorDetect` (dominant color of each picture, posted on the bus) | `colordetect` | none |
 | `Jpeg2000Dec` / `Jpeg2000Enc` (`jpeg2000dec`, `jpeg2000enc`, pure Rust) | `jpeg2000` | none |
 | `AnalyticsOverlay` (CPU) / `VelloAnalyticsOverlay` (GPU) (detection boxes, segmentation masks, ROIs) / `WgpuSink` | `analytics`, `vello-overlay`, `wgpu-sink` | wgpu (GPU variants) |

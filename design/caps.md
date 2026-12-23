@@ -198,6 +198,11 @@ string carries `media`, `encoding-name`, `payload` and `clock-rate`, and drops
 `fmtp` and the inner caps. SRTP decryption and `bytestream-format=rtp` produce
 `Caps::ANY_RTP`.
 
+## JSON
+
+`Caps::Json { format }` is one JSON value per frame (`application/x-json`), or a stream
+of JSON lines. `format` names the schema of the values, as in `format=cea608`.
+
 ## GStreamer Data Protocol
 
 `Caps::Gdp { original }` is a GDP 1.0 byte stream (`application/x-gdp`)

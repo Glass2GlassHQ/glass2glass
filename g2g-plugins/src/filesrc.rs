@@ -468,7 +468,7 @@ impl SourceLoop for FileSrc {
 /// prose whose extension is not `.txt` (content sniffing never claims prose).
 const PLAIN_TEXT_FORMAT: &str = "text";
 
-const PLAIN_TEXT_CAPS: Caps = Caps::Text {
+pub(crate) const PLAIN_TEXT_CAPS: Caps = Caps::Text {
     format: g2g_core::TextFormat::Utf8,
 };
 
@@ -590,6 +590,7 @@ pub(crate) fn caps_from_extension(path: &std::path::Path) -> Option<Caps> {
         // Plain prose matches no subtitle syntax, so content sniffing can never
         // reach it: only the extension or `bytestream-format=text` declares it.
         "txt" | "text" => return Some(PLAIN_TEXT_CAPS),
+        "json" | "ndjson" => return Some(Caps::Json { format: None }),
         "vtt" => {
             return Some(Caps::Text {
                 format: g2g_core::TextFormat::WebVtt,

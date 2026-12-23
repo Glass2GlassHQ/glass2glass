@@ -29,7 +29,7 @@ linux-full = [
     "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
     "http-src", "http-client-sink", "hls", "dash", "route",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
-    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex",
+    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex", "json-lines",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
     "analytics-json", "mqtt", "zenoh", "embedding-index",
@@ -44,7 +44,7 @@ release-binary = [
     "remote", "remote-ws", "webtransport", "moqt",
     "http-src", "http-client-sink", "hls", "dash", "route",
     "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
-    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
+    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex", "json-lines", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
     "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke", "aes",
 ]
@@ -781,6 +781,8 @@ webp = ["std", "dep:image-webp"]
 hqdn3d = ["std", "dep:hqdn3d"]
 gif = ["std", "dep:gif"]
 text-wrap = ["std", "metadata", "dep:textwrap"]
+# jsongstenc and jsongstparse. `raw_value` copies the JSON of a buffer as it is written.
+json-lines = ["std", "dep:serde", "dep:serde_json", "serde_json/raw_value"]
 text-regex = ["std", "metadata", "dep:regex", "dep:regex-automata"]
 videocompare = ["std", "dep:image", "dep:image_hasher"]
 colordetect = ["std", "dep:color-thief", "dep:color-name"]
