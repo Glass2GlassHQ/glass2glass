@@ -79,9 +79,11 @@ fn ac3_frames() -> Vec<Vec<u8>> {
     const FRAME_LEN: usize = 768;
     std::fs::read(fixture_path("ac3_stereo_48000.ac3"))
         .unwrap()
-        .chunks_exact(FRAME_LEN)
+        .as_chunks::<FRAME_LEN>()
+        .0
+        .iter()
         .take(4)
-        .map(<[u8]>::to_vec)
+        .map(|frame| frame.to_vec())
         .collect()
 }
 
