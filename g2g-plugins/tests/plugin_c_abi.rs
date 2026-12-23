@@ -232,7 +232,7 @@ fn a_c_plugin_is_called_at_a_loop_and_at_a_seek() {
 fn timeline_calls(header: Header) -> [u64; 2] {
     const PERIOD_NS: u64 = 40_000_000;
     let mut registry = default_registry();
-    plugin_loader::load_plugin(&build_c_plugin(header), &mut registry).unwrap();
+    plugin_loader::load_plugin(build_c_plugin(header), &mut registry).unwrap();
     let mut element = registry.make_element("ctimeline").unwrap();
 
     let frame = |pts_ns| {
