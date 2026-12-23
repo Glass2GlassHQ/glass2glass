@@ -17,6 +17,7 @@
 //! (`element="videoflip method=horizontal-flip"`). It asserts the pixels come
 //! back horizontally flipped, which only a real GStreamer `videoflip` produces.
 //! The dma-buf cases run on Linux only: they hand the element memfds.
+#![cfg(feature = "gstreamer")]
 // the helpers the dma-buf cases share go unused elsewhere
 #![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 

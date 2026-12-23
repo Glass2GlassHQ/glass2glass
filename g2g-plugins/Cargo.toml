@@ -1712,11 +1712,6 @@ required-features = ["avfoundation", "screencapture", "metal-sink"]
 name = "wgpu_overlay_on_screen"
 required-features = ["vello-overlay", "wgpu-sink"]
 
-# M495: zero-copy VulkanVideoDec -> WgpuSink (decoded texture presented, no readback).
-[[test]]
-name = "m495_vulkan_video_wgpu_sink"
-required-features = ["vulkan-video", "wgpu-sink"]
-
 # M578/M579/M580: a declarative graph, a Rhai builder script, and the
 # `scriptelement` runtime transform each built and RUN to completion. Needs the
 # scripting + YAML features (default `cargo test` skips it).
@@ -1762,12 +1757,6 @@ required-features = ["plugin-loader"]
 name = "m214_gpu_fanout"
 required-features = ["vello-overlay", "wgpu-sink"]
 
-# M466: `gstwrap` hosts a real GStreamer element inside a g2g graph. Needs host
-# GStreamer runtime + dev libs; run locally, not in CI (like the bridge smokes).
-[[test]]
-name = "gstwrap"
-required-features = ["gstreamer"]
-
 # M890: PipeWireVideoSrc captures from a node published by GStreamer's
 # pipewiresink. Needs a running PipeWire daemon + host GStreamer; run locally,
 # not in CI (the pipewire feature is not built there).
@@ -1791,7 +1780,6 @@ required-features = ["hls", "ffmpeg", "wayland-sink", "pipewire"]
 [[test]]
 name = "m2065_metal_window"
 harness = false
-required-features = ["metal-sink"]
 
 # M636: asserts a process-global allocation counter stays flat, so it must be
 # the only thread in its process (libtest's harness threads allocate mid-test).

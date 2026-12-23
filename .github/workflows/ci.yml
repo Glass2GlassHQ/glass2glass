@@ -360,13 +360,21 @@ jobs:
         # waylanddisplaysrc opens its socket in XDG_RUNTIME_DIR
         run: |
           export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$RUNNER_TEMP}"
-          cargo test --workspace --locked --features linux-full,g2g-desktop/session,g2g-wayland-display/ffmpeg,g2g-wayland-display/gl-sink,g2g-python/launch --no-fail-fast
-      # the linux-full test binaries leave no disk for the steps below
-      - name: drop the linux-full test binaries
-        run: |
-          find target/debug/build -path '*/out/*' -type f -executable \
-            -regextype posix-extended -regex '.*-[0-9a-f]{16}' -delete
-          df -h /
+          suite=(cargo test --workspace --locked --features linux-full,g2g-desktop/session,g2g-wayland-display/ffmpeg,g2g-wayland-display/gl-sink,g2g-python/launch --no-fail-fast)
+          drop_test_binaries() {
+            df -h /
+            find target/debug/build -path '*/out/*' -type f -executable \
+              -regextype posix-extended -regex '.*-[0-9a-f]{16}' -delete
+            df -h /
+          }
+          failed=0
+          # cargo links every selected test binary before it runs the first, and all of them together fill the disk
+          "${suite[@]}" --test 'm[12]*' || failed=1
+          drop_test_binaries
+          "${suite[@]}" --lib --bins --examples --test '[!m]*' --test 'm[!12]*' || failed=1
+          drop_test_binaries
+          "${suite[@]}" --doc || failed=1
+          exit $failed
       - name: check g2g-plugins (linux feature set)
         run: >
           cargo check -p g2g-plugins --locked --all-targets --features

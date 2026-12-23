@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal-sink"))]
 fn main() {
     use g2g_core::runtime::{parse_launch, run_graph};
     use g2g_core::PipelineClock;
@@ -49,5 +49,5 @@ fn main() {
     });
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", feature = "metal-sink")))]
 fn main() {}
