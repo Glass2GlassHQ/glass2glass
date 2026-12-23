@@ -247,25 +247,25 @@ async fn ffprobe_counts_every_frame_through_the_mpd() {
     let mut sink = dash_sink(&dir, 2);
     package(&mut sink, &[video, audio]).await;
 
-    let output = Command::new("ffprobe")
-        .args(["-v", "error", "-count_frames", "-show_entries"])
-        .args(["stream=codec_name,nb_read_frames", "-of", "csv=p=0"])
-        .arg(dir.join("dash.mpd"))
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let report = String::from_utf8(output.stdout).unwrap();
-    // the dash demuxer lists each stream again under its program
-    let mut counts: Vec<&str> = report.lines().filter(|line| !line.is_empty()).collect();
-    counts.sort_unstable();
-    counts.dedup();
-    assert_eq!(
-        counts,
-        [
-            format!("aac,{}", audio_units.len()),
-            format!("h264,{VIDEO_FRAMES}")
-        ]
-    );
+    // ffmpeg before 9.0 ends the whole MPD at the first stream to end, so each stream is read alone
+    for (stream, expected) in [
+        ("v", format!("h264,{VIDEO_FRAMES}")),
+        ("a", format!("aac,{}", audio_units.len())),
+    ] {
+        let output = Command::new("ffprobe")
+            .args(["-v", "error", "-count_frames", "-select_streams", stream])
+            .args(["-show_entries", "stream=codec_name,nb_read_frames"])
+            .args(["-of", "csv=p=0"])
+            .arg(dir.join("dash.mpd"))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let report = String::from_utf8(output.stdout).unwrap();
+        // the dash demuxer lists each stream again under its program
+        let mut counts: Vec<&str> = report.lines().filter(|line| !line.is_empty()).collect();
+        counts.dedup();
+        assert_eq!(counts, [expected]);
+    }
 }
 
 #[test]
