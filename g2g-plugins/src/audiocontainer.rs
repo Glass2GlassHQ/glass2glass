@@ -214,7 +214,7 @@ pub(crate) fn to_big_endian_wire(data: &mut [u8], layout: PcmLayout) -> Result<(
     let (format, channels, _) = layout;
     let width = format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?;
     let frame_bytes = width * usize::from(channels);
-    if frame_bytes == 0 || data.len() % frame_bytes != 0 {
+    if frame_bytes == 0 || !data.len().is_multiple_of(frame_bytes) {
         return Err(G2gError::CapsMismatch);
     }
     convert_wire_layout(data, format, true);
