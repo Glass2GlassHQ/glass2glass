@@ -1813,6 +1813,11 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::new("clocksync", Vec::new(), || {
         Box::new(crate::clocksync::ClockSyncTransform::new())
     }));
+    // `video ! w.vsink  audio ! w.asink  avwait name=w  w.vsrc ! ...  w.asrc ! ...`: one element per stream
+    #[cfg(feature = "metadata")]
+    reg.register_launch(LaunchFactory::new("avwait", Vec::new(), || {
+        Box::new(crate::avwait::AvWait::new(crate::avwait::WaitGroup::new()))
+    }));
     // Aligned start/stop recording (M1155): gst's one element with request pads
     // is one of these per stream, joined by `group=`, one of them `main=true`.
     reg.register_launch(LaunchFactory::new("togglerecord", Vec::new(), || {

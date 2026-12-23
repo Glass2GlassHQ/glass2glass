@@ -195,15 +195,16 @@ pub enum ParseError {
     /// no [`UnblockHandle`](crate::runtime::UnblockHandle): nothing could ever
     /// release the source, so the pipeline would deliver nothing.
     MissingUnblockHandle(String),
-    /// A `togglerecord` request-pad reference has no partner: a stream through it
-    /// needs both its `sink_N` and its `src_N`.
+    /// A `togglerecord` or `avwait` pad reference has no partner: a stream through
+    /// it needs both its sink and its src pad.
     UnpairedRequestPad {
         element: String,
         pad: String,
     },
     /// A `togglerecord` reference named no request pad, or named stream 0. The
     /// pads are paired, so the stream index has to be explicit, and stream 0 is
-    /// the inline keyword's own chain.
+    /// the inline keyword's own chain. Or an `avwait` reference named a pad it
+    /// does not have, or one twice.
     BadRequestPad {
         element: String,
         pad: String,
@@ -340,7 +341,7 @@ impl core::fmt::Display for ParseError {
             ParseError::UnpairedRequestPad { element, pad } => {
                 write!(
                     f,
-                    "{element}.{pad}: a stream needs both its sink_N and its src_N"
+                    "{element}.{pad}: a stream needs both its sink pad and its src pad"
                 )
             }
             ParseError::BadRequestPad { element, pad } => {
@@ -2222,7 +2223,7 @@ fn togglerecord_secondary(
     ElementSpec {
         name: TOGGLERECORD.to_string(),
         props: alloc::vec![
-            (TOGGLERECORD_GROUP_PROP.to_string(), group.to_string()),
+            (GROUP_PROP.to_string(), group.to_string()),
             (TOGGLERECORD_MAIN_PROP.to_string(), "false".to_string()),
         ],
         instance: Some(togglerecord_stream_name(base, index)),
@@ -2262,11 +2263,7 @@ fn expand_togglerecord(chains: Vec<Chain>) -> Result<Vec<Chain>, ParseError> {
             for item in chain {
                 if let Item::Element(spec) = item {
                     if spec.name == TOGGLERECORD && spec.instance.as_deref() == Some(&base) {
-                        if let Some((_, value)) = spec
-                            .props
-                            .iter()
-                            .find(|(k, _)| k == TOGGLERECORD_GROUP_PROP)
-                        {
+                        if let Some((_, value)) = spec.props.iter().find(|(k, _)| k == GROUP_PROP) {
                             group = value.clone();
                         }
                         log_category = spec.log_category.clone();
@@ -2326,9 +2323,8 @@ fn expand_togglerecord(chains: Vec<Chain>) -> Result<Vec<Chain>, ParseError> {
                     Item::Element(spec)
                         if spec.name == TOGGLERECORD && spec.instance.as_deref() == Some(&base) =>
                     {
-                        if !spec.props.iter().any(|(k, _)| k == TOGGLERECORD_GROUP_PROP) {
-                            spec.props
-                                .push((TOGGLERECORD_GROUP_PROP.to_string(), group.clone()));
+                        if !spec.props.iter().any(|(k, _)| k == GROUP_PROP) {
+                            spec.props.push((GROUP_PROP.to_string(), group.clone()));
                         }
                     }
                     Item::Ref { name, pad } if name == &base => {
@@ -2348,6 +2344,117 @@ fn expand_togglerecord(chains: Vec<Chain>) -> Result<Vec<Chain>, ParseError> {
                         };
                     }
                     _ => {}
+                }
+            }
+        }
+    }
+    Ok(chains)
+}
+
+// what the element of the stream entering or leaving by `pad` is called after the keyword's name
+fn paired_stream_suffix(pad: &str) -> Option<(&'static str, Option<bool>)> {
+    match pad {
+        "" => Some(("other", None)),
+        "asink" => Some(("audio", Some(true))),
+        "asrc" => Some(("audio", Some(false))),
+        "vsink" => Some(("video", Some(true))),
+        "vsrc" => Some(("video", Some(false))),
+        _ => None,
+    }
+}
+
+/// `avwait name=w` with its second stream linked by reference. gst has one
+/// element with an audio and a video pad pair. Here each stream gets its own
+/// element in one group, the way `togglerecord` expands. A keyword alone in its
+/// chain has both streams linked by reference and leaves no element itself.
+fn expand_audio_video_pairs(mut chains: Vec<Chain>) -> Result<Vec<Chain>, ParseError> {
+    let declared: Vec<ElementSpec> = chains
+        .iter()
+        .flatten()
+        .filter_map(|item| match item {
+            Item::Element(spec) if AUDIO_VIDEO_PAIR_KEYWORDS.contains(&spec.name.as_str()) => {
+                Some(ElementSpec {
+                    name: spec.name.clone(),
+                    props: spec.props.clone(),
+                    instance: Some(spec.instance.clone()?),
+                    log_category: spec.log_category.clone(),
+                    built: None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    for mut paired in declared {
+        let base = paired.instance.take().expect("kept only with a name");
+        if !paired.props.iter().any(|(key, _)| key == GROUP_PROP) {
+            paired
+                .props
+                .insert(0, (GROUP_PROP.to_string(), base.clone()));
+        }
+        let (mut sinks, mut srcs) = (Vec::new(), Vec::new());
+        for chain in &mut chains {
+            let Some(last) = chain.len().checked_sub(1) else {
+                continue;
+            };
+            for (position, item) in chain.iter_mut().enumerate() {
+                let Item::Ref { name, pad } = item else {
+                    continue;
+                };
+                if *name != base {
+                    continue;
+                }
+                let enters = position == last && last > 0;
+                let stream = paired_stream_suffix(pad).filter(|(suffix, is_sink)| {
+                    let seen = if enters { &sinks } else { &srcs };
+                    is_sink.is_none_or(|is_sink| is_sink == enters) && !seen.contains(suffix)
+                });
+                let Some((suffix, _)) = stream.filter(|_| enters || position == 0) else {
+                    return Err(ParseError::BadRequestPad {
+                        element: base,
+                        pad: pad.clone(),
+                    });
+                };
+                let instance = alloc::format!("{base}-{suffix}");
+                *item = match enters {
+                    true => {
+                        sinks.push(suffix);
+                        Item::Element(ElementSpec {
+                            name: paired.name.clone(),
+                            props: paired.props.clone(),
+                            instance: Some(instance),
+                            log_category: paired.log_category.clone(),
+                            built: None,
+                        })
+                    }
+                    false => {
+                        srcs.push(suffix);
+                        Item::Ref {
+                            name: instance,
+                            pad: String::new(),
+                        }
+                    }
+                };
+            }
+        }
+        let unpaired = sinks
+            .iter()
+            .find(|suffix| !srcs.contains(suffix))
+            .or_else(|| srcs.iter().find(|suffix| !sinks.contains(suffix)));
+        if let Some(suffix) = unpaired {
+            return Err(ParseError::UnpairedRequestPad {
+                element: base,
+                pad: suffix.to_string(),
+            });
+        }
+        if sinks.is_empty() {
+            continue;
+        }
+        let is_keyword = |item: &Item| matches!(item, Item::Element(spec) if spec.name == paired.name && spec.instance.as_deref() == Some(&base));
+        chains.retain(|chain| !matches!(chain.as_slice(), [only] if is_keyword(only)));
+        for item in chains.iter_mut().flatten() {
+            if is_keyword(item) {
+                if let Item::Element(spec) = item {
+                    spec.props = paired.props.clone();
                 }
             }
         }
@@ -2926,9 +3033,13 @@ const FALLBACK_RETRY_TIMEOUT_NS: u64 = 60_000_000_000;
 /// element per stream, all joined by a shared group.
 const TOGGLERECORD: &str = "togglerecord";
 
+/// The launch keywords with an audio and a video pad pair, `asink` / `asrc` and
+/// `vsink` / `vsrc`, which expand into one element per stream in a shared group.
+const AUDIO_VIDEO_PAIR_KEYWORDS: [&str; 1] = ["avwait"];
+
 /// The properties the expansion writes on the elements it builds: the group that
 /// joins them, and which of them is the stream whose keyframes decide.
-const TOGGLERECORD_GROUP_PROP: &str = "group";
+const GROUP_PROP: &str = "group";
 const TOGGLERECORD_MAIN_PROP: &str = "main";
 
 /// Request-pad prefixes on a `togglerecord` reference: the input a stream enters
@@ -3682,6 +3793,7 @@ fn build_graph(
     // (decodebin) macros into concrete nodes before the structural build, so the
     // rest of the builder sees only real elements and pre-built nodes.
     let chains = expand_togglerecord(chains)?;
+    let chains = expand_audio_video_pairs(chains)?;
     let chains = expand_transcodebin(chains);
     let chains = expand_uri_sources(registry, chains, avoided)?;
     let chains = expand_decodebin(registry, chains, avoided)?;

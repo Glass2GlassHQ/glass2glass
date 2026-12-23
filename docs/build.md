@@ -174,6 +174,7 @@ switch device while playing and take `continue-on-error`.
 | `splitmuxsrc` | plays a `splitmuxsink` recording's parts as one stream |
 | `edlsrc uri="edl://..." stream=0 media=video` | plays the video or audio of one stream of an mpv EDL timeline, its segments decoded back to back |
 | `togglerecord` | starts and stops several streams together on the main stream's keyframes: one element per stream joined by `group=`, `main=true` on the one that decides |
+| `avwait` | drops video and audio until a timecode or a running time, and again after the end: `video ! w.vsink  audio ! w.asink  avwait name=w ...  w.vsrc ! ...  w.asrc ! ...` (`metadata` feature) |
 | `hlssink` | HLS packaging, segment files plus an `.m3u8` playlist, fed by `mpegtsmux` or `mp4mux`. `single-media-file` writes one file addressed by byte range. With the `http-server` feature, `http-port` also serves them over HTTP |
 | `fallbackswitch` | forwards the highest-priority input still delivering, input 0 being primary |
 | `fallbacksrc uri=X` | wraps `fallbackswitch` around a URI's decode chain, rebuilds the source when it dies, and reports each restart on the bus. On its own it carries every stream kind in the container through a switch and a sink of its own |

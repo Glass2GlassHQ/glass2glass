@@ -27,6 +27,7 @@ const BUS_METADATA_RECORD: u8 = 12;
 const BUS_CUSTOM: u8 = 13;
 const BUS_VIDEO_COMPARE: u8 = 14;
 const BUS_COLOR_DETECT: u8 = 15;
+const BUS_AV_WAIT_STATUS: u8 = 16;
 
 pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
     let mut w = Writer::with_capacity(32);
@@ -168,6 +169,16 @@ pub fn encode_bus_message(message: &BusMessage) -> Result<Vec<u8>, WireError> {
                 w.u8(*channel);
             }
         }
+        BusMessage::AvWaitStatus {
+            element,
+            dropping,
+            running_time_ns,
+        } => {
+            w.u8(BUS_AV_WAIT_STATUS);
+            w.str(element);
+            w.bool(*dropping);
+            w.u64(*running_time_ns);
+        }
         _ => return Err(WireError::BadTag),
     }
     Ok(w.buf)
@@ -239,6 +250,11 @@ pub fn decode_bus_message(bytes: &[u8]) -> Result<BusMessage, WireError> {
             palette: (0..r.u32()?)
                 .map(|_| Ok([r.u8()?, r.u8()?, r.u8()?]))
                 .collect::<Result<_, WireError>>()?,
+        },
+        BUS_AV_WAIT_STATUS => BusMessage::AvWaitStatus {
+            element: r.str()?,
+            dropping: r.bool()?,
+            running_time_ns: r.u64()?,
         },
         _ => return Err(WireError::BadTag),
     };
@@ -545,6 +561,11 @@ mod tests {
             pts_ns: 7,
             dominant_color: "tomato".into(),
             palette: Vec::from([[255, 99, 71], [1, 2, 3]]),
+        });
+        roundtrip(BusMessage::AvWaitStatus {
+            element: "wait".into(),
+            dropping: true,
+            running_time_ns: 8,
         });
         roundtrip(BusMessage::SourceRestart {
             element: "src".into(),

@@ -1231,8 +1231,13 @@ pub mod poolstage;
 #[cfg(feature = "std")]
 extern crate std;
 
+#[cfg(all(feature = "std", feature = "metadata"))]
+pub mod avwait;
 #[cfg(feature = "std")]
 pub mod clock;
+#[cfg(feature = "std")]
+mod linkedstreams;
+
 // Wall-clock pacing transform: holds each buffer until its PTS is due, turning
 // an as-fast-as-possible upstream into a live-paced stream.
 #[cfg(feature = "std")]

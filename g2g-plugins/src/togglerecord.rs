@@ -39,10 +39,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, Weak};
-
-use tokio::sync::Notify;
+use crate::linkedstreams::{NamedGroups, SharedState};
 
 use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::{
@@ -91,9 +88,7 @@ struct GroupState {
 /// ```
 #[derive(Debug)]
 pub struct RecordGroup {
-    state: Mutex<GroupState>,
-    /// Woken every time the main stream advances, so a parked secondary retries.
-    advanced: Notify,
+    shared: SharedState<GroupState>,
 }
 
 impl RecordGroup {
@@ -105,12 +100,12 @@ impl RecordGroup {
     /// stops a recording its launch line set up. Ask after parsing the line:
     /// before that nothing holds the name and this makes a group of its own.
     pub fn named(name: &str) -> Arc<Self> {
-        named_group(name)
+        RECORD_GROUPS.join(name, RecordGroup::new)
     }
 
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(GroupState {
+            shared: SharedState::new(GroupState {
                 record: false,
                 state: RecordState::Stopped,
                 main_position_ns: 0,
@@ -118,24 +113,23 @@ impl RecordGroup {
                 spans: Vec::new(),
                 main_claimed: false,
             }),
-            advanced: Notify::new(),
         })
     }
 
     /// Start or stop recording. Takes effect on the main stream's next keyframe.
     pub fn set_record(&self, record: bool) {
-        self.state.lock().unwrap().record = record;
+        self.shared.lock().record = record;
     }
 
     pub fn record(&self) -> bool {
-        self.state.lock().unwrap().record
+        self.shared.lock().record
     }
 
     /// Whether frames are still going into a recording. `Stopping` counts: the
     /// span stays open until the main stream's next keyframe closes it.
     pub fn recording(&self) -> bool {
         matches!(
-            self.state.lock().unwrap().state,
+            self.shared.lock().state,
             RecordState::Recording | RecordState::Stopping
         )
     }
@@ -143,11 +137,11 @@ impl RecordGroup {
     /// The recorded spans as `[start, stop)` timestamps, the last stop
     /// [`SPAN_OPEN`] while recording.
     fn spans(&self) -> Vec<(u64, u64)> {
-        self.state.lock().unwrap().spans.clone()
+        self.shared.lock().spans.clone()
     }
 
     fn claim_main(&self) -> Result<(), PropError> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.shared.lock();
         if state.main_claimed {
             return Err(PropError::Value);
         }
@@ -156,25 +150,45 @@ impl RecordGroup {
     }
 
     fn release_main(&self) {
-        self.state.lock().unwrap().main_claimed = false;
+        self.shared.lock().main_claimed = false;
     }
 
     /// Run the main stream's state machine over one frame. `Some(output_pts)`
     /// forwards it, `None` drops it.
     fn main_frame(&self, pts_ns: u64, end_ns: u64, keyframe: bool) -> Option<u64> {
-        let mut state = self.state.lock().unwrap();
-        match (state.state, state.record) {
-            (RecordState::Stopped, true) => state.state = RecordState::Starting,
-            (RecordState::Recording, false) => state.state = RecordState::Stopping,
+        self.shared
+            .update(|state| state.main_frame(pts_ns, end_ns, keyframe))
+    }
+
+    /// The main stream will not advance again, so an open span ends where it
+    /// stopped and every parked secondary can decide.
+    fn main_ended(&self) {
+        self.shared.update(GroupState::main_ended);
+    }
+
+    /// Park until the main stream has passed `end_ns`, so a secondary frame
+    /// ending there can be decided.
+    async fn await_main(&self, end_ns: u64) {
+        self.shared
+            .wait_for(|state| state.decidable(end_ns).then_some(()))
+            .await;
+    }
+}
+
+impl GroupState {
+    fn main_frame(&mut self, pts_ns: u64, end_ns: u64, keyframe: bool) -> Option<u64> {
+        match (self.state, self.record) {
+            (RecordState::Stopped, true) => self.state = RecordState::Starting,
+            (RecordState::Recording, false) => self.state = RecordState::Stopping,
             _ => {}
         }
-        let forward = match state.state {
+        let forward = match self.state {
             RecordState::Stopped => false,
             RecordState::Starting => {
                 // Recording can only begin on an independently decodable frame.
                 if keyframe {
-                    state.spans.push((pts_ns, SPAN_OPEN));
-                    state.state = RecordState::Recording;
+                    self.spans.push((pts_ns, SPAN_OPEN));
+                    self.state = RecordState::Recording;
                     true
                 } else {
                     false
@@ -185,60 +199,35 @@ impl RecordGroup {
                 // The span ends just before the keyframe, so the recording is a
                 // whole number of GOPs.
                 if keyframe {
-                    if let Some(span) = state.spans.last_mut() {
+                    if let Some(span) = self.spans.last_mut() {
                         span.1 = pts_ns;
                     }
-                    state.state = RecordState::Stopped;
+                    self.state = RecordState::Stopped;
                     false
                 } else {
                     true
                 }
             }
         };
-        state.main_position_ns = state.main_position_ns.max(end_ns);
-        let out_pts = forward
-            .then(|| recorded_before(&state.spans, pts_ns))
-            .flatten();
-        drop(state);
-        self.advanced.notify_waiters();
-        out_pts
+        self.main_position_ns = self.main_position_ns.max(end_ns);
+        forward
+            .then(|| recorded_before(&self.spans, pts_ns))
+            .flatten()
     }
 
-    /// The main stream will not advance again, so an open span ends where it
-    /// stopped and every parked secondary can decide.
-    fn main_ended(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.main_ended = true;
-        let position = state.main_position_ns;
-        if let Some(span) = state.spans.last_mut() {
+    fn main_ended(&mut self) {
+        self.main_ended = true;
+        let position = self.main_position_ns;
+        if let Some(span) = self.spans.last_mut() {
             if span.1 == SPAN_OPEN {
                 span.1 = position;
             }
         }
-        state.state = RecordState::Stopped;
-        drop(state);
-        self.advanced.notify_waiters();
+        self.state = RecordState::Stopped;
     }
 
-    /// Whether the main stream has passed `end_ns`, so a secondary frame ending
-    /// there can be decided.
     fn decidable(&self, end_ns: u64) -> bool {
-        let state = self.state.lock().unwrap();
-        state.main_ended || state.main_position_ns >= end_ns
-    }
-
-    /// Park until [`decidable`](Self::decidable). `enable` registers this waiter
-    /// before the flag is read, so a `notify_waiters` in between is not lost.
-    async fn await_main(&self, end_ns: u64) {
-        loop {
-            let notified = self.advanced.notified();
-            let mut notified = core::pin::pin!(notified);
-            notified.as_mut().enable();
-            if self.decidable(end_ns) {
-                return;
-            }
-            notified.await;
-        }
+        self.main_ended || self.main_position_ns >= end_ns
     }
 }
 
@@ -259,46 +248,7 @@ fn recorded_before(spans: &[(u64, u64)], pts_ns: u64) -> Option<u64> {
     None
 }
 
-/// The parse a `group=` name was read in, and the name.
-type GroupKey = (u64, String);
-
-/// Weak, so a group disappears with its last member.
-type GroupTable = Mutex<HashMap<GroupKey, Weak<RecordGroup>>>;
-
-/// The `group=` name table. A launch factory builds its element from a plain
-/// `fn`, so a name is the only way two elements in a text pipeline can find the
-/// same group. Keyed by the parse as well, so two pipelines that pick the same
-/// name do not join up.
-fn group_table() -> &'static GroupTable {
-    static TABLE: OnceLock<GroupTable> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn named_group(name: &str) -> Arc<RecordGroup> {
-    let parse = g2g_core::runtime::current_parse_id();
-    let mut table = group_table().lock().unwrap();
-    table.retain(|_, weak| weak.strong_count() > 0);
-    // An application asks from outside every parse and has only the name, so it
-    // reaches whichever parse took that name first. Inside a parse the lookup
-    // never leaves it.
-    let existing = if parse == 0 {
-        table
-            .iter()
-            .filter(|(key, _)| key.1 == name)
-            .min_by_key(|(key, _)| key.0)
-            .and_then(|(_, weak)| weak.upgrade())
-    } else {
-        table
-            .get(&(parse, name.to_string()))
-            .and_then(Weak::upgrade)
-    };
-    if let Some(group) = existing {
-        return group;
-    }
-    let group = RecordGroup::new();
-    table.insert((parse, name.to_string()), Arc::downgrade(&group));
-    group
-}
+static RECORD_GROUPS: NamedGroups<RecordGroup> = NamedGroups::new();
 
 /// # Example
 ///
@@ -554,7 +504,7 @@ impl AsyncElement for ToggleRecord {
                 self.group = if name.is_empty() {
                     RecordGroup::new()
                 } else {
-                    named_group(name)
+                    RECORD_GROUPS.join(name, RecordGroup::new)
                 };
                 self.group_name = name.to_string();
                 if held_main {
@@ -881,11 +831,14 @@ mod tests {
 
         // The main stream has not produced anything, so the secondary's first
         // frame is undecidable and it must wait.
-        assert!(!group.decidable(FRAME_NS));
+        assert!(!group.shared.lock().decidable(FRAME_NS));
 
         group.set_record(true);
         main.process(frame(0, true), &mut main_out).await.unwrap();
-        assert!(group.decidable(FRAME_NS), "the main stream covers frame 0");
+        assert!(
+            group.shared.lock().decidable(FRAME_NS),
+            "the main stream covers frame 0"
+        );
 
         secondary
             .process(frame(0, false), &mut secondary_out)

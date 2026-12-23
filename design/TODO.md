@@ -508,8 +508,8 @@ unless it says otherwise.
 - **`pcapparse`:** IPv6 packets and pcapng files.
 - **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).
-- **Video transforms:** `lcms`, `videoframe-audiolevel`, `avwait`, and a field
-  structure on each frame (one field, repeated field, top field first), which
+- **Video transforms:** `lcms`, `videoframe-audiolevel`, and a field structure
+  on each frame (one field, repeated field, top field first), which
   `fieldanalysis` sets for telecine and `ivtc`, `interlace` and `deinterlace`
   read.
 - **Timecode:** add wall-clock, LTC and ST 12 ancillary sources, caption input,

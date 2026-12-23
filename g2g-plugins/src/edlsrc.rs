@@ -24,7 +24,7 @@ use g2g_core::{
 use crate::clock::WallClock;
 use crate::discover::discover;
 use crate::edl::{parse_edl_uri, EdlSegment, EdlStream};
-use crate::pcmclip::clip_pcm_to_segment;
+use crate::pcmclip::clip_pcm_frame;
 use crate::uridecodebin::PLAYBIN_MAX_DEPTH;
 use crate::videoconvert::VideoConvert;
 use crate::videofx::any_geometry;
@@ -359,19 +359,12 @@ fn clip_audio_to_segment(
         stop: Some(segment.end_ns()),
         ..Segment::new()
     };
-    let pcm = frame_at_stream_time
-        .domain
-        .require_system_bytes(short_type_name::<EdlSrc>())?
-        .into_owned();
-    let clipped = clip_pcm_to_segment(
+    clip_pcm_frame(
+        &frame_at_stream_time,
         &edges,
-        frame_at_stream_time.timing,
-        pcm,
         sample_bytes * usize::from(*channels),
         *sample_rate,
-    )?;
-    Ok(clipped
-        .map(|(timing, pcm)| Frame::from_system_bytes(pcm, timing, frame_at_stream_time.sequence)))
+    )
 }
 
 #[derive(Debug, Default)]

@@ -7,10 +7,33 @@ use core::num::NonZeroU32;
 
 use g2g_core::log::{ClockTime, Target};
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
+#[cfg(feature = "std")]
+use g2g_core::Frame;
 use g2g_core::{FrameTiming, G2gError, Segment};
 
 // gst's audio decoder base class clips under this category too.
 const LOG_CATEGORY: &str = "audiodecoder";
+
+#[cfg(feature = "std")]
+pub(crate) fn clip_pcm_frame(
+    frame: &Frame,
+    edges: &Segment,
+    bytes_per_sample_frame: usize,
+    sample_rate: u32,
+) -> Result<Option<Frame>, G2gError> {
+    let pcm = frame
+        .domain
+        .require_system_bytes(LOG_CATEGORY)?
+        .into_owned();
+    let clipped = clip_pcm_to_segment(
+        edges,
+        frame.timing,
+        pcm,
+        bytes_per_sample_frame,
+        sample_rate,
+    )?;
+    Ok(clipped.map(|(timing, pcm)| Frame::from_system_bytes(pcm, timing, frame.sequence)))
+}
 
 // drops the decoded samples the frame discards from its start and end and those outside the segment, `None` when none are left
 pub(crate) fn clip_pcm_to_segment(

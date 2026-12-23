@@ -316,6 +316,12 @@ pub enum BusMessage {
         // red, green and blue of each color, the dominant one first
         palette: alloc::vec::Vec<[u8; 3]>,
     },
+    // gst avwait's `avwait-status` element message, posted when both streams start or stop being dropped
+    AvWaitStatus {
+        element: alloc::string::String,
+        dropping: bool,
+        running_time_ns: u64,
+    },
 }
 
 /// What a restarting source is doing, gst `fallbacksrc`'s `status`.

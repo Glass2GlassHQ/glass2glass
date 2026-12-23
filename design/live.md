@@ -1676,3 +1676,29 @@ where g2g drops, because a g2g source keeps producing. And GStreamer rejects any
 delta frame on a secondary pad where g2g rejects one only when that pad's caps
 are compressed video, since a raw or compressed-audio frame sets no `keyframe`
 flag and can be cut anywhere.
+
+## avwait
+
+`avwait` drops video and audio until a timecode or a running time is reached, and
+again after the end. Like `togglerecord` it is one element per stream in a shared
+group, and the caps tell each one whether it carries the video or the audio. The
+video decides: each frame opens or closes a span of running time. An audio buffer
+waits until the video has reached its end, then leaves cut to those spans at the
+sample. The cuts and the `BusMessage::AvWaitStatus` times equal gst's. At the end of
+the stream the audio stops at the end of the last video frame, where gst's stops at
+its start.
+
+`mode=timecode` compares hours, minutes, seconds and frames with the `TimecodeMeta`
+of each frame, and frames without one are dropped with a warning until the target.
+`mode=video-first` holds the video until the first audio buffer. `recording=false`
+drops everything, and `WaitGroup::named` reaches it while the pipeline runs.
+
+A seek flushes both streams, each at its own place in its link. The group counts the
+flushes of each. Audio from before its own flush is dropped once the video has
+flushed, unless the video has already passed it, and audio after its own flush waits
+for the video's. A flush that reaches only one stream counts for both after the
+other one has sent 64 more frames. If the flush of the other one arrives later than
+that, from a long `queue`, it is not counted a second time.
+
+It parses gst's lines: `asink` / `asrc` and `vsink` / `vsrc`, or a bare `w.` pair for
+the second stream, with the keyword inline in one stream or on its own.
