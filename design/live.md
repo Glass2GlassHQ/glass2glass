@@ -1642,7 +1642,8 @@ follows it, so an upstream that restarts its clock recovers instead of being
 dropped forever. Under `single-segment` that frame is stamped at the slot the
 output timeline expects next and every later one is shifted by the same offset,
 so the output PTS never goes backwards. Under `sync` a buffer that arrives before
-its due time is held and goes out on the first tick at or past it. It defaults to
+its due time is held and goes out on the first tick at or past it. The input is not
+read while a buffer is held, so at most one is, and a buffer read late keeps its slot. It defaults to
 false here, unlike gst, because the arm's tick period is fixed, so a held buffer
 leaves up to one period late.
 

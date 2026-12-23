@@ -13,7 +13,9 @@
 //! at or behind where the input already wrote is treated as continuous and
 //! appended (covers zero / duplicate PTS). A span is emitted once every open
 //! input has covered it; an input at EOS stops driving the timeline (its place
-//! mixed as silence). Sample-rate and channel reconciliation stay upstream
+//! mixed as silence), and one that sent a `Gap` counts as silent up to its end.
+//! An input more than a second ahead of the slowest open one is not read until
+//! the others catch up. Sample-rate and channel reconciliation stay upstream
 //! (`audioresample` / `audioconvert`), matching gst `audiomixer`.
 
 use core::future::Future;
@@ -30,7 +32,7 @@ use g2g_core::{
     MemoryDomain, MultiInputElement, OutputSink, PipelinePacket,
 };
 
-use crate::audioconvert::{ns_to_samples, samples_to_ns};
+use crate::audioconvert::{at_most_a_second_ahead, ns_to_samples, samples_to_ns};
 use crate::fifobuffer::FifoBuffer;
 
 // matroska rounds timestamps to a millisecond
@@ -60,6 +62,10 @@ pub struct AudioMixer {
     /// Per input: the absolute sample-frame up to which the input has delivered
     /// (where its next buffer appends when continuous).
     end_frame: Vec<u64>,
+    /// Per input: the absolute sample-frame its `Gap`s reach.
+    quiet_until_frame: Vec<u64>,
+    /// Per input: the `Flush`es received.
+    flushes: Vec<u64>,
     /// Interleaved i32 accumulator of summed samples, `acc[0]` at `acc_start`.
     acc: FifoBuffer<i32>,
     /// Absolute sample-frame index of the first slot in `acc`.
@@ -92,12 +98,23 @@ impl AudioMixer {
             sample_rate,
             done: vec![false; inputs],
             end_frame: vec![0; inputs],
+            quiet_until_frame: vec![0; inputs],
+            flushes: vec![0; inputs],
             acc: FifoBuffer::default(),
             acc_start: 0,
             started: false,
             emitted_any: false,
             emitted: 0,
         }
+    }
+
+    /// The sample-frame up to which nothing more is to come from `input`.
+    fn covered_until(&self, input: usize) -> u64 {
+        self.end_frame[input].max(self.quiet_until_frame[input])
+    }
+
+    fn open_inputs(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.inputs).filter(|&input| !self.done[input])
     }
 
     /// Place an input buffer on the timeline: sum its samples into `acc` at the
@@ -123,6 +140,12 @@ impl AudioMixer {
             end_frame
         } else {
             pts_frame
+        };
+        // a buffer inside its input's own `Gap` can be behind what is already emitted
+        let start = if self.emitted_any {
+            start.max(self.acc_start)
+        } else {
+            start
         };
 
         if !self.started {
@@ -153,9 +176,9 @@ impl AudioMixer {
     /// `acc_start` up to the earliest coverage among still-open inputs (or all
     /// remaining samples once every input is done).
     async fn emit_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let safe = match (0..self.inputs)
-            .filter(|&i| !self.done[i])
-            .map(|i| self.end_frame[i])
+        let safe = match self
+            .open_inputs()
+            .map(|input| self.covered_until(input))
             .min()
         {
             Some(open_min) => open_min,
@@ -170,7 +193,12 @@ impl AudioMixer {
             return Ok(());
         }
 
-        let n_samples = ((safe - self.acc_start) as usize * self.channels).min(self.acc.len());
+        // a `Gap` on every open input reaches past the samples there are
+        let safe = safe.min(self.acc_start + (self.acc.len() / self.channels) as u64);
+        let n_samples = (safe - self.acc_start) as usize * self.channels;
+        if n_samples == 0 {
+            return Ok(());
+        }
         let pts_ns = samples_to_ns(self.acc_start, self.sample_rate);
         let duration_ns = samples_to_ns(safe, self.sample_rate).saturating_sub(pts_ns);
         let bytes = clamp_to_bytes(&self.acc.as_slice()[..n_samples]);
@@ -240,6 +268,20 @@ impl MultiInputElement for AudioMixer {
         }
     }
 
+    fn may_read_input(&self, input: usize) -> bool {
+        let position = |input: usize| self.covered_until(input).max(self.acc_start);
+        // the samples from before a seek can be far ahead of the inputs that already flushed, and this one's Flush is behind them
+        let flush_is_on_its_way = self
+            .open_inputs()
+            .any(|other| self.flushes[other] > self.flushes[input]);
+        flush_is_on_its_way
+            || at_most_a_second_ahead(
+                position(input),
+                self.open_inputs().map(position),
+                self.sample_rate,
+            )
+    }
+
     fn output_caps(&self) -> Result<Caps, G2gError> {
         Ok(self.output.clone())
     }
@@ -273,13 +315,26 @@ impl MultiInputElement for AudioMixer {
                 // as silence past its coverage.
                 PipelinePacket::Eos => self.done[input] = true,
                 // the inputs of one seek flush one after another, and what came after the first flush stays
-                PipelinePacket::Flush if self.end_frame[input] == 0 => {}
+                PipelinePacket::Flush if self.end_frame[input] == 0 => {
+                    self.flushes[input] += 1;
+                    self.quiet_until_frame[input] = 0;
+                }
                 PipelinePacket::Flush => {
+                    self.flushes[input] += 1;
                     self.acc.clear();
                     self.acc_start = 0;
                     self.started = false;
                     self.emitted_any = false;
                     self.end_frame.iter_mut().for_each(|e| *e = 0);
+                    self.quiet_until_frame.iter_mut().for_each(|e| *e = 0);
+                }
+                PipelinePacket::Gap {
+                    pts_ns,
+                    duration_ns,
+                } => {
+                    let gap_end =
+                        ns_to_samples(pts_ns.saturating_add(duration_ns), self.sample_rate);
+                    self.quiet_until_frame[input] = self.quiet_until_frame[input].max(gap_end);
                 }
                 // Output caps are fixed; per-input caps / segments are not
                 // forwarded (the merged stream carries its own).

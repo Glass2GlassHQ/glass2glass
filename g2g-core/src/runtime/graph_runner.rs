@@ -2871,6 +2871,7 @@ fn plan_arms<'a>(
                     muxer,
                     parts: MuxerArmParts {
                         pad_rxs: pads.into_iter().zip(in_rxs).collect(),
+                        readable_inputs: ReadableInputs::new(inputs_by_source(vg, node)),
                         input_qos,
                         out_tx: out_txs.pop().expect("muxer output edge"),
                         input_count,
@@ -2996,6 +2997,7 @@ fn plan_arms<'a>(
                     session,
                     io: FaninSinkArmIo {
                         pad_rxs,
+                        readable_inputs: ReadableInputs::new(inputs_by_source(vg, node)),
                         reverse,
                         probe: probes[index].clone(),
                     },
@@ -6279,6 +6281,78 @@ async fn admit_runtime_pad<E: MultiInputElement>(
     Ok(true)
 }
 
+// for each input of `node` the first input fed by the same source, itself when it shares none
+fn inputs_by_source<N>(vg: &ValidatedGraph<N>, node: NodeId) -> Vec<usize> {
+    let upstream_nodes: Vec<Vec<NodeId>> = vg
+        .in_edges(node)
+        .iter()
+        .map(|&edge| {
+            let mut reached = alloc::vec![vg.edge(edge).src.node];
+            let mut next = 0;
+            while let Some(&upstream) = reached.get(next) {
+                next += 1;
+                for &edge in vg.in_edges(upstream) {
+                    let source = vg.edge(edge).src.node;
+                    if !reached.contains(&source) {
+                        reached.push(source);
+                    }
+                }
+            }
+            reached
+        })
+        .collect();
+    let mut groups: Vec<usize> = (0..upstream_nodes.len()).collect();
+    for later in 1..groups.len() {
+        for earlier in 0..later {
+            let shares_a_source = upstream_nodes[later]
+                .iter()
+                .any(|upstream| upstream_nodes[earlier].contains(upstream));
+            if shares_a_source {
+                let (joined, group) = (groups[later], groups[earlier]);
+                for slot in groups.iter_mut().filter(|slot| **slot == joined) {
+                    *slot = group;
+                }
+            }
+        }
+    }
+    groups
+}
+
+/// Which inputs a fan-in arm reads from, by slot.
+#[derive(Debug)]
+pub(crate) struct ReadableInputs {
+    source_groups: Vec<usize>,
+    readable: Vec<bool>,
+}
+
+impl ReadableInputs {
+    fn new(source_groups: Vec<usize>) -> Self {
+        Self {
+            source_groups,
+            readable: Vec::new(),
+        }
+    }
+
+    /// The open inputs whose source group has an input `may_read` allows, or
+    /// every open input when none is allowed and no tick can change that.
+    fn select(&mut self, open: &[bool], ticks: bool, may_read: impl Fn(usize) -> bool) -> &[bool] {
+        // an input attached mid-run has a source of its own
+        self.source_groups
+            .extend(self.source_groups.len()..open.len());
+        self.readable.clear();
+        self.readable.resize(open.len(), false);
+        for allowed in (0..open.len()).filter(|&slot| open[slot] && may_read(slot)) {
+            for slot in (0..open.len()).filter(|&slot| open[slot]) {
+                self.readable[slot] |= self.source_groups[slot] == self.source_groups[allowed];
+            }
+        }
+        if !ticks && !self.readable.contains(&true) {
+            self.readable.copy_from_slice(open);
+        }
+        &self.readable
+    }
+}
+
 // Round-robin from `start`, so one busy input cannot starve the others.
 fn muxer_try_recv(
     pad_rxs: &[(usize, LinkReceiver)],
@@ -6473,6 +6547,7 @@ async fn duplex_arm<'a>(
 #[allow(missing_debug_implementations)]
 pub struct FaninSinkArmIo {
     pub(crate) pad_rxs: Vec<(usize, LinkReceiver)>,
+    pub(crate) readable_inputs: ReadableInputs,
     pub(crate) reverse: Vec<Option<ReverseChannel>>,
     pub(crate) probe: Probe,
 }
@@ -6495,6 +6570,7 @@ pub(crate) async fn fanin_sink_arm<E: MultiInputElement>(
 ) -> Result<u64, G2gError> {
     let FaninSinkArmIo {
         pad_rxs,
+        mut readable_inputs,
         reverse,
         probe,
     } = io;
@@ -6506,8 +6582,10 @@ pub(crate) async fn fanin_sink_arm<E: MultiInputElement>(
     let mut next = 0usize;
     loop {
         relay_reverse(&pad_rxs, &reverse);
+        let readable =
+            readable_inputs.select(&open, false, |slot| session.may_read_input(pad_rxs[slot].0));
         // Round-robin try-drain across the input edges, then block on any.
-        let picked = muxer_try_recv(&pad_rxs, &open, next);
+        let picked = muxer_try_recv(&pad_rxs, readable, next);
         let (slot, packet) = match picked {
             Some((slot, packet)) => {
                 next = (slot + 1) % input_count;
@@ -6517,7 +6595,7 @@ pub(crate) async fn fanin_sink_arm<E: MultiInputElement>(
                 if !open.iter().any(|&o| o) {
                     return Ok(consumed);
                 }
-                let (slot, maybe) = muxer_recv_any(&pad_rxs, &open, next).await;
+                let (slot, maybe) = muxer_recv_any(&pad_rxs, readable, next).await;
                 next = (slot + 1) % input_count;
                 // A closed channel with no `Eos` is an upstream end.
                 (slot, maybe.unwrap_or(PipelinePacket::Eos))
@@ -6863,6 +6941,7 @@ async fn park_or_tick<T, E: MultiInputElement>(
 #[allow(missing_debug_implementations)]
 pub(crate) struct MuxerArmParts {
     pub(crate) pad_rxs: Vec<(usize, LinkReceiver)>,
+    pub(crate) readable_inputs: ReadableInputs,
     /// The reverse QoS slot of every input link, so a downstream report is
     /// relayed onto each of them.
     pub(crate) input_qos: Vec<QosSlot>,
@@ -7047,6 +7126,7 @@ pub(crate) async fn muxer_arm<E: MultiInputElement>(
         parts:
             MuxerArmParts {
                 mut pad_rxs,
+                mut readable_inputs,
                 input_qos,
                 out_tx,
                 mut input_count,
@@ -7101,9 +7181,12 @@ pub(crate) async fn muxer_arm<E: MultiInputElement>(
         if let Some(t) = tick.as_mut() {
             t.fire_if_due(&mut mux, &mut adapter).await?;
         }
+        let readable = readable_inputs.select(&open, tick.is_some(), |slot| {
+            mux.may_read_input(pad_rxs[slot].0)
+        });
         // Take one buffered packet, scanning round-robin from `next`, so no
         // single input can monopolize the muxer while others have data waiting.
-        let picked = muxer_try_recv(&pad_rxs, &open, next);
+        let picked = muxer_try_recv(&pad_rxs, readable, next);
         let (slot, packet) = match picked {
             Some((slot, packet)) => {
                 next = (slot + 1) % input_count;
@@ -7119,7 +7202,7 @@ pub(crate) async fn muxer_arm<E: MultiInputElement>(
                 let park = muxer_park(
                     control_open.then_some(&arm_rx),
                     &pad_rxs,
-                    &open,
+                    readable,
                     next,
                     pad_adds.as_ref(),
                 );
@@ -7344,6 +7427,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
         parts:
             MuxerArmParts {
                 mut pad_rxs,
+                mut readable_inputs,
                 input_qos,
                 out_tx,
                 mut input_count,
@@ -7515,8 +7599,12 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
             )
             .await?;
         }
+        // the merge waits for an input with nothing queued, so that one is always read
+        let readable = readable_inputs.select(&open, tick.is_some(), |slot| {
+            agg.queued(slot) == 0 || mux.may_read_input(pad_rxs[slot].0)
+        });
         // A packet already waiting is taken without building the park below.
-        let (slot, maybe) = if let Some((slot, packet)) = muxer_try_recv(&pad_rxs, &open, next) {
+        let (slot, maybe) = if let Some((slot, packet)) = muxer_try_recv(&pad_rxs, readable, next) {
             (slot, Some(packet))
         } else {
             // Make progress: block for the next packet from any still-open input,
@@ -7526,7 +7614,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
             let park = muxer_park(
                 control_open.then_some(&arm_rx),
                 &pad_rxs,
-                &open,
+                readable,
                 next,
                 pad_adds.as_ref(),
             );

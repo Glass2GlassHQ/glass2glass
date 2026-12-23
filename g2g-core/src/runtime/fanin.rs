@@ -488,6 +488,7 @@ pub trait DynMultiInputElement: ElementBound {
         None
     }
     fn forwards_caps_changes(&self) -> bool;
+    fn may_read_input(&self, input: usize) -> bool;
     /// Dyn-safe mirror of [`MultiInputElement::output_batches_inputs`].
     fn output_batches_inputs(&self) -> bool {
         false
@@ -640,6 +641,10 @@ impl<T: MultiInputElement> DynMultiInputElement for T {
 
     fn forwards_caps_changes(&self) -> bool {
         MultiInputElement::forwards_caps_changes(self)
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        MultiInputElement::may_read_input(self, input)
     }
 
     fn output_batches_inputs(&self) -> bool {
@@ -886,6 +891,10 @@ impl MultiInputElement for MuxRef<'_> {
         self.0.forwards_caps_changes()
     }
 
+    fn may_read_input(&self, input: usize) -> bool {
+        self.0.may_read_input(input)
+    }
+
     fn output_batches_inputs(&self) -> bool {
         self.0.output_batches_inputs()
     }
@@ -991,6 +1000,10 @@ impl<'b> DynMultiInputElement for &'b mut (dyn DynMultiInputElement + 'b) {
 
     fn forwards_caps_changes(&self) -> bool {
         (**self).forwards_caps_changes()
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        (**self).may_read_input(input)
     }
 
     fn output_batches_inputs(&self) -> bool {

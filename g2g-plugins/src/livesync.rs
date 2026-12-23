@@ -21,6 +21,7 @@
 //! Under `sync` a buffer that arrives before its due time waits for it, going out
 //! on the first tick at or past that time. It is off by default, unlike gst:
 //! the arm's tick period is fixed, so a held buffer leaves up to one period late.
+//! The input is not read while a buffer is held.
 //!
 //! `std` only: the fill deadline measures against
 //! [`g2g_core::metrics::monotonic_ns`].
@@ -311,8 +312,7 @@ impl LiveSync {
     /// Emit the buffers whose due time has passed while the input delivered
     /// nothing, so the output timeline stays contiguous over a stall.
     async fn fill_due(&mut self, now_ns: u64, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        // a held buffer is the next output, so nothing is missing yet
-        if self.last_duration_ns == 0 || !self.held.is_empty() {
+        if self.last_duration_ns == 0 {
             return Ok(());
         }
         while let Some(pts_ns) = self.next_pts_ns {
@@ -397,7 +397,13 @@ impl LiveSync {
             self.held.push_back((due_ns, frame));
             return Ok(());
         }
-        self.advance(pts_ns, duration_ns, now_ns);
+        // under `sync` a late buffer keeps its slot, so the ones after it are not late as well
+        let sent_at_ns = if self.sync && self.next_pts_ns.is_some() {
+            self.next_due_ns
+        } else {
+            now_ns
+        };
+        self.advance(pts_ns, duration_ns, sent_at_ns);
         self.emit(frame, out).await
     }
 
@@ -414,10 +420,9 @@ impl LiveSync {
         match packet {
             // The runner aggregates input ends and emits the merged Eos itself.
             PipelinePacket::Eos => self.flush_held(out).await,
-            PipelinePacket::Tick => {
-                self.release_due(now_ns, out).await?;
-                self.fill_due(now_ns, out).await
-            }
+            PipelinePacket::Tick if self.held.is_empty() => self.fill_due(now_ns, out).await,
+            // the input was not read while a buffer was held, so a due slot is not a stall yet
+            PipelinePacket::Tick => self.release_due(now_ns, out).await,
             PipelinePacket::DataFrame(frame) => self.accept(frame, now_ns, out).await,
             PipelinePacket::CapsChanged(caps) => {
                 self.flush_held(out).await?;
@@ -473,6 +478,10 @@ impl MultiInputElement for LiveSync {
 
     fn output_follows_input(&self) -> Option<usize> {
         Some(0)
+    }
+
+    fn may_read_input(&self, _input: usize) -> bool {
+        self.held.is_empty()
     }
 
     // the buffers `sync` holds go out ahead of the change

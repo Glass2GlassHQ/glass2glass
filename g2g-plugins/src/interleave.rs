@@ -15,8 +15,8 @@
 //!
 //! Alignment is by queued samples, not timestamps: each pad's bytes queue, every
 //! push emits the sample prefix all pads have delivered, and the remainder stays
-//! queued (bounded by the runner's per-pad link capacity, as `audiomixer`'s
-//! accumulator is). Output pts runs off the emitted sample count from the first
+//! queued. A pad with more than a second queued beyond the emptiest open one is
+//! not read until the others catch up. Output pts runs off the emitted sample count from the first
 //! pad's first pts, so a rate that does not divide a second never drifts. A pad
 //! at `Eos` contributes silence from there on, so the output spans the longest
 //! pad.
@@ -46,8 +46,8 @@ use g2g_core::{
 };
 
 use crate::audioconvert::{
-    get_pcm_shape_property, samples_to_ns, set_pcm_shape_property, silence_byte,
-    DEFAULT_PCM_FORMAT, DEFAULT_PCM_RATE, PCM_SHAPE_PROPS,
+    at_most_a_second_ahead, get_pcm_shape_property, samples_to_ns, set_pcm_shape_property,
+    silence_byte, DEFAULT_PCM_FORMAT, DEFAULT_PCM_RATE, PCM_SHAPE_PROPS,
 };
 
 // the shape of a fan-in whose mono input pad `i` is channel `i` of the output
@@ -161,6 +161,10 @@ impl Interleave {
         self
     }
 
+    fn open_pads(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.shape.inputs).filter(|&pad| !self.done[pad])
+    }
+
     /// Samples the interleave can commit now: the prefix every still-open pad has
     /// delivered, or, once every pad is at `Eos`, everything left (the shorter
     /// pads drained with silence).
@@ -169,11 +173,7 @@ impl Interleave {
             return 0;
         };
         let queued_samples = |pad: usize| self.queued[pad].len() / per_sample;
-        match (0..self.shape.inputs)
-            .filter(|&pad| !self.done[pad])
-            .map(queued_samples)
-            .min()
-        {
+        match self.open_pads().map(queued_samples).min() {
             Some(open_min) => open_min,
             None => (0..self.shape.inputs)
                 .map(queued_samples)
@@ -260,6 +260,18 @@ impl MultiInputElement for Interleave {
     ) -> Result<ConfigureOutcome, G2gError> {
         self.shape.accept_input(absolute_caps)?;
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        let Ok(per_sample) = self.shape.bytes_per_sample() else {
+            return true;
+        };
+        let queued_samples = |pad: usize| (self.queued[pad].len() / per_sample) as u64;
+        at_most_a_second_ahead(
+            queued_samples(input),
+            self.open_pads().map(queued_samples),
+            self.shape.sample_rate,
+        )
     }
 
     fn output_caps(&self) -> Result<Caps, G2gError> {

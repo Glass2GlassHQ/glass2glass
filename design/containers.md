@@ -2150,7 +2150,7 @@ channel is silently dropped.
 
 `interleave` and `audiointerleave` make input pad `i` channel `i` of the output, with the
 PCM shape set by `format` and `rate`, since a fan-in declares its output before its pads
-negotiate. `interleave` joins the pads by sample count. `audiointerleave` puts each
+negotiate. `interleave` joins the pads by sample count, so it takes no notice of a `Gap`. `audiointerleave` puts each
 buffer at its running time, from 0: a pad that starts late is silent until then, and a
 timestamp more than `alignment-threshold` (40 ms) off the sample count moves the pad once
 it has been off for `discont-wait` (1 s), as in gst. It sends `output-buffer-duration`

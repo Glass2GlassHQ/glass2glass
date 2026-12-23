@@ -1058,6 +1058,23 @@ pub trait MultiInputElement: ElementBound {
         true
     }
 
+    /// Whether the runner may read the next packet of `input` now, asked before
+    /// every read. While it is `false` the input's link fills up and its source
+    /// waits, so an element that queues one input until the others arrive bounds
+    /// its memory with it. Default `true`.
+    ///
+    /// Inputs fed by one source are paused only when the answer is `false` for
+    /// all of them, since a source that waits on one of its branches sends
+    /// nothing on the others. If the answer is `false` for every open input, only
+    /// a [`tick_interval_ns`](Self::tick_interval_ns) tick can change it, so
+    /// without a ticking clock the runner reads them all.
+    ///
+    /// The runners whose inputs share one queue (`run_fanin_session`,
+    /// `run_aggregator_dynamic` and `run_muxer_sink_dynamic`) never ask.
+    fn may_read_input(&self, _input: usize) -> bool {
+        true
+    }
+
     /// Combine one packet from `input` into the merged output.
     ///
     /// A per-input `Eos` is delivered here when that input ends, so a

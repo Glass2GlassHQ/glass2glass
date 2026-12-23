@@ -794,6 +794,36 @@ round-robin, so the existing element-level mergers (`InterleaveMux`, `tsmuxn`,
 `mp4muxn`) are unchanged; the runner arm is the alternative for elements that would
 rather not carry the buffering themselves.
 
+**An input can be paused.** Before each read the arms ask
+`MultiInputElement::may_read_input(input)`. While it is `false` the input's link fills
+and its source waits, so an element that queues one input until the others arrive
+bounds its memory. `muxer_arm`, `muxer_arm_pts` and the terminal `fanin_sink_arm` ask,
+in the cooperative and the threaded runner. `run_fanin_session`,
+`run_aggregator_dynamic` and `run_muxer_sink_dynamic` do not, because their inputs share
+one queue. The PTS-ordered arm always reads an input with nothing queued, since the
+merge waits for it. If every open input is paused, only a deadline tick can change the
+answer, so without a ticking clock the arm reads them all.
+
+Two branches of one demuxer or tee can be further apart than an element's limit, for
+example when a file has one audio track seconds behind the other. Pausing the branch
+that is ahead would block the demuxer, which then never sends what the other branch
+waits for. So the runner groups the inputs of a node by common upstream node
+(`inputs_by_source`) and pauses a group only when the element pauses all of its open
+inputs. Memory then grows by the distance of the branches in the file, and playback
+does not stop. gst-launch 1.28 with a `queue` per branch stops on such a file once the
+tracks are 2 s apart. A risk remains where the graph
+does not show that two sources depend on each other: one application thread that feeds two
+`appsrc`s with `push_blocking`. If it sends one of them more than the limit, the links and
+the 16 feed slots ahead of the other, the call blocks and the other is never fed. Feed them
+from two threads, or keep them within a second of each other (`m3183_appsrc_feeds`).
+
+`audiomixer` and `interleave` pause an input more than one second ahead of the slowest
+open one (`at_most_a_second_ahead`). An ended input does not count, and one that has
+sent nothing counts as standing where the output starts. In `audiomixer` a `Gap` moves its input to the
+end of the gap, and an input whose `Flush` is still to come after another input's is
+always read, because its samples from before the seek can be far ahead
+(`m3183_queued_inputs`). `livesync sync=true` pauses its input while it holds a buffer.
+
 Over the DAG, a node-keyed `GraphCoordinator` walks a sink's re-derived
 allocation proposal upstream through tees via `in_edges` (sources and muxers
 terminate the walk), and a per-edge `graph_downstream_feasibility` snapshot

@@ -295,6 +295,17 @@ pub(crate) fn ns_to_samples(ns: u64, rate: u32) -> u64 {
     ns_to_ticks(ns, rate)
 }
 
+// how far a fan-in that lines its inputs up reads one of them, in sample frames
+pub(crate) fn at_most_a_second_ahead(
+    position: u64,
+    open_positions: impl Iterator<Item = u64>,
+    sample_rate: u32,
+) -> bool {
+    open_positions
+        .min()
+        .is_none_or(|slowest| position <= slowest.saturating_add(u64::from(sample_rate)))
+}
+
 impl AsyncElement for AudioConvert {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
