@@ -12,6 +12,9 @@ use crate::access_unit::lowers_start;
 // matroska and flv stamp blocks in whole milliseconds, so a stamp this close to the count is the count rounded
 const STAMP_ROUNDING_NS: u64 = 1_000_000;
 
+// a base is a whole nanosecond, so a count from it can be this far from an exact stamp
+const BASE_ROUNDING_NS: u64 = 1;
+
 // which upstream timestamps are real: byte sources stamp every chunk 0, so past the first chunk of a timeline 0 is no timestamp
 #[derive(Debug, Default)]
 pub(crate) struct ChunkStamps {
@@ -112,7 +115,8 @@ impl FrameClock {
             }
             self.pending.pop_front();
             let counting = self.samples_since_base > 0;
-            if counting && pts_ns.abs_diff(self.counted_ns()) < STAMP_ROUNDING_NS {
+            let distance_ns = pts_ns.abs_diff(self.counted_ns());
+            if counting && distance_ns < STAMP_ROUNDING_NS && distance_ns != BASE_ROUNDING_NS {
                 continue;
             }
             self.base_ns = pts_ns;

@@ -118,6 +118,10 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
                 self.clock.note_segment(&segment);
                 out.push(PipelinePacket::Segment(segment)).await.map(|_| ())
             }
+            gap @ PipelinePacket::Gap { .. } => {
+                self.drain(element, true, out).await?;
+                out.push(gap).await.map(|_| ())
+            }
             other => out.push(other).await.map(|_| ()),
         }
     }

@@ -253,9 +253,10 @@ Every decoder that holds pictures keeps its inputs in `DecoderInputs`
 (`decoderinputs.rs`), each with the segment it arrived under. A picture is clipped
 to that segment. A new segment is sent on ahead of the first picture decoded
 under it, as gst's video decoder base class does, or at once when no access unit
-is inside the decoder.
+is inside the decoder. `ffmpegdec` sends a `Gap` on in the same place.
 The re-framing video parsers finish the access unit they hold before a segment
 that starts another timeline, so that unit reaches the decoder under its own.
+The audio parsers and the caption extractors also send what they hold ahead of a `Gap`.
 
 `H264DecodeSession` in `h264dpb.rs` is the H.264 reference state both backends
 share: the POC state and the `H264References`

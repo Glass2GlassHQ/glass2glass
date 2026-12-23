@@ -305,6 +305,10 @@ impl AsyncElement for Ac3Parse {
                     self.clock.note_segment(&segment);
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.drain(true, out).await?;
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

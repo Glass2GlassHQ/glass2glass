@@ -478,6 +478,12 @@ impl AsyncElement for MpegAudioParse {
                     };
                     out.push(PipelinePacket::Segment(segment)).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    if !self.buf.is_empty() {
+                        self.drain(true, out).await?;
+                    }
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

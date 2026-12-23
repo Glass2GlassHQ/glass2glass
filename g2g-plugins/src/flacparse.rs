@@ -656,6 +656,10 @@ impl AsyncElement for FlacParse {
                     }
                 }
                 PipelinePacket::CapsChanged(_) => {}
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.flush_last_frame(out).await?;
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

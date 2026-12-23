@@ -2023,6 +2023,10 @@ impl AsyncElement for FfmpegVideoDec {
                     let outcome = self.pts_to_input.add_segment(seg, out).await?;
                     self.act_on_qos(&outcome);
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    let outcome = self.pts_to_input.add_gap(gap, out).await?;
+                    self.act_on_qos(&outcome);
+                }
                 other => {
                     self.push_downstream(out, other).await?;
                     return Ok(());

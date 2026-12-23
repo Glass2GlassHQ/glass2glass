@@ -181,6 +181,8 @@ libraries installed.
   the SPS and cut the picture afterwards, as `mfh264dec` does.
 - `v4l2slh264dec` sets up its queues again on a mid-stream size change instead of
   refusing the stream.
+- Send a `Gap` on behind the pictures held for reordering, with
+  `DecoderInputs::add_gap`, in the video decoders other than `ffmpegdec`.
 - **Decoder features:**
   - H.264 field pictures (PAFF) on `v4l2slh264dec`.
   - Field-coded H.265 (`field_seq_flag`): an alternate-field interlace mode in

@@ -931,6 +931,12 @@ impl AsyncElement for AacParse {
                     }
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    if self.framing == Framing::Adts {
+                        self.drain(true, out).await?;
+                    }
+                    out.push(gap).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

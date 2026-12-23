@@ -29,10 +29,18 @@ pub(crate) fn woven_fields(top_field_first: bool) -> g2g_core::Interlace {
     }
 }
 
+// numbered by the segments and gaps sent into the decoder so far
 #[derive(Debug, Default, Clone, Copy)]
 struct NumberedSegment {
     number: u64,
     segment: Segment,
+}
+
+#[derive(Debug)]
+struct UnsentEvent {
+    // in force once the event is out
+    segment: NumberedSegment,
+    packet: PipelinePacket,
 }
 
 // what an output picture inherits from the access unit it decodes
@@ -55,14 +63,14 @@ struct TakenInput {
     arrival_ns: u64,
 }
 
-// the access units inside a decoder, and the segments that wait for the pictures ahead of them
+// the access units inside a decoder, and the segments and gaps that wait for the pictures ahead of them
 #[derive(Debug, Default)]
 pub(crate) struct DecoderInputs {
     by_pts: PendingByPts<DecoderInput>,
     last_taken: Option<TakenInput>,
     newest: NumberedSegment,
     sent: NumberedSegment,
-    unsent: VecDeque<NumberedSegment>,
+    unsent: VecDeque<UnsentEvent>,
 }
 
 impl DecoderInputs {
@@ -109,9 +117,12 @@ impl DecoderInputs {
         out: &mut dyn OutputSink,
     ) -> Result<PushOutcome, G2gError> {
         let mut outcome = PushOutcome::Accepted;
-        while let Some(next) = self.unsent.pop_front_if(|next| next.number <= number) {
-            self.sent = next;
-            outcome = out.push(PipelinePacket::Segment(next.segment)).await?;
+        while let Some(next) = self
+            .unsent
+            .pop_front_if(|next| next.segment.number <= number)
+        {
+            self.sent = next.segment;
+            outcome = out.push(next.packet).await?;
         }
         Ok(outcome)
     }
@@ -138,11 +149,36 @@ impl DecoderInputs {
         segment: Segment,
         out: &mut dyn OutputSink,
     ) -> Result<PushOutcome, G2gError> {
+        self.add_event(segment, PipelinePacket::Segment(segment), out)
+            .await
+    }
+
+    #[cfg(all(
+        any(target_os = "linux", target_os = "macos", windows),
+        feature = "ffmpeg"
+    ))]
+    pub(crate) async fn add_gap(
+        &mut self,
+        gap: PipelinePacket,
+        out: &mut dyn OutputSink,
+    ) -> Result<PushOutcome, G2gError> {
+        self.add_event(self.newest.segment, gap, out).await
+    }
+
+    async fn add_event(
+        &mut self,
+        segment: Segment,
+        packet: PipelinePacket,
+        out: &mut dyn OutputSink,
+    ) -> Result<PushOutcome, G2gError> {
         self.newest = NumberedSegment {
             number: self.newest.number + 1,
             segment,
         };
-        self.unsent.push_back(self.newest);
+        self.unsent.push_back(UnsentEvent {
+            segment: self.newest,
+            packet,
+        });
         if self.by_pts.is_empty() {
             return self.send_all_segments(out).await;
         }

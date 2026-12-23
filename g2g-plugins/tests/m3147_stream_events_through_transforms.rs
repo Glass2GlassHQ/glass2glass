@@ -64,14 +64,12 @@ const TAKES: &[(&str, &[&str])] = &[
 const TIMING_ONLY_PREFIXES: &[&str] = &["aacdec", "clockoverlay", "ffmpegaudiodec", "rtp"];
 
 const KNOWN: &[Known<Scenario>] = &[
-    known("aacparse", Scenario::Gap, Every, NewBug),
     known(
         "aacparse",
         Scenario::LoweredSegment,
         Every,
         Deliberate(SendsHeldFrameEarly),
     ),
-    known("ac3parse", Scenario::Gap, Every, NewBug),
     known(
         "ac3parse",
         Scenario::LoweredSegment,
@@ -273,10 +271,8 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known("ffmpegdec", Scenario::Gap, Every, NewBug),
     known("flacenc", Scenario::SegmentBack, Every, NewBug),
     known("flacenc", Scenario::Gap, Every, NewBug),
-    known("flacparse", Scenario::Gap, Every, NewBug),
     known(
         "flacparse",
         Scenario::LoweredSegment,
@@ -344,8 +340,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WaitsForNextPicture),
     ),
-    known("h264ccextractor", Scenario::Gap, Every, NewBug),
-    known("h265ccextractor", Scenario::Gap, Every, NewBug),
     known(
         "id3demux",
         Scenario::FlushingSeek,
@@ -384,7 +378,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("mpegaudioparse", Scenario::Gap, Every, NewBug),
     known(
         "mpegaudioparse",
         Scenario::LoweredSegment,

@@ -181,6 +181,11 @@ impl<C: NalCodec> AsyncElement for CodecCcExtractor<C> {
                     self.last_segment = Some(segment);
                     out.push(PipelinePacket::Segment(segment)).await.map(|_| ())
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    let shown = self.order.flush();
+                    self.emit(shown, out).await?;
+                    out.push(gap).await.map(|_| ())
+                }
                 other => out.push(other).await.map(|_| ()),
             }
         })
