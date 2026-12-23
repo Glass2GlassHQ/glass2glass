@@ -16,9 +16,10 @@ use g2g_core::runtime::{PadKind, PadRequest};
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, Frame, G2gError,
     MultiInputElement, MultiOutputElement, MultiOutputSink, OutputSink, PipelinePacket,
-    RawVideoFormat, VideoCodec,
+    RawVideoFormat, Segment, VideoCodec,
 };
 
+use crate::access_unit::lowers_start;
 use crate::st2038ancdemux::{forward_to_every_port, push_to_ports};
 use crate::st2038extractor::{extractor_ports, name_extractor_ports, ports_where, ExtractorPort};
 use crate::uncompressedvideo::raw_video_placeholder_caps;
@@ -225,6 +226,7 @@ struct InputTimeline {
     flushes: u64,
     segments: u64,
     segment_has_pictures: bool,
+    last_segment: Option<Segment>,
 }
 
 impl InputTimeline {
@@ -237,7 +239,11 @@ impl InputTimeline {
         }
     }
 
-    fn begin_segment(&mut self) {
+    fn follow_segment(&mut self, segment: Segment) {
+        let last = self.last_segment.replace(segment);
+        if last.is_some_and(|last| lowers_start(&last, &segment)) {
+            return;
+        }
         // inputs from two sources can open with different numbers of segments
         self.segments += u64::from(core::mem::take(&mut self.segment_has_pictures));
     }
@@ -374,8 +380,8 @@ impl AlphaCombine {
                 position
             }
             PipelinePacket::Gap { pts_ns, .. } => self.alpha_timeline.at(pts_ns),
-            PipelinePacket::Segment(_) => {
-                self.alpha_timeline.begin_segment();
+            PipelinePacket::Segment(segment) => {
+                self.alpha_timeline.follow_segment(segment);
                 return Ok(());
             }
             PipelinePacket::Eos => {
@@ -512,9 +518,10 @@ impl MultiInputElement for AlphaCombine {
                         position,
                     });
                 }
-                (Self::COLOR, segment @ PipelinePacket::Segment(_)) => {
-                    self.color_timeline.begin_segment();
-                    self.held_color.push_back(HeldColor::Control(segment));
+                (Self::COLOR, PipelinePacket::Segment(segment)) => {
+                    self.color_timeline.follow_segment(segment);
+                    self.held_color
+                        .push_back(HeldColor::Control(PipelinePacket::Segment(segment)));
                 }
                 (Self::COLOR, packet) => self.held_color.push_back(HeldColor::Control(packet)),
                 (_, packet) => self.take_alpha_packet(packet)?,
