@@ -23,7 +23,7 @@ use g2g_core::{AsyncElement, Caps, Interlace, PipelinePacket, VideoCodec};
 use g2g_plugins::vulkanvideo::{
     extract_h265_parameter_sets, open_h265_decode_device, VulkanVideoPlayer,
 };
-use vulkan_element::{access_unit, compressed_caps, configured_decoder, on_a_gpu_that_decodes};
+use vulkan_element::{access_unit, configured_decoder, on_a_gpu_that_decodes};
 
 const FIELD_PICTURES: &[u8] = include_bytes!("fixtures/h264_96x64_field_pictures.h264");
 const FIELD_PICTURE: (u32, u32) = (96, 64);
@@ -106,7 +106,7 @@ fn vulkanvideodec_puts_the_field_order_in_its_caps() {
 ))]
 fn configured<E: AsyncElement>(mut decoder: E, codec: VideoCodec, picture: (u32, u32)) -> E {
     decoder
-        .configure_pipeline(&compressed_caps(codec, picture))
+        .configure_pipeline(&vulkan_element::compressed_caps(codec, picture))
         .expect("configure opens the decode device");
     decoder
 }
@@ -136,7 +136,7 @@ fn mfh264dec_puts_the_field_order_in_its_caps() {
 fn nvdec_puts_the_field_order_in_its_caps() {
     use g2g_plugins::nvdec::NvDec;
     on_a_gpu_that_decodes(VideoCodec::H264, || {
-        let caps = compressed_caps(VideoCodec::H264, FIELD_PICTURE);
+        let caps = vulkan_element::compressed_caps(VideoCodec::H264, FIELD_PICTURE);
         if let Err(error) = NvDec::new().configure_pipeline(&caps) {
             eprintln!("skipping: {error:?}");
             return;
