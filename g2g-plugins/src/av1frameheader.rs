@@ -358,6 +358,7 @@ pub struct Av1FrameHeader {
     pub order_hint: u8,
     pub primary_ref_frame: u8,
     pub refresh_frame_flags: u8,
+    pub frame_refs_short_signaling: bool,
     pub ref_frame_idx: [i8; AV1_REFS_PER_FRAME],
     pub frame_width: u32,
     pub frame_height: u32,
@@ -1289,6 +1290,44 @@ pub(crate) fn av1_relative_dist(order_hint_bits: u32, a: i32, b: i32) -> i32 {
     (diff & (m - 1)) - (diff & m)
 }
 
+fn av1_frame_refs(
+    distances: &[i32; AV1_NUM_REF_FRAMES],
+    last_frame_idx: usize,
+    gold_frame_idx: usize,
+) -> [i8; AV1_REFS_PER_FRAME] {
+    const LAST: usize = 0;
+    const LAST2: usize = 1;
+    const LAST3: usize = 2;
+    const GOLDEN: usize = 3;
+    const BWDREF: usize = 4;
+    const ALTREF2: usize = 5;
+    const ALTREF: usize = 6;
+    let mut names: [Option<usize>; AV1_REFS_PER_FRAME] = [None; AV1_REFS_PER_FRAME];
+    names[LAST] = Some(last_frame_idx);
+    names[GOLDEN] = Some(gold_frame_idx);
+
+    // set_frame_refs() (AV1 spec 7.8) takes the last slot of equal latest hints and the first of equal earliest
+    let distance = |&slot: &usize| distances[slot];
+    let unused = |names: &[Option<usize>; AV1_REFS_PER_FRAME]| {
+        let names = *names;
+        (0..AV1_NUM_REF_FRAMES).filter(move |&slot| !names.contains(&Some(slot)))
+    };
+    let backward = |slot: &usize| distances[*slot] >= 0;
+    let forward = |slot: &usize| distances[*slot] < 0;
+    names[ALTREF] = unused(&names).filter(backward).max_by_key(distance);
+    names[BWDREF] = unused(&names).filter(backward).min_by_key(distance);
+    names[ALTREF2] = unused(&names).filter(backward).min_by_key(distance);
+    for name in [LAST2, LAST3, BWDREF, ALTREF2, ALTREF] {
+        if names[name].is_none() {
+            names[name] = unused(&names).filter(forward).max_by_key(distance);
+        }
+    }
+    let earliest = (0..AV1_NUM_REF_FRAMES)
+        .min_by_key(distance)
+        .expect("AV1 has eight reference slots");
+    names.map(|slot| slot.unwrap_or(earliest) as i8)
+}
+
 /// The leading fields of an AV1 frame header (spec 5.9.2), enough to classify a
 /// coded frame by type and whether it is shown. The full uncompressed header
 /// (frame size, tile info, quant, loop filter, ...) belongs to the DPB decode
@@ -1403,6 +1442,7 @@ pub(crate) fn parse_av1_layer_frame_header(
         order_hint: 0,
         primary_ref_frame: AV1_PRIMARY_REF_NONE,
         refresh_frame_flags: 0,
+        frame_refs_short_signaling: false,
         ref_frame_idx: [-1; AV1_REFS_PER_FRAME],
         frame_width: 0,
         frame_height: 0,
@@ -1647,17 +1687,19 @@ pub(crate) fn parse_av1_layer_frame_header(
             fh.allow_intrabc = br.read_bit()? == 1;
         }
     } else {
-        let mut frame_refs_short_signaling = false;
         if seq.enable_order_hint {
-            frame_refs_short_signaling = br.read_bit()? == 1;
-            if frame_refs_short_signaling {
-                // last_frame_idx + gold_frame_idx then set_frame_refs(): not in the
-                // target streams, reject rather than guess the derived indices.
-                return None;
+            fh.frame_refs_short_signaling = br.read_bit()? == 1;
+            if fh.frame_refs_short_signaling {
+                let last_frame_idx = br.read_bits(3)? as usize;
+                let gold_frame_idx = br.read_bits(3)? as usize;
+                let distances = refs.order_hint.map(|hint| {
+                    av1_relative_dist(order_hint_bits, i32::from(hint), i32::from(fh.order_hint))
+                });
+                fh.ref_frame_idx = av1_frame_refs(&distances, last_frame_idx, gold_frame_idx);
             }
         }
         for i in 0..AV1_REFS_PER_FRAME {
-            if !frame_refs_short_signaling {
+            if !fh.frame_refs_short_signaling {
                 fh.ref_frame_idx[i] = br.read_bits(3)? as i8;
             }
             if seq.frame_id_numbers_present_flag {

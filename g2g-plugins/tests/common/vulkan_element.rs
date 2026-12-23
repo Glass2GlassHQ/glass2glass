@@ -46,6 +46,16 @@ pub(crate) fn access_unit(bytes: Vec<u8>, index: usize) -> PipelinePacket {
     ))
 }
 
+pub(crate) fn frames(packets: &[PipelinePacket]) -> Vec<&Frame> {
+    packets
+        .iter()
+        .filter_map(|packet| match packet {
+            PipelinePacket::DataFrame(frame) => Some(frame),
+            _ => None,
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub(crate) struct Decoded {
     pub(crate) packets: Vec<PipelinePacket>,
@@ -54,13 +64,7 @@ pub(crate) struct Decoded {
 
 impl Decoded {
     pub(crate) fn frames(&self) -> Vec<&Frame> {
-        self.packets
-            .iter()
-            .filter_map(|packet| match packet {
-                PipelinePacket::DataFrame(frame) => Some(frame),
-                _ => None,
-            })
-            .collect()
+        frames(&self.packets)
     }
 
     pub(crate) fn system_pictures(&self) -> Vec<&[u8]> {

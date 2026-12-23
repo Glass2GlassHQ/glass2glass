@@ -2153,7 +2153,7 @@ pub fn to_std_av1_picture_info(
     flags.set_frame_size_override_flag(fh.frame_size_override_flag as u32);
     flags.set_buffer_removal_time_present_flag(0);
     flags.set_allow_intrabc(fh.allow_intrabc as u32);
-    flags.set_frame_refs_short_signaling(0);
+    flags.set_frame_refs_short_signaling(fh.frame_refs_short_signaling as u32);
     flags.set_allow_high_precision_mv(fh.allow_high_precision_mv as u32);
     flags.set_is_motion_mode_switchable(fh.is_motion_mode_switchable as u32);
     flags.set_use_ref_frame_mvs(fh.use_ref_frame_mvs as u32);
