@@ -38,7 +38,7 @@ use g2g_core::{
     OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
 };
 
-use crate::audioconvert::silence_byte;
+use crate::audioconvert::{frame_bytes, samples_to_ns, silence_byte};
 use crate::compositor::frame_period_ns;
 
 /// gst's `latency` default: no extra slack before a missing buffer is filled in.
@@ -224,6 +224,21 @@ impl LiveSync {
         }
     }
 
+    fn audio_span_ns(&self, frame: &Frame) -> Option<u64> {
+        let Some(Caps::Audio {
+            format,
+            channels,
+            sample_rate,
+            ..
+        }) = self.configured
+        else {
+            return None;
+        };
+        let bytes_per_frame = frame_bytes(format, channels).filter(|bytes| *bytes > 0)?;
+        let samples = frame.domain.as_system_slice()?.len() / bytes_per_frame;
+        (sample_rate > 0).then(|| samples_to_ns(samples as u64, sample_rate))
+    }
+
     fn adopt(&mut self, caps: &Caps) {
         self.silence = match caps {
             Caps::Audio { format, .. } => Some(silence_byte(*format)),
@@ -369,7 +384,10 @@ impl LiveSync {
             frame.timing.pts_ns = pts_ns;
         }
         let duration_ns = match frame.timing.duration_ns {
-            0 => self.video_period_ns().unwrap_or(self.last_duration_ns),
+            0 => self
+                .video_period_ns()
+                .or_else(|| self.audio_span_ns(&frame))
+                .unwrap_or(self.last_duration_ns),
             stamped_ns => stamped_ns,
         };
         // next_due_ns is 0 until the first buffer, so that one is never held
@@ -408,8 +426,19 @@ impl LiveSync {
                 if self.emitted_caps.as_ref() == Some(&caps) {
                     return Ok(());
                 }
+                // a filler made of it would not match the new caps
+                self.last_frame = None;
                 self.emitted_caps = Some(caps.clone());
                 out.push(PipelinePacket::CapsChanged(caps)).await?;
+                Ok(())
+            }
+            PipelinePacket::Flush => {
+                self.held.clear();
+                self.last_frame = None;
+                self.next_pts_ns = None;
+                self.next_due_ns = 0;
+                self.segment_offset_ns = 0;
+                out.push(PipelinePacket::Flush).await?;
                 Ok(())
             }
             other => {
@@ -444,6 +473,11 @@ impl MultiInputElement for LiveSync {
 
     fn output_follows_input(&self) -> Option<usize> {
         Some(0)
+    }
+
+    // the buffers `sync` holds go out ahead of the change
+    fn forwards_caps_changes(&self) -> bool {
+        true
     }
 
     /// One output buffer period, so a stall is noticed within one buffer of when

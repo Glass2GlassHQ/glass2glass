@@ -31,8 +31,8 @@ use alloc::vec::Vec;
 
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata,
-    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, ANY_CHANNELS,
+    G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, ANY_CHANNELS,
 };
 
 use core::ffi::c_int;
@@ -41,6 +41,7 @@ use core::ptr::NonNull;
 use opusic_sys as ffi;
 
 use crate::audioinputspan::AudioInputSpan;
+use crate::encoder_base::{EncodedPacket, PacketPayload};
 use crate::opusdec::ChannelMapping;
 use crate::opusparse::OPUS_RATE_HZ;
 
@@ -327,6 +328,34 @@ impl Drop for Encoder {
     }
 }
 
+#[derive(Debug)]
+struct ReplacedStream {
+    caps: Caps,
+    tail: Option<OpusPacket>,
+}
+
+#[derive(Debug)]
+struct OpusPacket {
+    data: Vec<u8>,
+    pts_ns: u64,
+    // a decoder and a muxer drop what the last packet has past it
+    duration_ns: u64,
+}
+
+impl EncodedPacket for OpusPacket {
+    fn pts_ns(&self) -> u64 {
+        self.pts_ns
+    }
+
+    fn duration_ns(&self) -> u64 {
+        self.duration_ns
+    }
+
+    fn into_domain(self) -> MemoryDomain {
+        self.data.into_domain()
+    }
+}
+
 /// Encodes raw interleaved S16LE PCM into an Opus elementary stream.
 ///
 /// # Example
@@ -378,6 +407,8 @@ pub struct OpusEnc {
     next_pts_ns: Option<u64>,
     // `None` until the first sample of a stream
     input: Option<AudioInputSpan>,
+    // the last packet of an input whose caps have changed since
+    replaced: Option<ReplacedStream>,
     caps_sent: bool,
     input_arrivals: crate::ptsmap::PendingByPts<u64>,
     emitted: u64,
@@ -429,6 +460,7 @@ impl OpusEnc {
             buf_f32: Vec::new(),
             next_pts_ns: None,
             input: None,
+            replaced: None,
             caps_sent: false,
             input_arrivals: Default::default(),
             emitted: 0,
@@ -646,16 +678,23 @@ impl OpusEnc {
         }
     }
 
-    /// Drain as many full frames as the buffer holds, returning `(packet, pts)`
-    /// for each. PTS advances one frame duration per packet from the anchor.
-    fn drain_frames(&mut self) -> Result<Vec<(Vec<u8>, u64)>, G2gError> {
+    /// Drain as many full frames as the buffer holds. PTS advances one frame duration per packet from the anchor.
+    fn drain_frames(&mut self) -> Result<Vec<OpusPacket>, G2gError> {
         let mut packets = Vec::new();
-        while let Some(packet) = self.encode_next()? {
-            let pts = self.next_pts_ns.unwrap_or(0);
-            self.next_pts_ns = Some(pts + self.frame_size.nanos());
-            packets.push((packet, pts));
+        while let Some(data) = self.encode_next()? {
+            packets.push(self.timed(data, self.frame_size.samples()));
         }
         Ok(packets)
+    }
+
+    fn timed(&mut self, data: Vec<u8>, samples: usize) -> OpusPacket {
+        let pts_ns = self.next_pts_ns.unwrap_or(0);
+        self.next_pts_ns = Some(pts_ns + self.frame_size.nanos());
+        OpusPacket {
+            data,
+            pts_ns,
+            duration_ns: g2g_core::time::ticks_to_ns(samples as u64, OPUS_RATE_HZ),
+        }
     }
 
     // libopus holds back its last input samples until more come after them
@@ -672,21 +711,20 @@ impl OpusEnc {
 
     /// At EOS, zero-pad a partial tail to one full frame and encode it, so the
     /// final samples are not dropped. Returns the flushed packet, if any.
-    fn flush(&mut self) -> Result<Option<(Vec<u8>, u64)>, G2gError> {
+    fn flush(&mut self) -> Result<Option<OpusPacket>, G2gError> {
         if self.buf.is_empty() && self.buf_f32.is_empty() {
             return Ok(None);
         }
         let frame_len = self.frame_len();
+        let samples = (self.buf.len() + self.buf_f32.len()) / usize::from(self.channels);
         // pad with silence to a whole frame
         if self.in_f32 {
             self.buf_f32.resize(frame_len, 0.0);
         } else {
             self.buf.resize(frame_len, 0);
         }
-        let packet = self.encode_next()?.expect("padded to a full frame");
-        let pts = self.next_pts_ns.unwrap_or(0);
-        self.next_pts_ns = Some(pts + self.frame_size.nanos());
-        Ok(Some((packet, pts)))
+        let data = self.encode_next()?.expect("padded to a full frame");
+        Ok(Some(self.timed(data, samples)))
     }
 
     fn input_frame_bytes(&self) -> usize {
@@ -709,7 +747,7 @@ impl OpusEnc {
 
     async fn emit(
         &mut self,
-        packets: Vec<(Vec<u8>, u64)>,
+        packets: Vec<OpusPacket>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let caps = self.output_caps();
@@ -776,11 +814,22 @@ impl AsyncElement for OpusEnc {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (in_f32, mapping) = Self::pcm_shape(absolute_caps).ok_or(G2gError::CapsMismatch)?;
+        if self.enc.is_some() {
+            if (self.in_f32, self.channels) == (in_f32, mapping.channels()) {
+                return Ok(ConfigureOutcome::Accepted);
+            }
+            self.replaced = Some(ReplacedStream {
+                caps: self.output_caps(),
+                tail: self.flush()?,
+            });
+            self.next_pts_ns = None;
+            self.input = None;
+        }
         self.in_f32 = in_f32;
         let mut enc = Encoder::new(&mapping, self.audio_type.application())?;
         enc.set(
             ffi::OPUS_SET_BITRATE_REQUEST,
-            self.bitrate.unwrap_or(ffi::OPUS_AUTO),
+            self.applied_bps.or(self.bitrate).unwrap_or(ffi::OPUS_AUTO),
         )?;
         enc.set(ffi::OPUS_SET_COMPLEXITY_REQUEST, i32::from(self.complexity))?;
         self.bitrate_type.apply(&mut enc)?;
@@ -955,6 +1004,18 @@ impl AsyncElement for OpusEnc {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
+            }
+            if let Some(ReplacedStream { caps, tail }) = self.replaced.take() {
+                crate::encoder_base::emit_packets(
+                    &mut self.caps_sent,
+                    &mut self.emitted,
+                    &mut self.input_arrivals,
+                    tail.into_iter().collect::<Vec<_>>(),
+                    &caps,
+                    out,
+                )
+                .await?;
+                self.caps_sent = false;
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {

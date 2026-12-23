@@ -227,6 +227,8 @@ pub struct AudioResample {
     emitted: u64,
     // where the last output frame's samples end, the pts of the EOS tail frame
     next_output_pts_ns: u64,
+    // the last output of an input whose caps have changed since
+    replaced_tail: Option<Frame>,
 }
 
 impl AudioResample {
@@ -255,6 +257,7 @@ impl AudioResample {
             last_caps: None,
             emitted: 0,
             next_output_pts_ns: 0,
+            replaced_tail: None,
         }
     }
 
@@ -361,9 +364,10 @@ impl AsyncElement for AudioResample {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (format, channels, rate) = self.accept_input(absolute_caps)?;
+        self.replaced_tail = self.tail_frame()?;
+        self.reset_state();
         self.input = Some((format, channels, rate));
         self.channel_layout = declared_layout(absolute_caps)?;
-        self.reset_state();
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -390,6 +394,9 @@ impl AsyncElement for AudioResample {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
+            }
+            if let Some(tail) = self.replaced_tail.take() {
+                out.push(PipelinePacket::DataFrame(tail)).await?;
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
@@ -461,24 +468,8 @@ impl AsyncElement for AudioResample {
                 // of Eos. Flush the pending final-window output, then let the
                 // runner emit Eos (do not re-emit it here).
                 PipelinePacket::Eos => {
-                    if let Some(tail) = self.flush_tail()? {
-                        let (format, channels, _) = self.input.ok_or(G2gError::NotConfigured)?;
-                        let out_rate = self.out_rate().ok_or(G2gError::NotConfigured)?;
-                        let tail_samples = tail.len() / output_frame_bytes(format, channels)?;
-                        let pts_ns = self.next_output_pts_ns;
-                        let out_frame = Frame {
-                            domain: MemoryDomain::System(SystemSlice::from_boxed(tail)),
-                            timing: FrameTiming {
-                                pts_ns,
-                                dts_ns: pts_ns,
-                                duration_ns: ticks_to_ns(tail_samples as u64, out_rate),
-                                ..FrameTiming::default()
-                            },
-                            sequence: self.emitted,
-                            meta: Default::default(),
-                        };
-                        self.emitted += 1;
-                        out.push(PipelinePacket::DataFrame(out_frame)).await?;
+                    if let Some(tail) = self.tail_frame()? {
+                        out.push(PipelinePacket::DataFrame(tail)).await?;
                     }
                 }
                 other => {
@@ -673,6 +664,29 @@ impl AudioResample {
             rel += step;
         }
         rel
+    }
+
+    fn tail_frame(&mut self) -> Result<Option<Frame>, G2gError> {
+        let Some(tail) = self.flush_tail()? else {
+            return Ok(None);
+        };
+        let (format, channels, _) = self.input.ok_or(G2gError::NotConfigured)?;
+        let out_rate = self.out_rate().ok_or(G2gError::NotConfigured)?;
+        let tail_samples = tail.len() / output_frame_bytes(format, channels)?;
+        let pts_ns = self.next_output_pts_ns;
+        let frame = Frame {
+            domain: MemoryDomain::System(SystemSlice::from_boxed(tail)),
+            timing: FrameTiming {
+                pts_ns,
+                dts_ns: pts_ns,
+                duration_ns: ticks_to_ns(tail_samples as u64, out_rate),
+                ..FrameTiming::default()
+            },
+            sequence: self.emitted,
+            meta: Default::default(),
+        };
+        self.emitted += 1;
+        Ok(Some(frame))
     }
 
     /// At end of stream, emit the output samples the per-buffer loop deferred:

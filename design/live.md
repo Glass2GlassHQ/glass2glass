@@ -1600,7 +1600,8 @@ The tick period is one output buffer, the frame period of the negotiated
 `output_follows_input` makes the output caps the input's. On a tick past a
 buffer's due time plus `latency` the element emits a filler at the next PTS and
 counts it in `duplicate`: for video the last frame again, refcounted rather than
-copied, and for PCM audio a silence run the size and span of the last buffer.
+copied, and for PCM audio a silence run the size and span of the last buffer. A
+flush starts the timeline again from the next buffer.
 
 A frame behind the timeline already emitted is dropped and counted in `drop`,
 unless it is more than `late-threshold` behind, in which case the output timeline

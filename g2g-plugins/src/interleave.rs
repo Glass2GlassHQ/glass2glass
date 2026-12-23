@@ -115,11 +115,7 @@ impl Interleave {
     }
 
     fn accept_input(&self, caps: &Caps) -> Result<(), G2gError> {
-        if caps == &self.input_caps() {
-            Ok(())
-        } else {
-            Err(G2gError::CapsMismatch)
-        }
+        caps.intersect(&self.input_caps()).map(|_| ())
     }
 
     /// Samples the interleave can commit now: the prefix every still-open pad has

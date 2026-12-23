@@ -33,6 +33,9 @@ use g2g_core::{
 use crate::audioconvert::{ns_to_samples, samples_to_ns};
 use crate::fifobuffer::FifoBuffer;
 
+// matroska rounds timestamps to a millisecond
+const ROUNDED_STAMP_NS: u64 = 1_000_000;
+
 /// # Example
 ///
 /// ```no_run
@@ -114,7 +117,13 @@ impl AudioMixer {
         let pts_frame = pts_ns.map_or(self.acc_start, |pts_ns| {
             ns_to_samples(pts_ns, self.sample_rate)
         });
-        let start = pts_frame.max(self.end_frame[input]);
+        let end_frame = self.end_frame[input];
+        let rounding = ns_to_samples(ROUNDED_STAMP_NS, self.sample_rate);
+        let start = if end_frame > 0 && pts_frame < end_frame + rounding {
+            end_frame
+        } else {
+            pts_frame
+        };
 
         if !self.started {
             self.acc_start = start;
