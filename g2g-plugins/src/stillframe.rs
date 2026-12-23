@@ -35,19 +35,37 @@ pub(crate) type FrameLength = fn(&[u8]) -> Result<Option<usize>, G2gError>;
 /// A buffer that already holds exactly one image passes through with a single
 /// copy; anything else accumulates until the format's own length says the image
 /// is complete, so a source's read size never decides whether a file decodes.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ImageAssembler {
     pending: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl Default for ImageAssembler {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            max_bytes: MAX_ENCODED_BYTES,
+        }
+    }
 }
 
 impl ImageAssembler {
+    #[cfg(feature = "openexr")]
+    pub(crate) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            ..Self::default()
+        }
+    }
+
     /// Take one buffer of the stream and hand back every image it completed.
     pub(crate) fn push(
         &mut self,
         bytes: &[u8],
         frame_length: FrameLength,
     ) -> Result<Vec<Vec<u8>>, G2gError> {
-        if self.pending.len().saturating_add(bytes.len()) > MAX_ENCODED_BYTES {
+        if self.pending.len().saturating_add(bytes.len()) > self.max_bytes {
             return Err(G2gError::CapsMismatch);
         }
         self.pending.extend_from_slice(bytes);
@@ -69,7 +87,7 @@ impl ImageAssembler {
         frame_length: FrameLength,
         signatures: &[&[u8]],
     ) -> Result<Vec<Vec<u8>>, G2gError> {
-        if self.pending.len().saturating_add(bytes.len()) > MAX_ENCODED_BYTES {
+        if self.pending.len().saturating_add(bytes.len()) > self.max_bytes {
             return Err(G2gError::CapsMismatch);
         }
         self.pending.extend_from_slice(bytes);

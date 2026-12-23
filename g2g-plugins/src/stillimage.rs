@@ -77,7 +77,7 @@ pub(crate) fn rgba_byte_size(width: u32, height: u32) -> Result<usize, G2gError>
 /// change size mid-stream).
 #[derive(Debug, Default)]
 pub(crate) struct StillImageOutput {
-    out_dims: Option<(RawVideoFormat, u32, u32)>,
+    caps: Option<Caps>,
     sequence: u64,
 }
 
@@ -113,18 +113,28 @@ impl StillImageOutput {
         timing: FrameTiming,
     ) -> Result<(), G2gError> {
         let (width, height) = dims;
-        if self.out_dims != Some((format, width, height)) {
-            out.push(PipelinePacket::CapsChanged(Caps::RawVideo {
-                format,
-                width: Dim::Fixed(width),
-                height: Dim::Fixed(height),
-                framerate: framerate.clone(),
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            }))
-            .await?;
-            self.out_dims = Some((format, width, height));
+        let caps = Caps::RawVideo {
+            format,
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            framerate: framerate.clone(),
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+        };
+        self.push_with_caps(out, pixels, caps, timing).await
+    }
+
+    pub(crate) async fn push_with_caps(
+        &mut self,
+        out: &mut dyn OutputSink,
+        pixels: Vec<u8>,
+        caps: Caps,
+        timing: FrameTiming,
+    ) -> Result<(), G2gError> {
+        if self.caps.as_ref() != Some(&caps) {
+            out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
+            self.caps = Some(caps);
         }
         let frame = Frame::from_system_bytes(pixels, timing, self.sequence);
         self.sequence += 1;

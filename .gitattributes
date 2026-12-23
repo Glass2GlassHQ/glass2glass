@@ -4,3 +4,4 @@
 *.pl text eol=lf
 # git takes a raw picture with no zero byte for text.
 g2g-plugins/tests/fixtures/*.raw binary
+g2g-plugins/tests/fixtures/*.rgba64 binary

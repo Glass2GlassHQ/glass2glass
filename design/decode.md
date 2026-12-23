@@ -537,6 +537,18 @@ per second, gives every picture an equal share, and needs a fixed frame rate.
 always name a matrix, so a decoder can tell RGB from YCbCr 4:4:4. The crate does not
 encode HTJ2K.
 
+## OpenExrDec
+
+`openexrdec` (feature `openexr`) decodes OpenEXR with the pure-Rust `exr` crate to
+RGBA with 16 or 8 bits, scaled as gst scales it: 1.0 and above is the largest value.
+A picture with only a `Y` channel becomes gray. It reads the first part and the
+largest level of scan line and tiled files. Deep data and subsampled channels fail.
+The pixel aspect ratio of the file is on the output caps.
+
+A file can be cut into buffers anywhere: its end follows from the chunk offsets.
+Before anything is decoded a file is limited to 512 MiB, a picture to 16384 a side
+and 256 MiB of RGBA with 16 bits, and all its samples to 2 GiB.
+
 ## FfmpegVideoEnc
 
 `FfmpegVideoEnc` (`g2g-plugins/src/ffmpegenc.rs`, feature `ffmpeg`,

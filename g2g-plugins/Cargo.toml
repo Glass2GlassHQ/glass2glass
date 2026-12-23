@@ -29,7 +29,7 @@ linux-full = [
     "remote", "remote-ws", "webtransport", "moqt", "ipcpipeline",
     "http-src", "http-client-sink", "hls", "dash", "route",
     "ffmpeg", "ffmpeg-long-tail", "v4l2",
-    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex", "json-lines", "qroverlay", "zxing", "svg",
+    "opus", "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "openh264", "webrtcdsp", "vpx", "av1-encode", "mjpeg", "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex", "json-lines", "qroverlay", "zxing", "svg", "openexr",
     "alsa-sink", "alsa-src", "pulse-sink", "pulse-src", "pipewire", "portal", "decklink",
     "wayland-sink", "gl-sink", "kms-sink", "x11", "wgpu-sink", "wgpu-present", "vello-overlay", "analytics",
     "analytics-json", "mqtt", "zenoh", "embedding-index",
@@ -44,7 +44,7 @@ release-binary = [
     "remote", "remote-ws", "webtransport", "moqt",
     "http-src", "http-client-sink", "hls", "dash", "route",
     "vorbis", "aac-decode", "mpeg-audio-decode", "mp3-encode", "opus", "webrtcdsp", "av1-encode", "rav1d", "mjpeg",
-    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex", "json-lines", "qroverlay", "zxing", "svg", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
+    "mjpeg-encode", "png", "webp", "jpeg2000", "hqdn3d", "videocompare", "colordetect", "gif", "text-wrap", "text-regex", "json-lines", "qroverlay", "zxing", "svg", "openexr", "wgpu-sink", "vello-overlay", "analytics", "analytics-json", "mqtt", "zenoh", "embedding-index",
     "declarative-yaml", "script-rhai", "observe", "mcp", "tui",
     "matroska-compression", "matroska-decrypt", "mp4-cenc", "speke", "aes",
 ]
@@ -789,6 +789,7 @@ colordetect = ["std", "dep:color-thief", "dep:color-name"]
 qroverlay = ["std", "metadata", "dep:qrcode", "dep:serde_json"]
 zxing = ["std", "dep:rxing"]
 svg = ["std", "metadata", "dep:resvg"]
+openexr = ["std", "dep:exr"]
 # libjpeg-turbo / mozjpeg backend for MjpegDec + MjpegEnc, selected at runtime by
 # `decoder=mozjpeg` / `encoder=mozjpeg` (the pure-Rust crates stay the default, so
 # the feature alone changes no behavior). NOT pure Rust: `mozjpeg-sys` builds the
@@ -1032,6 +1033,7 @@ image_hasher = { version = "3.1", optional = true }
 color-thief = { version = "0.2.2", optional = true }
 color-name = { version = "1.2", optional = true }
 qrcode = { version = "0.15", default-features = false, optional = true }
+exr = { version = "1.74.3", optional = true }
 resvg = { version = "0.51", default-features = false, features = ["memmap-fonts", "raster-images", "system-fonts", "text"], optional = true }
 rxing = { version = "0.9.4", default-features = false, features = ["decoders", "encoding_rs", "full_barcode_format_support"], optional = true }
 # libopus bindings (opus feature) for OpusEnc / OpusDec. There is no mature

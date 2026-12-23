@@ -489,7 +489,6 @@ unless it says otherwise.
   `uriplaylistbin`, which reach `rganalysis` as one track.
 - **Video parsers:** `jifmux`, `h264timestamper` / `h265timestamper`.
 - **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`,
-  `openexrdec`,
   `vp8alphadecodebin` / `vp9alphadecodebin` and `decodebin` on WebM video
   with alpha.
 - **Lossless compression:** compress and decompress frames on a worker pool so

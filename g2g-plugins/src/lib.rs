@@ -2043,8 +2043,10 @@ pub mod pngdec;
 #[cfg(feature = "png")]
 pub mod pngenc;
 
-#[cfg(feature = "svg")]
+#[cfg(any(feature = "openexr", feature = "svg"))]
 mod capsmismatch;
+#[cfg(feature = "openexr")]
+pub mod openexrdec;
 #[cfg(feature = "svg")]
 pub mod rsvgdec;
 #[cfg(feature = "svg")]

@@ -416,6 +416,8 @@ pub(crate) fn riff_form(header: &[u8]) -> Option<[u8; 4]> {
         .ok()
 }
 
+pub(crate) const EXR_MAGIC: [u8; 4] = [0x76, 0x2F, 0x31, 0x01];
+
 fn opens_svg(header: &[u8]) -> bool {
     const ROOT: &[u8] = b"<svg";
     let text = header.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(header);
@@ -448,6 +450,9 @@ fn sniff_still_image(header: &[u8]) -> Option<VideoCodec> {
     }
     if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
         return Some(VideoCodec::Gif);
+    }
+    if header.starts_with(&EXR_MAGIC) {
+        return Some(VideoCodec::Exr);
     }
     if opens_svg(header) {
         return Some(VideoCodec::Svg);

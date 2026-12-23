@@ -112,6 +112,7 @@ cargo check -p g2g-plugins --no-default-features
 | `JsonGstEnc` / `JsonGstParse` (`jsongstenc`, `jsongstparse`: timed JSON as lines, pure Rust) | `json-lines` | none |
 | `ColorDetect` (dominant color of each picture, posted on the bus) | `colordetect` | none |
 | `Jpeg2000Dec` / `Jpeg2000Enc` (`jpeg2000dec`, `jpeg2000enc`, pure Rust) | `jpeg2000` | none |
+| `OpenExrDec` (`openexrdec`, OpenEXR to 16-bit or 8-bit RGBA, pure Rust) | `openexr` | none |
 | `QrOverlay` / `DebugQrOverlay` (a text or a description of each frame as a QR code on the video) | `qroverlay` | none |
 | `RsvgDec` / `RsvgOverlay` (SVG to RGBA, and SVG over the video, pure Rust) | `svg` | none |
 | `Zxing` (reads barcodes and posts them on the bus) | `zxing` | none |
