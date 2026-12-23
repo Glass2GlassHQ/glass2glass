@@ -820,7 +820,7 @@ mp3-encode = ["std", "dep:libloading"]
 # TLS is rustls on ring with the OS root certificates.
 http-src = ["std", "dep:reqwest", "reqwest/cookies", "tokio/time"]
 # `httpclientsink`: sends a byte stream to an HTTP server with PUT requests.
-http-client-sink = ["http-src", "dep:bytes", "dep:url", "dep:getrandom"]
+http-client-sink = ["http-src", "dep:bytes", "dep:http-body", "dep:url", "dep:getrandom"]
 # HLS source (HlsSrc): fetches an .m3u8 playlist, selects a variant (simple ABR),
 # and streams its MPEG-TS media segments downstream as a `Caps::ByteStream` for
 # `tsdemux`. Builds on the http-src fetch layer. The playlist parser (`hls`) is
@@ -1129,6 +1129,7 @@ rcgen = { version = "0.14", optional = true }
 time = { version = "0.3", optional = true, default-features = false, features = ["std"] }
 url = { version = "2", optional = true }
 bytes = { version = "1", optional = true }
+http-body = { version = "1", optional = true }
 # TrueType / OpenType font parser + rasterizer (truetype-overlay feature, M409).
 # Pure-Rust (over ttf-parser); loads .ttf / .otf / .ttc and rasterizes both glyf
 # and CFF/CFF2 outlines to coverage, so OpenType-CFF fonts render (M668).

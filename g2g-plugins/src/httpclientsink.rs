@@ -9,13 +9,19 @@ use core::time::Duration;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::convert::Infallible;
+use core::task::{Context, Poll};
+use std::sync::Mutex;
 
 use bytes::Bytes;
+use http_body::{Frame, SizeHint};
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, LOCATION, RETRY_AFTER, WWW_AUTHENTICATE};
-use reqwest::{redirect, Client, Proxy, Response, StatusCode, Url};
+use reqwest::{redirect, Body, Client, Proxy, RequestBuilder, Response, StatusCode, Url};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use url::Position;
 
 use g2g_core::log::{short_type_name, LogName, LogSource};
@@ -26,8 +32,8 @@ use g2g_core::{
 };
 
 use crate::httpauth::{Authorization, Challenge};
-use crate::httperror::http_err;
-use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
+use crate::httperror::{http_err, HTTP_STALLED};
+use crate::httpsrc::{cookie_jar, timeout_property, validate_cookies, COOKIES_PROPERTY};
 use crate::rist::random_u32;
 use crate::rtspclient::{take_location_credentials, Credentials};
 use crate::USER_AGENT;
@@ -40,6 +46,8 @@ const RETRY_FOREVER: i64 = -1;
 const MAX_RETRY_SETTING: i64 = i32::MAX as i64;
 // reqwest's default limit
 const MAX_REDIRECTS: usize = 10;
+// libsoup's default, long enough for what the kernel still has to send of a body it took whole
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 struct UploadSettings {
@@ -55,6 +63,7 @@ struct UploadSettings {
     automatic_redirect: bool,
     retries: i64,
     retry_delay_s: u64,
+    timeout: Option<Duration>,
     log_name: LogName,
 }
 
@@ -77,6 +86,7 @@ enum PutFailure {
         retry_after: Option<Duration>,
     },
     Transport(reqwest::Error),
+    Stalled(Duration),
     TooManyRedirects,
 }
 
@@ -85,6 +95,11 @@ impl core::fmt::Display for PutFailure {
         match self {
             PutFailure::Status { status, .. } => write!(f, "the server answered {status}"),
             PutFailure::Transport(error) => write!(f, "{error}"),
+            PutFailure::Stalled(limit) => write!(
+                f,
+                "the server neither took data nor answered for {} s",
+                limit.as_secs()
+            ),
             PutFailure::TooManyRedirects => write!(f, "more than {MAX_REDIRECTS} redirects"),
         }
     }
@@ -97,6 +112,7 @@ impl PutFailure {
                 G2gError::Hardware(HardwareError::Http(status.as_u16()))
             }
             PutFailure::Transport(error) => http_err(error),
+            PutFailure::Stalled(_) => HTTP_STALLED,
             PutFailure::TooManyRedirects => {
                 G2gError::Hardware(HardwareError::HttpTransport(HttpTransportFailure::Redirect))
             }
@@ -141,6 +157,67 @@ fn retry_after(response: &Response) -> Option<Duration> {
     seconds.trim().parse().ok().map(Duration::from_secs)
 }
 
+// a request body that records when the connection last took a piece of it
+struct TimedBody {
+    unsent: Bytes,
+    last_taken: Arc<Mutex<Instant>>,
+}
+
+impl http_body::Body for TimedBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        const PIECE_BYTES: usize = 64 * 1024;
+        let body = self.get_mut();
+        if body.unsent.is_empty() {
+            return Poll::Ready(None);
+        }
+        *body.last_taken.lock().expect("upload time poisoned") = Instant::now();
+        let piece = body.unsent.split_to(body.unsent.len().min(PIECE_BYTES));
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.unsent.is_empty()
+    }
+
+    // an exact size makes hyper send Content-Length, which servers without chunked PUT need
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.unsent.len() as u64)
+    }
+}
+
+// the limit counts from the last piece the server took, so a long upload is not cut short
+async fn send_unless_stalled(
+    request: RequestBuilder,
+    body: Bytes,
+    limit: Option<Duration>,
+) -> Result<Response, PutFailure> {
+    let last_taken = Arc::new(Mutex::new(Instant::now()));
+    let timed = TimedBody {
+        unsent: body,
+        last_taken: last_taken.clone(),
+    };
+    let sent = request.body(Body::wrap(timed)).send();
+    let Some(limit) = limit else {
+        return sent.await.map_err(PutFailure::Transport);
+    };
+    let mut sent = core::pin::pin!(sent);
+    loop {
+        let deadline = *last_taken.lock().expect("upload time poisoned") + limit;
+        if deadline <= Instant::now() {
+            return Err(PutFailure::Stalled(limit));
+        }
+        if let Ok(answered) = tokio::time::timeout_at(deadline, sent.as_mut()).await {
+            return answered.map_err(PutFailure::Transport);
+        }
+    }
+}
+
 impl UploadSettings {
     fn client(&self, location: &Url) -> Result<Client, G2gError> {
         let mut client = Client::builder()
@@ -179,7 +256,7 @@ impl UploadSettings {
         let mut redirects = 0;
         let mut answered_challenge = false;
         loop {
-            let mut request = server.client.put(target.clone()).body(body.clone());
+            let mut request = server.client.put(target.clone());
             if offset > 0 {
                 let last = offset + body.len() as u64 - 1;
                 request = request.header(CONTENT_RANGE, format!("bytes {offset}-{last}/*"));
@@ -193,7 +270,7 @@ impl UploadSettings {
             if let Some(answer) = answer {
                 request = request.header(AUTHORIZATION, answer);
             }
-            let response = request.send().await.map_err(PutFailure::Transport)?;
+            let response = send_unless_stalled(request, body.clone(), self.timeout).await?;
             if response.status().is_success() {
                 return Ok(());
             }
@@ -329,6 +406,7 @@ impl Default for HttpClientSink {
                 automatic_redirect: true,
                 retries: 0,
                 retry_delay_s: DEFAULT_RETRY_DELAY_S,
+                timeout: Some(DEFAULT_TIMEOUT),
                 log_name: LogName::new(),
             },
             upload: None,
@@ -500,6 +578,7 @@ impl AsyncElement for HttpClientSink {
                 }
                 settings.retry_delay_s = seconds;
             }
+            "timeout" => settings.timeout = timeout_property(&value)?,
             _ => return Err(PropError::Unknown),
         }
         Ok(())
@@ -520,6 +599,7 @@ impl AsyncElement for HttpClientSink {
             "automatic-redirect" => PropValue::Bool(settings.automatic_redirect),
             "retries" => PropValue::Int(settings.retries),
             "retry-delay" => PropValue::Uint(settings.retry_delay_s),
+            "timeout" => PropValue::Uint(settings.timeout.map_or(0, |limit| limit.as_secs())),
             _ => return None,
         })
     }
@@ -583,6 +663,13 @@ static HTTPCLIENTSINK_PROPS: &[PropertySpec] = &[
     )
     .with_default("5")
     .with_range("1", "2147483647"),
+    PropertySpec::new(
+        "timeout",
+        PropKind::Uint,
+        "seconds the server can neither take data nor answer before the request fails (0 = no limit)",
+    )
+    .with_default("60")
+    .with_range("0", "3600"),
 ];
 
 impl PadTemplates for HttpClientSink {

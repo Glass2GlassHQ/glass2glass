@@ -3,14 +3,15 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use alloc::vec::Vec;
+use core::time::Duration;
 
 use g2g_core::log::Target;
 use g2g_core::{g2g_error, G2gError, HardwareError, HttpTransportFailure};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use reqwest::{Response, StatusCode, Version};
 
-use crate::httperror::http_err;
 use crate::httphead::{head_len, HEAD_TERMINATOR, MAX_HEAD_BYTES};
+use crate::httpsrc::unless_stalled;
 
 const SHOUTCAST_STATUS_START: &[u8] = b"ICY ";
 
@@ -21,6 +22,7 @@ pub(crate) struct HttpResponse {
     headers: HeaderMap,
     // the start of the body, read along with a SHOUTcast head
     read_ahead: Option<Vec<u8>>,
+    timeout: Option<Duration>,
 }
 
 fn malformed() -> G2gError {
@@ -44,12 +46,16 @@ fn parse_shoutcast_head(head: &[u8]) -> Option<(StatusCode, HeaderMap)> {
 }
 
 impl HttpResponse {
-    pub(crate) async fn read_head(mut response: Response) -> Result<Self, G2gError> {
+    pub(crate) async fn read_head(
+        mut response: Response,
+        timeout: Option<Duration>,
+    ) -> Result<Self, G2gError> {
         if response.version() != Version::HTTP_09 {
             return Ok(Self {
                 headers: response.headers().clone(),
                 response,
                 read_ahead: None,
+                timeout,
             });
         }
         // hyper hands a SHOUTcast head on as the body of an HTTP/0.9 answer
@@ -68,7 +74,7 @@ impl HttpResponse {
                 );
                 return Err(malformed());
             }
-            let chunk = response.chunk().await.map_err(http_err)?;
+            let chunk = unless_stalled(timeout, response.chunk()).await?;
             received.extend_from_slice(&chunk.ok_or_else(malformed)?);
         };
         let (status, headers) =
@@ -80,6 +86,7 @@ impl HttpResponse {
             response,
             headers,
             read_ahead: Some(received.split_off(head_end + HEAD_TERMINATOR.len())),
+            timeout,
         })
     }
 
@@ -103,7 +110,7 @@ impl HttpResponse {
         if let Some(read_ahead) = self.read_ahead.take() {
             return Ok(Some(read_ahead));
         }
-        let chunk = self.response.chunk().await.map_err(http_err)?;
+        let chunk = unless_stalled(self.timeout, self.response.chunk()).await?;
         Ok(chunk.map(|bytes| bytes.to_vec()))
     }
 }

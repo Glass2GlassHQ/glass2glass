@@ -94,8 +94,8 @@ use crate::dashtiles::{
 use crate::dashts::{EventUnitReader, TsChunker};
 use crate::fetch::{
     body_read_err, byte_frame, get_bytes_retrying, get_range_bytes_retrying, get_response_retrying,
-    get_text, get_text_retrying, is_file_url, is_origin_failure, resolve_url, FetchRetry,
-    MAX_MANIFEST_BYTES, MAX_SEGMENT_BYTES,
+    get_text, get_text_retrying, is_file_url, is_origin_failure, resolve_url, unless_stalled,
+    FetchRetry, MAX_MANIFEST_BYTES, MAX_SEGMENT_BYTES,
 };
 use crate::fmp4::CmafChunker;
 use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline};
@@ -373,7 +373,8 @@ async fn stream_segment_chunks(
     let mut total = 0usize;
     let mut body_ended = false;
     while !body_ended {
-        match resp.chunk().await.map_err(|e| body_read_err(url, e))? {
+        let received = unless_stalled(retry.stall_limit(), resp.chunk()).await;
+        match received.map_err(|failure| body_read_err(url, failure))? {
             Some(bytes) => {
                 total = total.saturating_add(bytes.len());
                 chunker.feed(&bytes)?;
@@ -1200,9 +1201,11 @@ impl SourceLoop for DashSrc {
                                 g2g_debug!(self, "segment {url}");
                                 // a live origin answers 404 or 425 until it publishes the segment
                                 let retry = FetchRetry {
-                                    live_segment_duration: edge
-                                        .is_some()
-                                        .then(|| core::time::Duration::from_nanos(duration_ns)),
+                                    live_segment_duration: edge.is_some().then(|| {
+                                        // the first segment played has no earlier one to take a duration from
+                                        let listed_ns = to_ns(seg.duration, timescale);
+                                        core::time::Duration::from_nanos(duration_ns.max(listed_ns))
+                                    }),
                                 };
                                 let t0 = g2g_core::metrics::monotonic_ns();
                                 // Low latency: read the body as a stream and push

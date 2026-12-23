@@ -12,7 +12,10 @@ use g2g_core::log::LogSource;
 use g2g_core::metrics::monotonic_ns;
 use g2g_core::{g2g_debug, g2g_warn};
 
-use crate::fetch::{get_bytes, get_text, net_err, MAX_MANIFEST_BYTES};
+use crate::fetch::{
+    get_bytes, get_text, net_err, unless_stalled, FetchFailure, MAX_MANIFEST_BYTES,
+};
+use crate::httpsrc::DEFAULT_TIMEOUT;
 use crate::mpd::{Mpd, UtcTiming};
 use crate::xmlutil::days_from_civil;
 use crate::xmlutil::parse_xs_datetime;
@@ -217,11 +220,11 @@ async fn fetch_server_unix(
     let sent_unix = local_now_unix();
     let server_unix = match format {
         HttpTimeFormat::DateHeader => {
-            let response = client
-                .head(url)
-                .send()
+            let response = unless_stalled(DEFAULT_TIMEOUT, client.head(url).send())
                 .await
-                .and_then(reqwest::Response::error_for_status)
+                .map_err(FetchFailure::into_error)
+                .ok()?
+                .error_for_status()
                 .map_err(net_err)
                 .ok()?;
             let date = response.headers().get(reqwest::header::DATE)?;

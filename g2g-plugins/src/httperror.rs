@@ -16,6 +16,9 @@ const TRANSPORT_FAILURES: [(FailedAt, HttpTransportFailure); 6] = [
     (reqwest::Error::is_request, HttpTransportFailure::Request),
 ];
 
+pub(crate) const HTTP_STALLED: G2gError =
+    G2gError::Hardware(HardwareError::HttpTransport(HttpTransportFailure::Timeout));
+
 /// reqwest transport / status failures map to a hardware-ish I/O error; the run
 /// fails loud and the pipeline surfaces it, naming the HTTP status when the
 /// server answered with one, else the stage at which the request failed.

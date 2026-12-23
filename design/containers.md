@@ -2880,6 +2880,8 @@ accept `Range`. Its `bytestream-format` names containers as `filesrc` does, so
 `mp4` is the whole-file `ByteStream{Mp4}` the one-port `qtdemux` reads, and
 `isobmff`, `fmp4` or `cmaf` the streaming `ByteStream{IsoBmff}`. `caps` declares
 anything else, such as `audio/mpeg,mpegversion=1,layer=3` for an MP3 stream.
+`timeout` is souphttpsrc's: the seconds the server can send nothing before the
+run fails, 15 by default and 0 for no limit.
 
 With neither property set, the caps come from the response's `Content-Type`
 (`contenttype.rs`). Negotiation then sends the request, and `run` streams that
@@ -2911,6 +2913,10 @@ pipeline waits, where gst's grows. EOS waits for the last answer, where gst drop
 what is still queued. A failed request is sent again `retries` times,
 `retry-delay` seconds or the server's `Retry-After` apart. Redirects are followed
 in the element, because reqwest repeats a PUT answered with 301 or 302 as a GET.
+A request fails once the server has neither taken a piece of the body nor answered
+for `timeout` seconds, 60 by default as in libsoup, so a long upload has no limit.
+The last pieces wait in the kernel's send buffer, up to 4 MiB on Linux, and an
+uplink that needs longer than that for them needs a higher `timeout`.
 Credentials go out as HTTP Basic with every request to the location's origin.
 Once the server answers 401 with an MD5 Digest challenge, the request is sent
 again with a Digest answer, and the later requests carry one too. `httpauth.rs`
@@ -3951,6 +3957,10 @@ A media segment or live reload that fails with a transport error, 5xx, 404 or 42
 is retried three times with a 250 ms doubling backoff, gst adaptivedemux2's
 `max-retries` default, in both `DashSrc` and `HlsSrc`. A buffered fetch that
 hits an early EOF retries the whole request, including the requested byte range.
+So does one whose server sends nothing for 15 s. For a live DASH segment the limit
+is at least the segment's duration, because a low-latency origin holds the response
+until the next part is written. A blocking HLS playlist reload has its own limit of
+the target duration plus one second.
 On a live DASH segment,
 repeated 404 or 425 answers count against that budget at most once per segment
 duration. Startup manifest and playlist fetches do not retry. A live DASH

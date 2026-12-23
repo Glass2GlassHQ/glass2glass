@@ -55,7 +55,7 @@ use reqwest::StatusCode;
 
 use crate::bytestream::{DeclaredSourceCaps, CAPS_PROPERTY};
 use crate::contenttype::{content_type_caps, linear_pcm};
-use crate::httperror::http_err;
+use crate::httperror::{http_err, HTTP_STALLED};
 use crate::httpresponse::HttpResponse;
 use crate::icy::{station_tags, IcyDemux, ICY_METADATA_REQUEST_HEADER};
 use crate::pcmendian::{convert_wire_layout, PcmWire};
@@ -95,6 +95,38 @@ pub(crate) fn cookie_jar(location: &str, cookies: &str) -> Result<Arc<Jar>, G2gE
     Ok(jar)
 }
 
+// gst souphttpsrc's `timeout`, a wait for data that a server sending slowly does not reach
+pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_TIMEOUT_S: u64 = 3600;
+
+pub(crate) fn timeout_property(value: &PropValue) -> Result<Option<Duration>, PropError> {
+    match value.as_uint().ok_or(PropError::Type)? {
+        0 => Ok(None),
+        seconds @ 1..=MAX_TIMEOUT_S => Ok(Some(Duration::from_secs(seconds))),
+        _ => Err(PropError::Value),
+    }
+}
+
+pub(crate) async fn unless_stalled<T>(
+    limit: Option<Duration>,
+    receive: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T, G2gError> {
+    let Some(limit) = limit else {
+        return receive.await.map_err(http_err);
+    };
+    tokio::time::timeout(limit, receive)
+        .await
+        .map_err(|_| {
+            g2g_error!(
+                Target::category(short_type_name::<HttpSrc>()),
+                "the server sent nothing for {} s",
+                limit.as_secs()
+            );
+            HTTP_STALLED
+        })?
+        .map_err(http_err)
+}
+
 /// # Example
 ///
 /// ```no_run
@@ -115,6 +147,7 @@ pub struct HttpSrc {
     prebuffer_bytes: usize,
     cookies: String,
     requests_radio_metadata: bool,
+    timeout: Option<Duration>,
     bus: Option<BusHandle>,
     configured: bool,
     seek: Option<SeekController>,
@@ -251,6 +284,7 @@ impl HttpSrc {
             prebuffer_bytes: 0,
             cookies: String::new(),
             requests_radio_metadata: true,
+            timeout: Some(DEFAULT_TIMEOUT),
             bus: None,
             configured: false,
             seek: None,
@@ -268,6 +302,12 @@ impl HttpSrc {
     // asks a SHOUTcast or Icecast server for the station and title, posted as tags
     pub fn with_iradio_mode(mut self, enabled: bool) -> Self {
         self.requests_radio_metadata = enabled;
+        self
+    }
+
+    // how long the server can send nothing before the run fails, `None` for no limit
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
         self
     }
 
@@ -342,7 +382,7 @@ impl HttpSrc {
         if self.requests_radio_metadata {
             request = request.header(ICY_METADATA_REQUEST_HEADER, "1");
         }
-        let response = request.send().await.map_err(http_err)?;
+        let response = unless_stalled(self.timeout, request.send()).await?;
         if response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
             return Ok(None);
         }
@@ -355,7 +395,9 @@ impl HttpSrc {
             );
             return Err(G2gError::SeekRefused);
         }
-        HttpResponse::read_head(response).await.map(Some)
+        HttpResponse::read_head(response, self.timeout)
+            .await
+            .map(Some)
     }
 
     async fn stream_body(
@@ -618,6 +660,10 @@ impl SourceLoop for HttpSrc {
                 self.requests_radio_metadata = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
             }
+            "timeout" => {
+                self.timeout = timeout_property(&value)?;
+                Ok(())
+            }
             _ => {
                 let mut declared = self.declared.clone().unwrap_or_default();
                 declared
@@ -635,6 +681,7 @@ impl SourceLoop for HttpSrc {
             "prebuffer-bytes" => Some(PropValue::Uint(self.prebuffer_bytes as u64)),
             "cookies" => Some(PropValue::Str(self.cookies.clone())),
             "iradio-mode" => Some(PropValue::Bool(self.requests_radio_metadata)),
+            "timeout" => Some(PropValue::Uint(self.timeout.map_or(0, |t| t.as_secs()))),
             _ => self.declared.as_ref()?.get_property(name),
         }
     }
@@ -666,6 +713,13 @@ static HTTPSRC_PROPS: &[PropertySpec] = &[
         "ask a SHOUTcast or Icecast server for the station and title, posted as tags",
     )
     .with_default("true"),
+    PropertySpec::new(
+        "timeout",
+        PropKind::Uint,
+        "seconds the server can send nothing before the run fails (0 = no limit)",
+    )
+    .with_default("15")
+    .with_range("0", "3600"),
 ];
 
 pub(crate) const COOKIES_PROPERTY: PropertySpec = PropertySpec::new(

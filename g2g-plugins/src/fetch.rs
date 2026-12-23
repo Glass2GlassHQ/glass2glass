@@ -19,6 +19,9 @@ use alloc::vec::Vec;
 use g2g_core::frame::Frame;
 use g2g_core::{FrameTiming, G2gError, HardwareError, HttpTransportFailure};
 
+use crate::httperror::HTTP_STALLED;
+use crate::httpsrc::DEFAULT_TIMEOUT;
+
 /// Body-size cap for manifests and keys (playlists, MPDs, AES-128 keys). These
 /// are small by construction; 16 MiB is generous headroom for the largest live
 /// VOD playlist while still bounding a hostile/buggy server's response.
@@ -48,9 +51,9 @@ pub(crate) fn net_err(e: reqwest::Error) -> G2gError {
 
 // The streaming caller has passed the retry boundary once it starts reading the body.
 #[cfg(feature = "dash")]
-pub(crate) fn body_read_err(url: &str, e: reqwest::Error) -> G2gError {
-    g2g_core::g2g_error!(&FetchLog, "{url}: {e}");
-    crate::httperror::http_err(e)
+pub(crate) fn body_read_err(url: &str, failure: FetchFailure) -> G2gError {
+    g2g_core::g2g_error!(&FetchLog, "{url}: {failure}");
+    failure.into_error()
 }
 
 /// A response body that exceeds its negotiated cap is treated as a (loud) I/O
@@ -63,16 +66,19 @@ fn body_too_large() -> G2gError {
 
 // a failed fetch kept unmapped, so the retry decision reads the reqwest error itself
 #[derive(Debug)]
-enum FetchFailure {
+pub(crate) enum FetchFailure {
     Request(reqwest::Error),
+    // the server sent nothing for this long
+    Stalled(Duration),
     BodyTooLarge,
     File(std::io::Error),
 }
 
 impl FetchFailure {
-    fn into_error(self) -> G2gError {
+    pub(crate) fn into_error(self) -> G2gError {
         match self {
             FetchFailure::Request(error) => net_err(error),
+            FetchFailure::Stalled(_) => HTTP_STALLED,
             FetchFailure::BodyTooLarge => body_too_large(),
             FetchFailure::File(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 G2gError::FileNotFound
@@ -88,6 +94,7 @@ impl FetchFailure {
             FetchFailure::File(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Some(RetryReason::NotPublishedYet)
             }
+            FetchFailure::Stalled(_) => return Some(RetryReason::ServerOrTransport),
             FetchFailure::File(_) | FetchFailure::BodyTooLarge => return None,
         };
         match error.status() {
@@ -113,10 +120,24 @@ impl core::fmt::Display for FetchFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             FetchFailure::Request(error) => core::fmt::Display::fmt(error, f),
+            FetchFailure::Stalled(limit) => {
+                write!(f, "the server sent nothing for {} s", limit.as_secs())
+            }
             FetchFailure::BodyTooLarge => f.write_str("response body over its size cap"),
             FetchFailure::File(error) => core::fmt::Display::fmt(error, f),
         }
     }
+}
+
+// not the client's read timeout, which a request the server is meant to hold open could not lengthen
+pub(crate) async fn unless_stalled<T>(
+    limit: Duration,
+    receive: impl Future<Output = reqwest::Result<T>>,
+) -> Result<T, FetchFailure> {
+    tokio::time::timeout(limit, receive)
+        .await
+        .map_err(|_| FetchFailure::Stalled(limit))?
+        .map_err(FetchFailure::Request)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,6 +157,13 @@ impl FetchRetry {
     pub(crate) const BUDGETED: Self = Self {
         live_segment_duration: None,
     };
+
+    // a low-latency origin holds a live segment's response until the next part of it is written
+    pub(crate) fn stall_limit(self) -> Duration {
+        self.live_segment_duration
+            .unwrap_or_default()
+            .max(DEFAULT_TIMEOUT)
+    }
 }
 
 // gst adaptivedemux2's `max-retries` default
@@ -259,12 +287,10 @@ async fn try_get_response(
     client: &reqwest::Client,
     url: &str,
     max: usize,
+    stall_limit: Duration,
 ) -> Result<reqwest::Response, FetchFailure> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(FetchFailure::Request)?
+    let resp = unless_stalled(stall_limit, client.get(url).send())
+        .await?
         .error_for_status()
         .map_err(FetchFailure::Request)?;
     if let Some(len) = resp.content_length() {
@@ -283,15 +309,22 @@ pub(crate) async fn get_response_retrying(
     max: usize,
     retry: FetchRetry,
 ) -> Result<reqwest::Response, G2gError> {
-    with_retries(url, retry, || try_get_response(client, url, max)).await
+    with_retries(url, retry, || {
+        try_get_response(client, url, max, retry.stall_limit())
+    })
+    .await
 }
 
 /// Accumulate a response body, never allocating past `max` bytes: the running
 /// total over the streamed chunks is the real bound (see [`try_get_response`] for
 /// the advisory header check).
-async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, FetchFailure> {
+async fn read_capped(
+    mut resp: reqwest::Response,
+    max: usize,
+    stall_limit: Duration,
+) -> Result<Vec<u8>, FetchFailure> {
     let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(FetchFailure::Request)? {
+    while let Some(chunk) = unless_stalled(stall_limit, resp.chunk()).await? {
         if body.len().saturating_add(chunk.len()) > max {
             return Err(FetchFailure::BodyTooLarge);
         }
@@ -304,11 +337,13 @@ async fn try_get_bytes(
     client: &reqwest::Client,
     url: &str,
     max: usize,
+    stall_limit: Duration,
 ) -> Result<Vec<u8>, FetchFailure> {
     if is_file_url(url) {
         return read_file_url(url, 0, None, max);
     }
-    read_capped(try_get_response(client, url, max).await?, max).await
+    let response = try_get_response(client, url, max, stall_limit).await?;
+    read_capped(response, max, stall_limit).await
 }
 
 /// Fetch `url`, accumulating the body but never allocating past `max` bytes.
@@ -317,7 +352,7 @@ pub(crate) async fn get_bytes(
     url: &str,
     max: usize,
 ) -> Result<Vec<u8>, G2gError> {
-    try_get_bytes(client, url, max)
+    try_get_bytes(client, url, max, DEFAULT_TIMEOUT)
         .await
         .map_err(FetchFailure::into_error)
 }
@@ -328,7 +363,10 @@ pub(crate) async fn get_bytes_retrying(
     max: usize,
     retry: FetchRetry,
 ) -> Result<Vec<u8>, G2gError> {
-    with_retries(url, retry, || try_get_bytes(client, url, max)).await
+    with_retries(url, retry, || {
+        try_get_bytes(client, url, max, retry.stall_limit())
+    })
+    .await
 }
 
 /// Fetch the byte sub-range `[offset, offset + length)` of `url` via an HTTP
@@ -345,6 +383,7 @@ async fn try_get_range_bytes(
     offset: u64,
     length: u64,
     max: usize,
+    stall_limit: Duration,
 ) -> Result<Vec<u8>, FetchFailure> {
     if length == 0 {
         return Ok(Vec::new());
@@ -358,18 +397,15 @@ async fn try_get_range_bytes(
     // Inclusive end per RFC 7233: bytes=offset-(offset+length-1).
     let end = offset.saturating_add(length).saturating_sub(1);
     let range = alloc::format!("bytes={offset}-{end}");
-    let resp = client
-        .get(url)
-        .header(reqwest::header::RANGE, range)
-        .send()
-        .await
-        .map_err(FetchFailure::Request)?
+    let request = client.get(url).header(reqwest::header::RANGE, range);
+    let resp = unless_stalled(stall_limit, request.send())
+        .await?
         .error_for_status()
         .map_err(FetchFailure::Request)?;
     // 200 means the server ignored the Range and sent the whole resource; 206 is
     // exactly the requested span. Either way bound the accumulation by `max`.
     let range_ignored = resp.status() == reqwest::StatusCode::OK;
-    let mut body = read_capped(resp, max).await?;
+    let mut body = read_capped(resp, max, stall_limit).await?;
     if range_ignored {
         let start = (offset as usize).min(body.len());
         let stop = start.saturating_add(length as usize).min(body.len());
@@ -387,7 +423,7 @@ pub(crate) async fn get_range_bytes_retrying(
     retry: FetchRetry,
 ) -> Result<Vec<u8>, G2gError> {
     with_retries(url, retry, || {
-        try_get_range_bytes(client, url, offset, length, max)
+        try_get_range_bytes(client, url, offset, length, max, retry.stall_limit())
     })
     .await
 }
@@ -424,7 +460,7 @@ pub(crate) async fn post_json(
         .map_err(request_failed)?
         .error_for_status()
         .map_err(request_failed)?;
-    read_capped(response, max)
+    read_capped(response, max, timeout)
         .await
         .map_err(|failure| match failure {
             FetchFailure::Request(error) => request_failed(error),
@@ -470,7 +506,7 @@ pub(crate) async fn get_text_query(
         .map_err(net_err)?
         .error_for_status()
         .map_err(net_err)?;
-    let bytes = read_capped(resp, max)
+    let bytes = read_capped(resp, max, timeout)
         .await
         .map_err(FetchFailure::into_error)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
