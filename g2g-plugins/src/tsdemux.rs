@@ -1149,6 +1149,7 @@ impl TsDemuxN {
         let last_unit_dts_ns = alloc::vec![None; ports.len()];
         let held_unit_ns = alloc::vec![None; ports.len()];
         let silent_text = SilentTextPorts::new(ports.len());
+        let seek = DemuxSeek::for_ports(ports.len());
         Self {
             demux: TsDemuxer::new(),
             packets: TsPacketSplitter::new(),
@@ -1157,7 +1158,7 @@ impl TsDemuxN {
             port_pids,
             codec_positions,
             pids_before_discontinuity: None,
-            seek: DemuxSeek::default(),
+            seek,
             start_probe: Vec::new(),
             start_probe_bytes: 0,
             segment: None,
@@ -1672,9 +1673,13 @@ impl TsDemuxN {
             self.mpeg2_skipped_before_tune_in[port] = 0;
         }
         // a stream that never shows a stamp starts at 0, as gst's tsdemux does
-        let position_ns = self.last_stamp.map_or(0, |stamp| stamp.pts_ns);
+        let (position_ns, decode_ns) = self
+            .last_stamp
+            .map_or((0, 0), |stamp| (stamp.pts_ns, stamp.dts_ns));
         let keyframe = is_keyframe(stream, &u.data);
-        let admitted = self.seek.admit(port, position_ns, keyframe, u);
+        let admitted = self
+            .seek
+            .admit_reordered(port, position_ns, decode_ns, keyframe, u);
         if admitted.segment.is_some() {
             self.segment = admitted.segment;
         }

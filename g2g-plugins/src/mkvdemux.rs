@@ -768,7 +768,10 @@ impl MkvDemux {
             // Matroska block keyframe flag) until the target, then a segment and them.
             let priming_ns = track_priming_ns(&self.demux, f.track);
             let presentation_ns = f.pts_ns.saturating_sub(priming_ns);
-            let admitted = self.seek.admit(0, presentation_ns, f.keyframe, f);
+            let decode_ns = f.decode_ns().saturating_sub(priming_ns);
+            let admitted = self
+                .seek
+                .admit_reordered(0, presentation_ns, decode_ns, f.keyframe, f);
             if let Some(seg) = admitted.segment {
                 out.push(PipelinePacket::Segment(shifted_by(seg, priming_ns)))
                     .await?;
@@ -1392,7 +1395,7 @@ fn block_frame(
 fn block_timing(frame: &crate::matroska::MkvFrame) -> FrameTiming {
     FrameTiming {
         pts_ns: frame.pts_ns,
-        dts_ns: frame.dts_ns.unwrap_or(frame.pts_ns),
+        dts_ns: frame.decode_ns(),
         // block timing is millisecond-grained, and VorbisDec trims each packet to the duration it gets
         duration_ns: match frame.codec {
             MkvCodec::Vorbis => 0,
@@ -1821,6 +1824,7 @@ impl MkvDemuxN {
         let port_caps = alloc::vec![None; ports.len()];
         let segment = SharedSegment::new(ports.len());
         let silent_text = SilentTextPorts::new(ports.len());
+        let seek = DemuxSeek::for_ports(ports.len());
         Self {
             silent_text,
             demux: MatroskaDemuxer::new(),
@@ -1836,7 +1840,7 @@ impl MkvDemuxN {
             collection_posted: false,
             stream_select: None,
             emitted: 0,
-            seek: DemuxSeek::default(),
+            seek,
             prefetch: CuePrefetch::Idle,
         }
     }
@@ -1937,10 +1941,12 @@ impl MkvDemuxN {
             let is_text = codec_to_stream(f.codec).is_some_and(is_subtitle);
             // no port may carry its track
             if let Some(port) = self.port_for_track(f.codec, f.track) {
-                let presentation_ns = f
-                    .pts_ns
-                    .saturating_sub(track_priming_ns(&self.demux, f.track));
-                let admitted = self.seek.admit(port, presentation_ns, f.keyframe, f);
+                let priming_ns = track_priming_ns(&self.demux, f.track);
+                let presentation_ns = f.pts_ns.saturating_sub(priming_ns);
+                let decode_ns = f.decode_ns().saturating_sub(priming_ns);
+                let admitted =
+                    self.seek
+                        .admit_reordered(port, presentation_ns, decode_ns, f.keyframe, f);
                 if let Some(seek_segment) = admitted.segment {
                     self.segment.restart_at(seek_segment);
                 }

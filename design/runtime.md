@@ -581,10 +581,12 @@ the last pts out (`demuxseek::segment_after_seek`, which `Mp4Src` shares).
 A seek's rate goes into the `Segment` at the target. Sinks schedule by it, and audio needs
 a `scaletempo` behind its decoder to keep up (`m3060_demuxer_seek_rate`). A reverse seek
 plays forward at the normal rate with a warning.
-A seek's `Set` stop goes into the `Segment` at the target, and the first unit past
-it byte-seeks the source to its published length, so the source flushes and sends
-`Eos` and the demuxer ends through its usual `Eos` path. A source with no length
-reads on and the demuxer drops its units.
+A seek's `Set` stop goes into the `Segment` at the target. A port ends at its first
+unit with a decode time past the stop, so pictures shown before the stop go out with
+the later ones they decode from. Once every port has ended, or one is 10 s past the
+stop, the demuxer byte-seeks the source to its published length, so the source
+flushes and sends `Eos` and the demuxer ends through its usual `Eos` path. A source
+with no length reads on and the demuxer drops its units.
 A SEGMENT seek's stop posts segment-done instead, and the demuxer waits at the top
 of its next `process` for the app's loop seek, which holds the source behind its
 input. A stop past the last unit posts segment-done at the source's `Eos`. A

@@ -391,7 +391,7 @@ impl SourceLoop for Mp4Src {
                 let at_end = !reverse && i >= samples.len();
                 let past_stop = !reverse
                     && !at_end
-                    && segment.stop.is_some_and(|stop| samples[i].pts_ns > stop);
+                    && segment.stop.is_some_and(|stop| samples[i].dts_ns > stop);
                 if at_end || past_stop {
                     if segment_mode {
                         if let Some(ctl) = self.seek.as_ref() {

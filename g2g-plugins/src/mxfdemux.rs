@@ -634,6 +634,7 @@ impl MxfDemuxN {
         tracks: Vec<EssenceTrack>,
         selection: Option<TrackSelection>,
     ) -> Self {
+        let seek = DemuxSeek::for_ports(port_caps.len());
         Self {
             buf: Vec::new(),
             buf_at: 0,
@@ -644,7 +645,7 @@ impl MxfDemuxN {
             tracks,
             bus: None,
             emitted: 0,
-            seek: DemuxSeek::default(),
+            seek,
             tail: TailRead::default(),
             index_probes: Vec::new(),
             read: MxfRead::Head,
@@ -1250,7 +1251,9 @@ impl MxfDemuxN {
         let port = unit.port;
         self.seek.note_track_unit(port as u64, pts_ns);
         self.seek.lower_seek_stream_start(pts_ns);
-        let admitted = self.seek.admit(port, pts_ns, resync_point, unit);
+        let admitted =
+            self.seek
+                .admit_reordered(port, pts_ns, unit.timing.dts_ns, resync_point, unit);
         if let Some(seek_segment) = admitted.segment {
             for port in 0..self.port_caps.len() {
                 out.push_to(port, PipelinePacket::Segment(seek_segment))

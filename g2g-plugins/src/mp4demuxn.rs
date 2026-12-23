@@ -760,6 +760,7 @@ impl Mp4DemuxN {
         let held_fragment_ns = alloc::vec![None; ports.len()];
         let port_edit = alloc::vec![Segment::new(); ports.len()];
         let silent_text = SilentTextPorts::new(ports.len());
+        let seek = DemuxSeek::for_ports(ports.len());
         Self {
             buf: Vec::new(),
             tracks: None,
@@ -790,7 +791,7 @@ impl Mp4DemuxN {
             port_edit,
             presentation_start_ns: None,
             port_first_presented_ns,
-            seek: DemuxSeek::default(),
+            seek,
             duration_ns: None,
             progressive: None,
             own_seek_landing: None,
@@ -1667,9 +1668,10 @@ impl Mp4DemuxN {
         self.seek
             .note_track_unit(u64::from(track_id), seek_origin_ns);
         let presentation_ns = presentation_time_ns(track, sample.pts_ns);
-        let admitted = self
-            .seek
-            .admit(port, presentation_ns, sample.keyframe, sample);
+        let decode_ns = presentation_time_ns(track, sample.dts_ns);
+        let admitted =
+            self.seek
+                .admit_reordered(port, presentation_ns, decode_ns, sample.keyframe, sample);
         if let Some(seek_segment) = admitted.segment {
             self.seek_segment = Some(seek_segment);
             for announced_port in 0..self.announced.len() {

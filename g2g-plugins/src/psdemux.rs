@@ -2323,6 +2323,7 @@ impl PsDemuxN {
         let seed_lpcm = alloc::vec![None; ports.len()];
         let segment = SharedSegment::new(ports.len());
         let config_sent = alloc::vec![false; ports.len()];
+        let seek = DemuxSeek::for_ports(ports.len());
         Self {
             demux: PsDemuxer::new(),
             ports,
@@ -2340,7 +2341,7 @@ impl PsDemuxN {
             held_until_first_stamp: HeldUntilFirstStamp::default(),
             seed_geometry: None,
             held_picture_ns: 0,
-            seek: DemuxSeek::default(),
+            seek,
             last_presented_ns: 0,
             tail: TailRead::default(),
         }
@@ -2485,7 +2486,10 @@ impl PsDemuxN {
                 self.last_presented_ns = presented_ns;
             }
             let keyframe = unit_is_keyframe(self.ports[port], &u.data);
-            let admitted = self.seek.admit(port, self.last_presented_ns, keyframe, u);
+            let decode_ns = ns_from_90khz(u.dts_90khz).unwrap_or(self.last_presented_ns);
+            let admitted =
+                self.seek
+                    .admit_reordered(port, self.last_presented_ns, decode_ns, keyframe, u);
             if let Some(seek_segment) = admitted.segment {
                 self.segment.restart_at(seek_segment);
             }

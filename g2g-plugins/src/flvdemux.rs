@@ -528,7 +528,9 @@ impl FlvDemux {
             }
             // M362 seek: hold units from the keyframe at/before the target (the
             // FLV frame-type flag) until the target, then a fresh segment and them.
-            let admitted = self.seek.admit(0, u.pts_ns(), u.keyframe, u);
+            let admitted = self
+                .seek
+                .admit_reordered(0, u.pts_ns(), u.dts_ns(), u.keyframe, u);
             if let Some(seg) = admitted.segment {
                 out.push(PipelinePacket::Segment(seg)).await?;
             }
@@ -803,6 +805,7 @@ impl FlvDemuxN {
             !ports.is_empty(),
             "FlvDemuxN needs at least one output port"
         );
+        let seek = DemuxSeek::for_ports(ports.len());
         Self {
             demux: FlvDemuxer::new(),
             emitters: ports
@@ -813,7 +816,7 @@ impl FlvDemuxN {
             takes_any_codec: alloc::vec![false; ports.len()],
             segment: SharedSegment::new(ports.len()),
             emitted: 0,
-            seek: DemuxSeek::default(),
+            seek,
             metadata_duration_ns: None,
             tail_duration_ns: None,
             tail: TailRead::default(),
@@ -860,7 +863,9 @@ impl FlvDemuxN {
             let Some(port) = self.emitters.iter().position(|e| e.carries(&unit)) else {
                 continue;
             };
-            let admitted = self.seek.admit(port, unit.pts_ns(), unit.keyframe, unit);
+            let admitted =
+                self.seek
+                    .admit_reordered(port, unit.pts_ns(), unit.dts_ns(), unit.keyframe, unit);
             if let Some(seek_segment) = admitted.segment {
                 self.segment.restart_at(seek_segment);
             }

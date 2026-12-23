@@ -892,6 +892,7 @@ impl AviDemuxN {
             !ports.is_empty(),
             "AviDemuxN needs at least one output port"
         );
+        let seek = DemuxSeek::for_ports(ports.len());
         Self {
             buf: Vec::new(),
             buf_at: 0,
@@ -899,7 +900,7 @@ impl AviDemuxN {
             ports: ports.iter().map(|p| p.stream).collect(),
             bus: None,
             emitted: 0,
-            seek: DemuxSeek::default(),
+            seek,
             read: AviRead::Head,
             head: None,
             emitter: None,

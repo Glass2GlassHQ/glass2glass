@@ -51,6 +51,9 @@ use crate::pcmclip::{presentation_after, shifted_by, within_presentation};
 // a stream without a keyframe for this many units releases them early, the segment still clips them
 const KEPT_UNITS_MAX: usize = 1024;
 
+// ffmpeg's muxers write a track up to max_interleave_delta, 10 s, behind the others
+const MAX_INTERLEAVE_NS: u64 = 10_000_000_000;
+
 const LOG_CATEGORY: &str = "demuxseek";
 
 // stream time counts from the stream start, as seek targets do, so a position read back seeks to itself
@@ -250,6 +253,7 @@ struct PortDiscard<U> {
     // empty until the port's first keyframe after the flush, since nothing before it decodes
     kept: Vec<U>,
     reached_target: bool,
+    passed_stop: bool,
 }
 
 /// Seek state a demuxer embeds, generic over the demuxer's decoded unit. Inert
@@ -269,6 +273,7 @@ pub(crate) struct DemuxSeek<U> {
     keep_state: bool,
     // by output port, each port re-syncs on its own keyframes
     ports: Vec<PortDiscard<U>>,
+    port_count: usize,
     // set once the first port reaches the seek target, the other ports discard up to it until they reach it too
     reached_target_ns: Option<u64>,
     stream_start_ns: Option<u64>,
@@ -297,6 +302,7 @@ impl<U> Default for DemuxSeek<U> {
             phase: Phase::Idle,
             keep_state: false,
             ports: Vec::new(),
+            port_count: 1,
             reached_target_ns: None,
             stream_start_ns: None,
             started_tracks: Vec::new(),
@@ -314,6 +320,13 @@ impl<U> Default for DemuxSeek<U> {
 }
 
 impl<U> DemuxSeek<U> {
+    pub(crate) fn for_ports(port_count: usize) -> Self {
+        Self {
+            port_count,
+            ..Self::default()
+        }
+    }
+
     /// Wire the app-facing time-seek controller and the upstream byte-seek
     /// controller (the source's). Both are needed to seek.
     pub(crate) fn with(&mut self, app: SeekController, upstream: SeekController) {
@@ -678,6 +691,7 @@ impl<U> DemuxSeek<U> {
             self.ports.resize_with(port + 1, || PortDiscard {
                 kept: Vec::new(),
                 reached_target: false,
+                passed_stop: false,
             });
         }
         &mut self.ports[port]
@@ -704,9 +718,21 @@ impl<U> DemuxSeek<U> {
         keyframe: bool,
         unit: U,
     ) -> Admitted<U> {
+        self.admit_reordered(port, pts_ns, pts_ns, keyframe, unit)
+    }
+
+    // for a unit that can decode ahead of ones presenting before it
+    pub(crate) fn admit_reordered(
+        &mut self,
+        port: usize,
+        pts_ns: u64,
+        dts_ns: u64,
+        keyframe: bool,
+        unit: U,
+    ) -> Admitted<U> {
         let seek_target_ns = self.discard_target_ns(pts_ns);
         let Some(target_ns) = seek_target_ns.or_else(|| self.port_target_ns(port)) else {
-            return self.pass(pts_ns, unit);
+            return self.pass(port, pts_ns, dts_ns, unit);
         };
         let kept = &mut self.port_discard(port).kept;
         if keyframe && pts_ns <= target_ns {
@@ -747,7 +773,7 @@ impl<U> DemuxSeek<U> {
         unit: U,
     ) -> Admitted<U> {
         let Some(target_ns) = self.discard_target_ns(pts_ns) else {
-            return self.pass(pts_ns, unit);
+            return self.pass(0, pts_ns, pts_ns, unit);
         };
         if pts_ns >= target_ns {
             return self.reach_target(0, target_ns, pts_ns, unit);
@@ -777,15 +803,22 @@ impl<U> DemuxSeek<U> {
     }
 
     // a unit outside a seek goes out, except one parsed from the bytes before the flush
-    fn pass(&mut self, pts_ns: u64, unit: U) -> Admitted<U> {
+    fn pass(&mut self, port: usize, pts_ns: u64, dts_ns: u64, unit: U) -> Admitted<U> {
         if self.dropping_input() {
             return Admitted::empty();
         }
-        if let Some(stop_ns) = self.sent_segment.stop.filter(|stop_ns| pts_ns > *stop_ns) {
+        let stop_ns = self.sent_segment.stop.unwrap_or(u64::MAX);
+        if dts_ns > stop_ns {
+            self.port_discard(port).passed_stop = true;
+            let passed = self.ports.iter().filter(|port| port.passed_stop).count();
+            // a sparse or shorter track can have no unit past the stop
+            if passed < self.port_count && dts_ns - stop_ns <= MAX_INTERLEAVE_NS {
+                return Admitted::empty();
+            }
             if self.segment_mode {
                 self.end_segment(stop_ns);
             } else {
-                self.end_at_stop(pts_ns);
+                self.end_at_stop(dts_ns);
             }
             return Admitted::empty();
         }
@@ -797,12 +830,12 @@ impl<U> DemuxSeek<U> {
     }
 
     // a seek to the end makes the source flush and end the stream, so the demuxer ends through its Eos path
-    fn end_at_stop(&mut self, pts_ns: u64) {
+    fn end_at_stop(&mut self, dts_ns: u64) {
         let stream_len = self.upstream_len();
         g2g_core::g2g_debug!(
             Target::category(LOG_CATEGORY),
             "a unit at {} passed the segment stop, ending the stream",
-            ClockTime(pts_ns)
+            ClockTime(dts_ns)
         );
         // without a length the source reads on to its end, and the dropped units cost only the reads
         if let (Some(upstream), Some(stream_len)) = (&self.upstream, stream_len) {
@@ -1094,6 +1127,55 @@ mod tests {
             !s.on_flush(),
             "a non-flushing loop keeps its flush upstream"
         );
+    }
+
+    #[test]
+    fn a_segment_ends_once_every_port_decodes_past_its_stop() {
+        const STOP_NS: u64 = 8_000;
+        const FRAME_NS: u64 = 100;
+        const VIDEO: usize = 0;
+        const AUDIO: usize = 1;
+        let segment_out = || {
+            let app = SeekController::new();
+            let mut s = DemuxSeek::for_ports(2);
+            s.with(app.clone(), SeekController::new());
+            s.note_stream_start(0);
+            app.seek(Seek {
+                flags: SeekFlags::FLUSH | SeekFlags::SEGMENT,
+                stop_type: SeekType::Set,
+                stop: STOP_NS,
+                ..Seek::flush_to(TARGET_NS)
+            });
+            assert!(s.poll_request());
+            assert!(s.on_flush());
+            assert_eq!(units(s.admit(VIDEO, TARGET_NS, true, 0)).1, vec![0]);
+            assert_eq!(units(s.admit(AUDIO, TARGET_NS, true, 1)).1, vec![1]);
+            (s, app)
+        };
+
+        let (mut s, app) = segment_out();
+        let after_stop = STOP_NS + 2 * FRAME_NS;
+        // shown after the stop, and the picture shown before the stop decodes from it
+        let reference = s.admit_reordered(VIDEO, after_stop, STOP_NS - FRAME_NS, false, 2);
+        assert_eq!(units(reference).1, vec![2]);
+        let last_shown = s.admit_reordered(VIDEO, STOP_NS - FRAME_NS, STOP_NS, false, 3);
+        assert_eq!(units(last_shown).1, vec![3]);
+        assert_eq!(units(s.admit(VIDEO, after_stop, false, 4)), (None, vec![]));
+        assert_eq!(app.take_segment_done(), None, "the sound goes on");
+        assert_eq!(units(s.admit(AUDIO, STOP_NS, true, 5)).1, vec![5]);
+        assert_eq!(units(s.admit(AUDIO, after_stop, true, 6)), (None, vec![]));
+        assert_eq!(app.take_segment_done(), Some(STOP_NS));
+
+        // a port with nothing past the stop does not hold the segment open for long
+        let (mut s, app) = segment_out();
+        let interleaved = STOP_NS + MAX_INTERLEAVE_NS;
+        assert_eq!(units(s.admit(VIDEO, interleaved, true, 7)), (None, vec![]));
+        assert_eq!(app.take_segment_done(), None);
+        assert_eq!(
+            units(s.admit(VIDEO, interleaved + 1, true, 8)),
+            (None, vec![])
+        );
+        assert_eq!(app.take_segment_done(), Some(STOP_NS));
     }
 
     #[test]

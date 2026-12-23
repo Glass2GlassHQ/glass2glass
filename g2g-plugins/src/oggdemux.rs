@@ -1572,6 +1572,7 @@ impl OggDemuxN {
         let emitters = (0..ports.len()).map(|_| StreamEmitter::default()).collect();
         let held_page_ns = alloc::vec![None; ports.len()];
         let held_tags = HeldTags::new(ports.len());
+        let seek = DemuxSeek::for_ports(ports.len());
         Self {
             demux: OggDemuxer::new(),
             ports,
@@ -1583,7 +1584,7 @@ impl OggDemuxN {
             held_tags,
             emitted: 0,
             held_page_ns,
-            seek: DemuxSeek::default(),
+            seek,
             tail: TailRead::default(),
             last_granules: Vec::new(),
             duration_ns: None,

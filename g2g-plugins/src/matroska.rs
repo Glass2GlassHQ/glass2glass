@@ -995,6 +995,12 @@ pub struct MkvFrame {
     pub alpha: Option<Vec<u8>>,
 }
 
+impl MkvFrame {
+    pub(crate) fn decode_ns(&self) -> u64 {
+        self.dts_ns.unwrap_or(self.pts_ns)
+    }
+}
+
 /// Incremental Matroska demuxer: feed bytes, drain [`MkvFrame`]s.
 #[derive(Debug)]
 pub struct MatroskaDemuxer {
