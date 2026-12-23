@@ -39,7 +39,8 @@ use g2g_core::{Colorimetry, PixelAspect, PropKind, PropertySpec, VideoCodec};
 
 use crate::access_unit::StartCodeRole;
 use crate::annexb::{
-    ceil_log2, h265_nal_type, remember_parameter_set, strip_emulation_prevention, BitReader,
+    ceil_log2, h265_nal_layer_id, h265_nal_type, remember_parameter_set,
+    strip_emulation_prevention, BitReader,
 };
 use crate::nalparse::{NalCodec, NalParse, SpsGeometry};
 
@@ -90,7 +91,11 @@ impl NalCodec for H265Codec {
     /// lead a picture (VPS 32, SPS 33, PPS 34, prefix SEI 39) open the next
     /// access unit (ISO/IEC 23008-2 7.4.2.4.4).
     fn unit_role(unit: &[u8]) -> Option<StartCodeRole> {
-        unit.first()?;
+        unit.get(1)?;
+        // H.265 7.4.2.4.4: layers of one picture share an access unit
+        if h265_nal_layer_id(unit) > 0 {
+            return Some(StartCodeRole::Continues);
+        }
         let Some(nal_type) = h265_nal_type(unit) else {
             return Some(StartCodeRole::Continues);
         };

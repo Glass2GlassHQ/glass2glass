@@ -46,6 +46,10 @@ goes back to holding each access unit until the next one starts. MPEG-TS muxers
 like Apple's fill each PES to a packet boundary, so a PES can begin with the
 previous picture's last bytes while some PES still open on a picture by chance.
 
+A NAL unit with `forbidden_zero_bit` set stays in the access unit it follows and opens
+none. The same goes for an H.265 NAL unit with a `nuh_layer_id` above 0, as in ffmpeg's
+HEVC parser.
+
 ## MfDecode (Windows Media Foundation Transform)
 
 `MfDecode` (`g2g-plugins/src/mfdecode.rs`, feature `mf-decode`,
