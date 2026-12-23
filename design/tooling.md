@@ -701,3 +701,19 @@ batteries they cannot run inside `g2g-inspect --maturity`. They persist their ro
 to `$G2G_CONFORMANCE_LOG` and `full_report` folds them in, the same path the
 `Hardware` rows take. CI runs the goldens and the PSNR floors in the Linux feature
 job and the ffmpeg oracle in the conformance job.
+
+## Stream events test
+
+`m3147_stream_events_through_transforms`, `m3148_stream_events_through_fan_ins` and
+`m3149_stream_events_through_fan_outs` run every registered element through a graph with
+generated or fixture input. Each scenario is compared with a plain run of the same input: a
+caps change, a flushing seek, a `Segment` that goes back without a `Flush`, a second pass
+after `Eos`, a `Gap`, a `Segment` that only lowers its start, and the `Gap` plus `Flush` a
+restarted byte source sends. A fan-in gets each event on either input first. New elements
+are covered once they are registered, unless none of the streams in `stream_events/media.rs`
+fits them. The tests print the names of those.
+
+`KNOWN` in each file lists the element and scenario pairs that fail, with the review finding,
+`NewBug`, or the reason for a deliberate difference. The test fails for a pair that is not
+listed and for a listed pair that passes. GPU elements and elements with a network peer are
+left out.

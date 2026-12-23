@@ -6,14 +6,15 @@
 
 use std::task::{Context, Poll};
 
-use g2g_core::element::DynAsyncElement;
 use g2g_core::{
-    AudioFormat, BitstreamAlignment, ByteStreamEncoding, Caps, ChannelLayout, Colorimetry, Dim,
-    G2gError, Interlace, MultiInputElement, MultiOutputElement, MultiOutputSink, OutputSink,
-    PipelinePacket, PixelAspect, PropValue, PushOutcome, Rate, RawVideoFormat, Tag, TagList,
-    TagScope, TextFormat, VideoCodec,
+    G2gError, MultiInputElement, MultiOutputElement, MultiOutputSink, OutputSink, PipelinePacket,
+    PropValue, PushOutcome, Tag, TagList, TagScope,
 };
 use g2g_plugins::registry::default_registry;
+
+#[path = "common/registered_elements.rs"]
+mod registered_elements;
+use registered_elements::{candidate_caps, registered_transforms, takes};
 
 fn title(text: &str) -> PipelinePacket {
     PipelinePacket::Tags {
@@ -64,112 +65,23 @@ impl MultiOutputSink for TwoPorts {
     }
 }
 
-fn candidate_caps() -> Vec<Caps> {
-    let raw = [
-        RawVideoFormat::I420,
-        RawVideoFormat::Nv12,
-        RawVideoFormat::Rgba8,
-        RawVideoFormat::Bgra8,
-    ]
-    .map(|format| Caps::RawVideo {
-        format,
-        width: Dim::Fixed(320),
-        height: Dim::Fixed(240),
-        framerate: Rate::Fixed(25 << 16),
-        interlace: Interlace::Any,
-        colorimetry: Colorimetry::UNKNOWN,
-        pixel_aspect: PixelAspect::Any,
-    });
-    let compressed = [
-        VideoCodec::H264,
-        VideoCodec::H265,
-        VideoCodec::Av1,
-        VideoCodec::Vp8,
-        VideoCodec::Vp9,
-        VideoCodec::Mpeg2,
-        VideoCodec::Mjpeg,
-        VideoCodec::Png,
-    ]
-    .map(|codec| Caps::CompressedVideo {
-        codec,
-        width: Dim::Fixed(320),
-        height: Dim::Fixed(240),
-        framerate: Rate::Fixed(25 << 16),
-        colorimetry: Colorimetry::UNKNOWN,
-        pixel_aspect: PixelAspect::Any,
-        alignment: BitstreamAlignment::Unspecified,
-    });
-    let audio = [
-        AudioFormat::PcmS16Le,
-        AudioFormat::PcmF32Le,
-        AudioFormat::Aac,
-        AudioFormat::Mp3,
-        AudioFormat::Opus,
-        AudioFormat::Vorbis,
-        AudioFormat::Flac,
-        AudioFormat::Ac3,
-        AudioFormat::Dts,
-        AudioFormat::Wavpack,
-        AudioFormat::Alaw,
-        AudioFormat::Mulaw,
-    ]
-    .map(|format| Caps::Audio {
-        format,
-        channels: 2,
-        sample_rate: 48_000,
-        channel_layout: ChannelLayout::UNSPECIFIED,
-    });
-    let bytes = [
-        ByteStreamEncoding::MpegTs,
-        ByteStreamEncoding::Matroska,
-        ByteStreamEncoding::Ogg,
-        ByteStreamEncoding::Flv,
-        ByteStreamEncoding::IsoBmff,
-        ByteStreamEncoding::Mp4,
-        ByteStreamEncoding::Ivf,
-        ByteStreamEncoding::MpegPs,
-        ByteStreamEncoding::Wav,
-        ByteStreamEncoding::Aiff,
-        ByteStreamEncoding::Au,
-        ByteStreamEncoding::Avi,
-    ]
-    .map(|encoding| Caps::ByteStream { encoding });
-    let text =
-        [TextFormat::Utf8, TextFormat::Srt, TextFormat::WebVtt].map(|format| Caps::Text { format });
-    let mut all: Vec<Caps> = raw.into_iter().chain(compressed).chain(audio).collect();
-    all.extend(bytes);
-    all.extend(text);
-    all
-}
-
-fn configured(element: &mut dyn DynAsyncElement) -> bool {
-    candidate_caps().iter().any(|caps| {
-        element.intercept_caps(caps).is_ok() && element.configure_pipeline(caps).is_ok()
-    })
-}
-
 // these write the tags into the bytes they send, or start a stream of their own
 const TAG_CONSUMERS: &[&str] = &["id3v2mux", "apev2mux"];
-
-const NEEDS_A_PEER: &[&str] = &["remote", "webrtc", "whip", "whep"];
 
 #[tokio::test]
 async fn no_registered_transform_drops_tags() {
     let registry = default_registry();
     let mut checked = 0;
     let mut dropping = Vec::new();
-    for name in registry.element_names() {
-        let doc = registry.describe(name).expect("a registered name");
-        let has_output = doc.pads.iter().any(|pad| pad.starts_with("SRC"));
-        if doc.role != "element"
-            || !has_output
-            || TAG_CONSUMERS.contains(&name)
-            || NEEDS_A_PEER.iter().any(|peer| name.contains(peer))
-        {
+    for name in registered_transforms(&registry) {
+        if TAG_CONSUMERS.contains(&name) {
             continue;
         }
         let mut element = registry.make_element(name).expect("a registered element");
-        if !configured(element.as_mut()) {
+        if !candidate_caps()
+            .iter()
+            .any(|caps| takes(element.as_mut(), caps))
+        {
             continue;
         }
         let mut sink = TagSink::default();
