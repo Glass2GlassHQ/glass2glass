@@ -67,6 +67,12 @@ impl CcEncoder {
             CcEncoder::Cea708(e) => e.erase(),
         }
     }
+    fn restart(&mut self) {
+        match self {
+            CcEncoder::Cea608(e) | CcEncoder::Cea608RollUp(e, _) => e.restart(),
+            CcEncoder::Cea708(e) => e.restart(),
+        }
+    }
     // gst tttocea608's mode nicks
     fn mode_nick(&self) -> &'static str {
         match self {
@@ -258,7 +264,10 @@ impl CcInsert {
             }
             PipelinePacket::Flush => {
                 units.clear();
-                self.cues.clear();
+                self.erase_at = None;
+                if self.caption_emitted {
+                    self.enc.restart();
+                }
                 out.push(PipelinePacket::Flush).await.map(|_| ())
             }
             // The runner aggregates the per-pad Eos, so the element does not
@@ -432,8 +441,10 @@ impl MultiInputElement for CcInsert {
                 }
                 // The cue pad (and any other pad, defensively, though there are two).
                 _ => {
-                    if let PipelinePacket::Eos = packet {
-                        self.warn_if_dropped();
+                    match packet {
+                        PipelinePacket::Eos => self.warn_if_dropped(),
+                        PipelinePacket::Flush => self.cues.clear(),
+                        _ => {}
                     }
                     if let PipelinePacket::DataFrame(frame) = packet {
                         if let Some(slice) = frame.domain.as_system_slice() {

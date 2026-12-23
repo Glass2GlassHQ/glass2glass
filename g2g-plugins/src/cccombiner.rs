@@ -392,10 +392,14 @@ impl MultiInputElement for CcCombiner {
                 // The caption pad (and any other pad, defensively, though there
                 // are two): its packets feed the queue, never the output.
                 _ => {
-                    if let PipelinePacket::DataFrame(frame) = packet {
-                        if let Some(payload) = frame.domain.as_system_slice() {
-                            self.schedule(payload);
+                    match packet {
+                        PipelinePacket::DataFrame(frame) => {
+                            if let Some(payload) = frame.domain.as_system_slice() {
+                                self.schedule(payload);
+                            }
                         }
+                        PipelinePacket::Flush => self.scheduled.clear(),
+                        _ => {}
                     }
                     Ok(())
                 }

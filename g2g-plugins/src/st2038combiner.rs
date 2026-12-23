@@ -180,7 +180,6 @@ impl St2038Combiner {
             (_, PipelinePacket::Eos) => self.st2038.ended = true,
             (Self::VIDEO, PipelinePacket::Flush) => {
                 self.held_video.clear();
-                self.st2038 = MuxInput::default();
                 self.live_anchor = None;
                 return out.push(PipelinePacket::Flush).await.map(|_| ());
             }
@@ -192,6 +191,10 @@ impl St2038Combiner {
                     });
                 }
                 self.held_video.push_back(packet);
+            }
+            (_, PipelinePacket::Flush) => {
+                self.st2038 = MuxInput::default();
+                return Ok(());
             }
             (_, PipelinePacket::DataFrame(frame)) => {
                 let payload = frame

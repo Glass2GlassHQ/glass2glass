@@ -210,7 +210,9 @@ impl Cea608Mux {
             self.waiting[input].extend(pairs);
             return;
         };
-        self.first_pts_ns = Some(self.first_pts_ns.map_or(pts_ns, |first| first.min(pts_ns)));
+        if self.frames_sent == 0 {
+            self.first_pts_ns = Some(self.first_pts_ns.map_or(pts_ns, |first| first.min(pts_ns)));
+        }
         if let Some(wall_ns) = now_ns {
             self.live_anchor
                 .get_or_insert(LiveAnchor { pts_ns, wall_ns });
@@ -359,13 +361,16 @@ impl MultiInputElement for Cea608Mux {
                 PipelinePacket::Eos => self.inputs[input].ended = true,
                 PipelinePacket::Tick => {}
                 PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => return Ok(()),
-                PipelinePacket::Segment(_) | PipelinePacket::Flush if input != 0 => return Ok(()),
+                PipelinePacket::Segment(_) if input != 0 => return Ok(()),
                 PipelinePacket::Flush => {
-                    for input in &mut self.inputs {
-                        *input = MuxInput::default();
+                    self.inputs[input] = MuxInput::default();
+                    self.waiting[input].clear();
+                    // the first input's flush restarts the output
+                    if input != 0 {
+                        return Ok(());
                     }
-                    self.waiting = Default::default();
-                    self.first_pts_ns = None;
+                    let queued = self.inputs.iter().filter_map(|input| input.queue.front());
+                    self.first_pts_ns = queued.map(|payload| payload.timing.pts_ns).min();
                     self.frames_sent = 0;
                     self.live_anchor = None;
                     return out.push(PipelinePacket::Flush).await.map(|_| ());

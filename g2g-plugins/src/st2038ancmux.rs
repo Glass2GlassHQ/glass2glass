@@ -273,10 +273,12 @@ impl St2038AncMux {
             }
             PipelinePacket::Tick => self.drain(now_ns, out).await,
             PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. } => Ok(()),
-            PipelinePacket::Segment(_) | PipelinePacket::Flush if input != 0 => Ok(()),
+            PipelinePacket::Segment(_) if input != 0 => Ok(()),
             PipelinePacket::Flush => {
-                for input in &mut self.inputs {
-                    *input = MuxInput::default();
+                self.inputs[input] = MuxInput::default();
+                // the first input's flush restarts the output
+                if input != 0 {
+                    return Ok(());
                 }
                 self.next_start_ns = None;
                 self.live_anchor = None;

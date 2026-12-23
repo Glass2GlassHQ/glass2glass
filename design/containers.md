@@ -606,7 +606,8 @@ period of PTS, without one it is the packets that share a PTS. A frame goes out
 once every input has data past it, a `Gap` covering it or an end of stream. On a
 live pipeline it also goes out when its end plus `latency` passes on the
 monotonic clock, timed from the first packet's arrival, and an empty frame
-becomes a `Gap`. Two packets covering the same part of a line keep the one from
+becomes a `Gap`. A `Flush` empties its own input, and the first input's also restarts
+the output. Two packets covering the same part of a line keep the one from
 the later input, the later payload within an input. Demuxing a TS stream into
 two named pads and muxing them back at `alignment=frame` rebuilds every payload
 byte for byte. Both directions are checked against GStreamer 1.28 in

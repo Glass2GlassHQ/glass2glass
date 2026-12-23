@@ -28,6 +28,8 @@ pub(crate) struct PresentationOrder<T> {
     frame_period_ns: Option<u64>,
     latest_pts_ns: u64,
     last_shown_ns: Option<u64>,
+    // H.264 pictures after an I picture in decode order, but shown before it, can refer to each other
+    opens_mid_sequence: bool,
 }
 
 impl<T> PresentationOrder<T> {
@@ -43,6 +45,7 @@ impl<T> PresentationOrder<T> {
             frame_period_ns: None,
             latest_pts_ns: 0,
             last_shown_ns: None,
+            opens_mid_sequence: false,
         }
     }
 
@@ -52,6 +55,9 @@ impl<T> PresentationOrder<T> {
         let mut shown = Vec::new();
         if starts_sequence {
             shown = self.flush();
+        }
+        if self.waiting.is_empty() && self.last_shown_ns.is_none() {
+            self.opens_mid_sequence = self.codec == VideoCodec::H264 && !starts_sequence;
         }
         let pts_ns = timing.pts().unwrap_or(self.latest_pts_ns);
         self.latest_pts_ns = pts_ns;
@@ -121,7 +127,7 @@ impl<T> PresentationOrder<T> {
         match self.last_shown_ns {
             // a gap of a period and a half has room for a field pair
             Some(last_ns) => first_ns.saturating_sub(last_ns) <= period_ns + period_ns / 4,
-            None => self.waiting.len() > 1,
+            None => self.waiting.len() > 1 && !self.opens_mid_sequence,
         }
     }
 }

@@ -339,7 +339,8 @@ more pictures wait than the stream may reorder: the depth the SPS declares, the
 size of the picture buffer for an H.264 SPS without one, one frame for MPEG-2. In
 the last two cases a picture that follows the last one by a frame period is
 released at once, so a stream without B-frames waits for nothing after its first
-picture.
+picture. An H.264 stream joined at a picture that is no IDR waits for the whole depth
+once, since the pictures shown before that one come after it in any order.
 
 `h264ccextractor` and `h265ccextractor` (`CodecCcExtractor`) do the same reordering
 and send the triples on undecoded, as a `Caps::ClosedCaption` stream in the
@@ -483,7 +484,8 @@ frame per period of `framerate` from time zero on. Above 30 fps a frame has one
 field's pair and the fields take turns, otherwise it has both. A field with nothing
 to send gets padding, and a payload of several pairs is spread over the frames
 after it. An output frame leaves once both inputs have data or a `Gap` past its
-end, or on a live path once the `latency` past its end is over. The frames match
+end, or on a live path once the `latency` past its end is over. A `Flush` empties its
+own input, and the one of field 1 also restarts the output clock. The frames match
 gst's for the same input (`m2987_cea608mux`). Its rate is a property since
 `Caps::ClosedCaption` has none.
 

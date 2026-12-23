@@ -1111,6 +1111,13 @@ impl Cc608Enc {
         self.roll_up_column = None;
     }
 
+    // what is still to be sent is dropped, and the receiver loses the part it already has
+    pub(crate) fn restart(&mut self) {
+        self.queue.clear();
+        self.erase();
+        self.ctrl(0x14, 0x2E); // ENM: erase non-displayed memory
+    }
+
     /// Queue `text` as roll-up captions: words are typed onto the bottom row as they
     /// come, and a carriage return scrolls the window up a row when the next word
     /// does not fit the 32 columns.
@@ -1770,6 +1777,12 @@ impl Cc708Enc {
     /// Queue a HideWindows command that clears the displayed caption (window 0).
     pub fn erase(&mut self) {
         self.enqueue_units(&[alloc::vec![0x8A, 0x01]]); // HideWindows window 0
+    }
+
+    // what is still to be sent is dropped
+    pub(crate) fn restart(&mut self) {
+        self.queue.clear();
+        self.erase();
     }
 
     /// The next `(cc_type, cc_data_1, cc_data_2)` triple to transmit this frame; an
