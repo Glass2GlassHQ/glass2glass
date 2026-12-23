@@ -496,10 +496,9 @@ fn an_empty_stream_is_a_file_with_a_header() {
     );
 }
 
-#[tokio::test]
-async fn a_buffer_that_ends_inside_a_sample_is_refused() {
-    let mut element = configured(2);
-    let mut sink = CollectSink::default();
-    let packet = PipelinePacket::DataFrame(frame(vec![0; 6]));
-    assert!(element.process(packet, &mut sink).await.is_err());
+#[test]
+fn a_buffer_that_ends_inside_a_sample_passes_through() {
+    let samples = vec![1, 2, 3, 4, 5, 6];
+    let frames = run(AudioFormat::PcmS16Le, 2, 48_000, samples.clone());
+    assert_eq!(frames[1], samples);
 }

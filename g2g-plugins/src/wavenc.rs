@@ -94,7 +94,7 @@ static WAV_CONTAINER: PcmContainer = PcmContainer {
     encoding: ByteStreamEncoding::Wav,
     supported: |format| wave_format(format).is_some(),
     header,
-    to_wire: |_, _| {},
+    to_wire: |_, _| Ok(()),
     finalize_at_eos: false,
     data_alignment: 1,
 };

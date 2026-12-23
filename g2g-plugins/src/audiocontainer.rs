@@ -41,7 +41,7 @@ pub(crate) struct PcmContainer {
     /// Header bytes for a (format, channels, sample rate, payload size, ADPCM
     /// block size) file.
     pub header: fn(AudioFormat, u16, u32, usize, usize) -> Option<Vec<u8>>,
-    pub to_wire: fn(&mut [u8], AudioFormat),
+    pub to_wire: fn(&mut [u8], PcmLayout) -> Result<(), G2gError>,
     /// Hold the samples until EOS so the header can carry final sizes.
     pub finalize_at_eos: bool,
     /// The sample payload is padded up to a multiple of this many bytes.
@@ -210,8 +210,15 @@ pub(crate) fn refuse_other_layout(
     Err(refused_input_because(muxer, caps, &reason))
 }
 
-pub(crate) fn to_big_endian_wire(data: &mut [u8], format: AudioFormat) {
+pub(crate) fn to_big_endian_wire(data: &mut [u8], layout: PcmLayout) -> Result<(), G2gError> {
+    let (format, channels, _) = layout;
+    let width = format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?;
+    let frame_bytes = width * usize::from(channels);
+    if frame_bytes == 0 || data.len() % frame_bytes != 0 {
+        return Err(G2gError::CapsMismatch);
+    }
     convert_wire_layout(data, format, true);
+    Ok(())
 }
 
 /// Muxer state shared by WAV, AIFF and AU: header once, then converted samples.
@@ -319,19 +326,12 @@ impl PcmMux {
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let (format, channels, _) = self.input.ok_or(G2gError::NotConfigured)?;
+                    let layout = self.input.ok_or(G2gError::NotConfigured)?;
                     let samples = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    // `None` for ADPCM, whose bytes are blocks and not samples
-                    if let Some(width) = format.bytes_per_sample() {
-                        let frame_bytes = width * usize::from(channels);
-                        if frame_bytes == 0 || samples.len() % frame_bytes != 0 {
-                            return Err(G2gError::CapsMismatch);
-                        }
-                    }
                     let mut data = samples.to_vec();
-                    (container.to_wire)(&mut data, format);
+                    (container.to_wire)(&mut data, layout)?;
                     if container.finalize_at_eos {
                         self.pending.extend_from_slice(&data);
                     } else {
