@@ -207,9 +207,9 @@ pub use autoplug::{
     FanoutRebuild, FanoutSrcFactory, LaunchFactory, ManifestSource, ManifestStreamsHook,
     MuxerFactory, PlaybinError, PlaybinGraphError, PlaybinHook, PlaybinPort, PlaybinSinks,
     PrimaryStream, PrimaryStreamHook, PropertyDoc, RankOverride, RankSpecError, Registry,
-    RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, Uri, UriError,
-    UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild, UriSource,
-    UriSourceFactory, UriStage,
+    RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, SpliceInfoShift, Uri,
+    UriError, UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild,
+    UriSource, UriSourceFactory, UriStage,
 };
 
 #[cfg(feature = "std")]

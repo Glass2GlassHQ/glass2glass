@@ -1498,7 +1498,8 @@ pictures they hold. The first frame of a life waits until every port has passed 
 `Flush` that starts it, since a slow sink can leave pictures of the last life in one
 port's links after the others have ended. The source sends that `Flush` to every port
 ahead of any new byte, so the port with the fewest restarts never waits
-(`m3144_restart_after_every_port`, `m3144_separate_audio_restart`). A
+(`m3144_restart_after_every_port`, `m3144_separate_audio_restart`). SCTE-35 cues move with
+the frames, through the function registered with `Registry::register_splice_info_shift`. A
 life's segment is sent on only when it cuts frames. `tsdemux`
 keeps its own timeline over a restart and holds the `Flush` back, so nothing is shifted.
 It passes the `Flush` on when a segment follows, which `RestartFanoutSrc` sends behind each

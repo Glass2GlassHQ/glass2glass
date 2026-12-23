@@ -18,6 +18,7 @@ use crate::element::{AsyncElement, ConfigureOutcome, OutputSink};
 use crate::error::G2gError;
 use crate::format_element::CapsConstraint;
 use crate::frame::{FrameTiming, PipelinePacket};
+use crate::runtime::SpliceInfoShift;
 use crate::segment::{shifted_ns, Segment};
 
 // how far the streams of one source have played, over every life of it
@@ -67,6 +68,8 @@ pub(crate) struct RestartedTimeline {
     sent_segment: Segment,
     // set while a restarted life plays on in the segment sent before it
     unsent_segment: bool,
+    // moves an SCTE-35 cue as far as the frames
+    splice_info_shift: Option<SpliceInfoShift>,
     // added to every timestamp of this life
     shift_ns: i128,
     last_dts_ns: Option<u64>,
@@ -74,7 +77,10 @@ pub(crate) struct RestartedTimeline {
 
 impl RestartedTimeline {
     // one for each port of a source, whose demuxers flush either every port at a restart or none
-    pub(crate) fn for_ports(ports: usize) -> impl Iterator<Item = Self> {
+    pub(crate) fn for_ports(
+        ports: usize,
+        splice_info_shift: Option<SpliceInfoShift>,
+    ) -> impl Iterator<Item = Self> {
         let shared = Arc::new(Mutex::new(SharedTimeline {
             restarts_reached: alloc::vec![0; ports],
             ..SharedTimeline::default()
@@ -88,6 +94,7 @@ impl RestartedTimeline {
             segment: Segment::new(),
             sent_segment: Segment::new(),
             unsent_segment: false,
+            splice_info_shift,
             shift_ns: 0,
             last_dts_ns: None,
         })
@@ -249,6 +256,14 @@ impl AsyncElement for RestartedTimeline {
                         duration_ns,
                     }
                 }
+                PipelinePacket::SpliceInfo(mut cue) => {
+                    self.join_life().await;
+                    if self.shift_ns != 0 {
+                        let shift = self.splice_info_shift.ok_or(G2gError::NotConfigured)?;
+                        shift(&mut cue, self.shift_ns)?;
+                    }
+                    PipelinePacket::SpliceInfo(cue)
+                }
                 other => other,
             };
             out.push(packet).await?;
@@ -298,7 +313,7 @@ mod tests {
 
     impl Port {
         fn pair() -> [Self; 2] {
-            let mut ports = RestartedTimeline::for_ports(2).map(|timeline| Self {
+            let mut ports = RestartedTimeline::for_ports(2, None).map(|timeline| Self {
                 timeline,
                 sent: SentTimes::default(),
             });

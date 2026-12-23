@@ -4,9 +4,11 @@
 
 use alloc::vec::Vec;
 
+use g2g_core::frame::Frame;
 use g2g_core::log::short_type_name;
+use g2g_core::memory::SystemSlice;
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
-use g2g_core::{G2gError, PipelinePacket};
+use g2g_core::{G2gError, MemoryDomain, PipelinePacket};
 
 use crate::bereader::{take_be_u16, take_be_u32};
 use crate::mpegcrc::{crc32_mpeg2, PSI_SECTION_CRC_INIT};
@@ -63,6 +65,19 @@ pub fn shift_pts_adjustment(section: &[u8], ticks: i64) -> Option<Vec<u8>> {
     let crc = crc32_mpeg2(PSI_SECTION_CRC_INIT, &out[..body_end]);
     out[body_end..].copy_from_slice(&crc.to_be_bytes());
     Some(out)
+}
+
+pub fn shift_splice_info(cue: &mut Frame, shift_ns: i128) -> Result<(), G2gError> {
+    let ticks = i64::try_from(shift_ns)
+        .map(|ns| ns.signum() * ns_to_ticks(ns.unsigned_abs(), PES_CLOCK_HZ) as i64)
+        .map_err(|_| G2gError::CapsMismatch)?;
+    let section = cue.domain.require_system_slice("scte35")?;
+    let shifted = shift_pts_adjustment(section, ticks).ok_or(G2gError::CapsMismatch)?;
+    cue.domain = MemoryDomain::System(SystemSlice::from_boxed(shifted.into_boxed_slice()));
+    if let Some(pts_ns) = cue.timing.pts() {
+        cue.timing.pts_ns = (i128::from(pts_ns) + shift_ns).max(0) as u64;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

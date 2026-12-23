@@ -773,7 +773,10 @@ A cancelled splice, and a cue repeated after its splice, start none
 whose CRC checks out, and sends each on its video port just before the next
 access unit. A section's splice time plus its `pts_adjustment` lands on the
 stream's own PTS clock, which is the pipeline's, so the demuxer only moves
-`pts_adjustment` by the offset a restarted source's timeline adds.
+`pts_adjustment` by the offset a restarted source's timeline adds. `uriplaylistbin` and a
+restarted `fallbacksrc` source move a cue as far as the frames around it, its packet
+time and its `pts_adjustment` both (`scte35::shift_splice_info`,
+`m3145_moved_splice_cues`).
 
 `mpegtsmux scte-35-pid=N` writes the sections on PID N in the first program,
 declares stream type 0x86 and the `CUEI` registration descriptor in its PMT,

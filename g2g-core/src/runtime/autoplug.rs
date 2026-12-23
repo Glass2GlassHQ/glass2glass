@@ -627,7 +627,9 @@ mod factory {
     use core::panic::RefUnwindSafe;
 
     use crate::element::{AsyncElement, DynAsyncElement};
+    use crate::error::G2gError;
     use crate::fanout::{DynMultiOutputSource, MultiOutputElement};
+    use crate::frame::Frame;
     use crate::graph::{Graph, GraphError, NodeId, PadId};
     use crate::memory::{DomainSet, GpuDevice};
     use crate::pad_template::{PadCaps, PadDirection, PadTemplate, PadTemplates};
@@ -1687,6 +1689,8 @@ mod factory {
         unblock: Option<UnblockHandle>,
     ) -> Box<dyn DynMultiOutputSource>;
 
+    pub type SpliceInfoShift = fn(cue: &mut Frame, shift_ns: i128) -> Result<(), G2gError>;
+
     /// An explicit-demux fan-out hook, the sibling of [`PlaybinHook`] for a
     /// named demux element inside a user-authored line
     /// (`filesrc location=x.mkv ! matroskademux name=d  d.video_0 ! ...  d.audio_0 ! ...`).
@@ -1885,6 +1889,7 @@ mod factory {
         /// multi-output sibling of `restart_source`. `None` (the default) leaves a
         /// fanned-out session unwrapped.
         restart_fanout_source: Option<RestartFanoutSourceHook>,
+        splice_info_shift: Option<SpliceInfoShift>,
         /// The `fallbacksrc` manual-unblock handle, the release control
         /// each life of a `manual-unblock=true` source waits on. `None` (the
         /// default) makes `manual-unblock=true` a parse error, since nothing
@@ -2129,6 +2134,15 @@ mod factory {
             hook: RestartFanoutSourceHook,
         ) -> &mut Self {
             self.restart_fanout_source = Some(hook);
+            self
+        }
+
+        pub(crate) fn splice_info_shift(&self) -> Option<SpliceInfoShift> {
+            self.splice_info_shift
+        }
+
+        pub fn register_splice_info_shift(&mut self, shift: SpliceInfoShift) -> &mut Self {
+            self.splice_info_shift = Some(shift);
             self
         }
 
@@ -3773,9 +3787,9 @@ pub use factory::{
     FanoutRebuild, FanoutSrcFactory, LaunchFactory, ManifestSource, ManifestStreamsHook,
     MuxerFactory, PlaybinError, PlaybinGraphError, PlaybinHook, PlaybinPort, PlaybinSinks,
     PrimaryStream, PrimaryStreamHook, PropertyDoc, RankOverride, RankSpecError, Registry,
-    RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, Uri, UriError,
-    UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild, UriSource,
-    UriSourceFactory, UriStage,
+    RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, SpliceInfoShift, Uri,
+    UriError, UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild,
+    UriSource, UriSourceFactory, UriStage,
 };
 
 #[cfg(test)]

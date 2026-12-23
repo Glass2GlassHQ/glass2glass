@@ -2468,6 +2468,7 @@ fn register_uri_handlers(reg: &mut Registry) {
     // The same restart for a fanned-out session (M1170): a dead RTSP stream is
     // rebuilt with every track back on one timeline.
     reg.register_restart_fanout_source(crate::fallbacksrc::restart_fanout_source);
+    reg.register_splice_info_shift(crate::scte35::shift_splice_info);
     reg.register_primary_stream(crate::uridecodebin::ogg_primary_stream);
     reg.register_primary_stream(crate::uridecodebin::ps_primary_stream);
     reg.register_primary_stream(crate::uridecodebin::avi_primary_stream);

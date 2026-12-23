@@ -3096,7 +3096,7 @@ fn follow_restarts(
     if follows_restarts(registry, source_caps) && !decoders.is_empty() {
         decoders.splice(
             1..1,
-            RestartedTimeline::for_ports(1)
+            RestartedTimeline::for_ports(1, registry.splice_info_shift())
                 .map(|timeline| -> Box<dyn DynAsyncElement> { Box::new(timeline) }),
         );
     }
@@ -5316,7 +5316,10 @@ fn add_restarted_timeline(
     let ports = demuxed.len();
     demuxed
         .into_iter()
-        .zip(RestartedTimeline::for_ports(ports))
+        .zip(RestartedTimeline::for_ports(
+            ports,
+            registry.splice_info_shift(),
+        ))
         .map(|(pad, timeline)| {
             let node = graph.add_transform(GraphNodeRef::element(timeline));
             graph.link(pad, node)?;

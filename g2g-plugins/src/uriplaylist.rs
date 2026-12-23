@@ -27,6 +27,7 @@ use g2g_core::{
 use crate::fallbacksrc::finish_ports;
 use crate::gaplesssrc::FrameEnds;
 use crate::registry::default_registry;
+use crate::scte35::shift_splice_info;
 use crate::splitmuxsrc::same_stream;
 use crate::uridecodebin::file_uri_path;
 
@@ -334,8 +335,12 @@ impl PlaylistTimeline {
     }
 
     // `None` for a packet downstream does not get
-    fn place(&mut self, port: usize, packet: PipelinePacket) -> Option<PipelinePacket> {
-        match packet {
+    fn place(
+        &mut self,
+        port: usize,
+        packet: PipelinePacket,
+    ) -> Result<Option<PipelinePacket>, G2gError> {
+        Ok(match packet {
             PipelinePacket::Eos => None,
             PipelinePacket::CapsChanged(caps) => {
                 let known = self.ports[port].caps.as_ref() == Some(&caps);
@@ -380,8 +385,12 @@ impl PlaylistTimeline {
                 pts_ns: pts_ns.saturating_add_signed(self.ports[port].shift_ns),
                 duration_ns,
             }),
+            PipelinePacket::SpliceInfo(mut cue) => {
+                shift_splice_info(&mut cue, i128::from(self.ports[port].shift_ns))?;
+                Some(PipelinePacket::SpliceInfo(cue))
+            }
             other => Some(other),
-        }
+        })
     }
 }
 
@@ -414,7 +423,7 @@ impl MultiOutputSink for ItemSink<'_> {
         };
         if !self.placed {
             let taken = packet.take().expect("poll_push without a packet");
-            *packet = self.timeline.place(port, taken);
+            *packet = self.timeline.place(port, taken)?;
             if packet.is_none() {
                 return Poll::Ready(Ok(PushOutcome::Accepted));
             }
