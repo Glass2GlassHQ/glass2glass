@@ -115,7 +115,7 @@ use crate::runtime::state::{fallback_source_sync, pipeline_clock_sync, Flow, Sta
 use crate::runtime::FlightRecorder;
 use crate::runtime::Observer;
 use crate::runtime::SeekController;
-use crate::segment::Segment;
+use crate::segment::{shifted_ns, Segment};
 use crate::state::PipelineState;
 
 /// Element payload for a [`Graph`] driven by [`run_graph`]. Sources,
@@ -7209,9 +7209,10 @@ pub(crate) async fn muxer_arm<E: MultiInputElement>(
 /// `DataFrame`s in an [`InputAggregator`] and release the globally-earliest-PTS
 /// one only once every still-open input has a head queued or a `Gap` past it, so
 /// `process(pad, ..)` sees frames in non-decreasing PTS across all pads, and of
-/// frames with one PTS that of the pad the output follows last. The runner does the
-/// time-ordered interleave a multi-camera grid / PTS-synchronized compositor
-/// would otherwise hand-roll. `Eos` (per-input flush + aggregation) and
+/// frames with one PTS that of the pad the output follows last. The other pads'
+/// timestamps are shifted onto that pad's timeline where their `Segment`s differ.
+/// The runner does the time-ordered interleave a multi-camera grid / PTS-synchronized
+/// compositor would otherwise hand-roll. `Eos` (per-input flush + aggregation) and
 /// `CapsChanged` (MX-1 / MX-2) are handled as in [`muxer_arm`]; only `DataFrame`s
 /// are reordered.
 ///
@@ -7251,8 +7252,11 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
         adapter.relay_qos_to(slot, false);
     }
     let mut open = alloc::vec![true; input_count];
-    // each frame with the stamp its producer queued it at, and whether the output follows its pad
-    let mut agg: InputAggregator<(Frame, Option<u64>, bool)> = InputAggregator::new(input_count);
+    // each frame with the stamp its producer queued it at, and its slot
+    let mut agg: InputAggregator<(Frame, Option<u64>, usize)> = InputAggregator::new(input_count);
+    let mut segments: Vec<Option<Segment>> = alloc::vec![None; input_count];
+    // what puts each input's timestamps on the timeline of the pad the output follows
+    let mut shifts_ns = alloc::vec![0i128; input_count];
     // the end of the last `Gap` on each input
     let mut quiet_until_ns = alloc::vec![0u64; input_count];
     // Round-robin wake cursor, so a fast input does not bias the block path.
@@ -7277,22 +7281,39 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
             agg.add_input();
         }
         quiet_until_ns.resize(input_count, 0);
+        segments.resize(input_count, None);
+        shifts_ns.resize(input_count, 0);
+        let followed_slot = MultiInputElement::output_follows_input(&mux)
+            .and_then(|pad| pad_rxs.iter().position(|(slot_pad, _)| *slot_pad == pad));
         // Release every frame now safe to emit, in global PTS order: the
         // aggregator yields the earliest only once every still-contributing input
         // has a head or a `Gap` past it, so no later input can still deliver
         // something earlier.
-        while let Some((slot, (frame, sent_ns, _))) = {
+        while let Some((slot, (mut frame, sent_ns, _))) = {
             let every_empty_input_quiet_until_ns = (0..input_count)
                 .filter(|&slot| open[slot] && agg.queued(slot) == 0)
-                .map(|slot| quiet_until_ns[slot])
+                .map(|slot| shifted_ns(quiet_until_ns[slot], shifts_ns[slot]))
                 .min()
                 .unwrap_or(0);
             agg.take_earliest_or_due_by(
-                |(frame, _, is_followed)| (frame.timing.pts_ns, *is_followed),
-                |(frame, _, _)| frame.timing.pts_ns < every_empty_input_quiet_until_ns,
+                |(frame, _, slot)| {
+                    let pts_ns = shifted_ns(frame.timing.pts_ns, shifts_ns[*slot]);
+                    (pts_ns, Some(*slot) == followed_slot)
+                },
+                |(frame, _, slot)| {
+                    shifted_ns(frame.timing.pts_ns, shifts_ns[*slot])
+                        < every_empty_input_quiet_until_ns
+                },
             )
         } {
             let pad = pad_rxs[slot].0;
+            let timing = &mut frame.timing;
+            if let Some(pts_ns) = timing.pts() {
+                timing.pts_ns = shifted_ns(pts_ns, shifts_ns[slot]);
+            }
+            if let Some(dts_ns) = timing.dts() {
+                timing.dts_ns = shifted_ns(dts_ns, shifts_ns[slot]);
+            }
             // M694: released frames are all DataFrames; time each `process()` and
             // sample this pad's input fill.
             if let Some(p) = probe.as_deref() {
@@ -7402,8 +7423,20 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 let gap_end_ns = pts_ns.saturating_add(*duration_ns);
                 quiet_until_ns[slot] = quiet_until_ns[slot].max(gap_end_ns);
             }
-            PipelinePacket::Flush => quiet_until_ns[slot] = 0,
+            PipelinePacket::Flush => {
+                quiet_until_ns[slot] = 0;
+                segments[slot] = None;
+            }
+            PipelinePacket::Segment(segment) => segments[slot] = Some(*segment),
             _ => {}
+        }
+        if matches!(packet, PipelinePacket::Flush | PipelinePacket::Segment(_)) {
+            let followed = followed_slot.and_then(|slot| segments[slot]);
+            for (shift_ns, segment) in shifts_ns.iter_mut().zip(&segments) {
+                *shift_ns = segment.zip(followed).map_or(0, |(segment, followed)| {
+                    segment.running_time_at_zero() - followed.running_time_at_zero()
+                });
+            }
         }
         match packet {
             PipelinePacket::DataFrame(frame) => {
@@ -7411,8 +7444,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 if let (Some(p), Some(sent)) = (probe.as_deref(), sent_ns) {
                     p.record_transit(crate::metrics::monotonic_ns().saturating_sub(sent));
                 }
-                let is_followed = MultiInputElement::output_follows_input(&mux) == Some(pad);
-                agg.push(slot, (frame, sent_ns, is_followed));
+                agg.push(slot, (frame, sent_ns, slot));
             }
             PipelinePacket::Eos => {
                 mux.process(pad, PipelinePacket::Eos, &mut adapter).await?;

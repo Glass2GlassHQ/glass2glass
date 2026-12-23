@@ -758,7 +758,9 @@ The same PTS merge is also available **at the runner level**: a
 order (the same collect-and-pick-earliest rule). An input with nothing queued does not
 hold back frames ahead of the end of its last `Gap`, and of frames with one PTS that of
 the `output_follows_input` pad comes last, so a cue reaches an overlay before the
-picture it starts at. An element wanting time-aligned
+picture it starts at. The other pads' timestamps are shifted onto that pad's timeline
+where the two `Segment`s place running time 0 differently, as the video and text tracks of
+an MP4 with an edit list or a subtitle file next to a container do. An element wanting time-aligned
 input, a multi-camera grid or PTS-synchronized compositor, gets it without
 hand-rolling its own aggregator. Per-input `Eos` (flush + the merged-EOS
 aggregation) and `CapsChanged` (MX-1 / MX-2 re-solve) are handled exactly as in

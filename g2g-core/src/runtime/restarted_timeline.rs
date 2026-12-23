@@ -16,7 +16,7 @@ use crate::element::{AsyncElement, ConfigureOutcome, OutputSink};
 use crate::error::G2gError;
 use crate::format_element::CapsConstraint;
 use crate::frame::{FrameTiming, PipelinePacket};
-use crate::segment::Segment;
+use crate::segment::{shifted_ns, Segment};
 
 // how far the streams of one source have played, over every life of it
 #[derive(Debug, Default)]
@@ -76,15 +76,13 @@ impl RestartedTimeline {
 
     // running time stays the same function of the timestamps sent on
     fn place_segment(&mut self) {
-        let running_time_at_zero =
-            |segment: &Segment| i128::from(segment.base) - i128::from(segment.start);
-        self.shift_ns = running_time_at_zero(&self.segment) + i128::from(self.life_start_ns)
-            - running_time_at_zero(&self.sent_segment);
+        self.shift_ns = self.segment.running_time_at_zero() + i128::from(self.life_start_ns)
+            - self.sent_segment.running_time_at_zero();
         self.unsent_segment = true;
     }
 
     fn shifted(&self, ns: u64) -> u64 {
-        u64::try_from((i128::from(ns) + self.shift_ns).max(0)).unwrap_or(u64::MAX)
+        shifted_ns(ns, self.shift_ns)
     }
 
     fn shifted_segment(&self) -> Segment {

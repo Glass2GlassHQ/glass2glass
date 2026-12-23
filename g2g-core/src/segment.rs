@@ -201,6 +201,11 @@ pub struct Segment {
     pub key_units_only: bool,
 }
 
+#[cfg(all(feature = "std", feature = "runtime"))]
+pub(crate) fn shifted_ns(ns: u64, shift_ns: i128) -> u64 {
+    u64::try_from((i128::from(ns) + shift_ns).max(0)).unwrap_or(u64::MAX)
+}
+
 impl Segment {
     /// An open-ended, normal-rate segment starting at `0`.
     pub fn new() -> Segment {
@@ -274,6 +279,12 @@ impl Segment {
         };
         let scaled = (span as f64 / abs_rate) as u64;
         Some(self.base.saturating_add(scaled))
+    }
+
+    // at normal rate, for the segments of streams that play together
+    #[cfg(all(feature = "std", feature = "runtime"))]
+    pub(crate) fn running_time_at_zero(&self) -> i128 {
+        i128::from(self.base) - i128::from(self.start)
     }
 
     /// Map a stream timestamp to **stream time** (ns), or `None` if `ts` is
