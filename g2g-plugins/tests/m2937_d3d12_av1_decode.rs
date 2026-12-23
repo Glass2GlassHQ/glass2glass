@@ -273,10 +273,13 @@ fn decode_chain(picture: (u32, u32), preferred_memory: MemoryDomainKind) -> Vec<
 }
 
 #[test]
-fn a_texture_consumer_autoplugs_it() {
+fn a_texture_consumer_autoplugs_a_gpu_decoder() {
     on_a_d3d12_gpu(|| {
         let chain = decode_chain(PLAIN.picture, MemoryDomainKind::WgpuTexture);
-        assert!(chain.contains(&"d3d12av1dec"), "{chain:?}");
+        let is_texture_decoder = |name: &&str| {
+            *name == "d3d12av1dec" || cfg!(feature = "vulkan-video") && *name == "vulkanvideodec"
+        };
+        assert!(chain.iter().any(is_texture_decoder), "{chain:?}");
     });
 }
 
