@@ -564,6 +564,7 @@ fn coded_caps(session_format: SessionFormat, input: &Caps) -> Option<Caps> {
         height,
         framerate,
         colorimetry,
+        pixel_aspect,
         ..
     } = input
     else {
@@ -575,7 +576,7 @@ fn coded_caps(session_format: SessionFormat, input: &Caps) -> Option<Caps> {
         height: height.clone(),
         framerate: framerate.clone(),
         colorimetry: session_format.coded_colorimetry(*colorimetry),
-        pixel_aspect: g2g_core::PixelAspect::Any,
+        pixel_aspect: *pixel_aspect,
         alignment: g2g_core::BitstreamAlignment::Unspecified,
     })
 }

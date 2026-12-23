@@ -87,7 +87,7 @@ jobs:
           --test m736_metal_sink --test m737_coreaudio --test m738_avf
           --test m739_screencapture --test m2061_atenc --test m3034_decoder_segments
           --test m3086_vtdecode_backward_jump --test m3087_videotoolbox_colorimetry
-          -- --nocapture
+          --test m3088_vtencode_pixel_aspect -- --nocapture
       - name: test g2g-plugins (metal window)
         run: cargo test -p g2g-plugins --locked --features metal-sink --test m2065_metal_window
       - name: test g2g-plugins (ipcpipeline)

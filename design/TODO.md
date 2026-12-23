@@ -408,7 +408,7 @@ libraries installed.
 ## Pixel aspect ratio
 
 - Write the VUI sample aspect from `openh264enc` once the `openh264` crate can
-  set `bAspectRatioPresent`, and carry the caps ratio through `vtencode`,
+  set `bAspectRatioPresent`, and carry the caps ratio through
   `mediacodecenc` and `webcodecsencode` into their bitstreams.
 
 ## Transforms and effects
