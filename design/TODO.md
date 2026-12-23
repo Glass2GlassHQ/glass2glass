@@ -395,7 +395,7 @@ libraries installed.
 - `mfaacdec` (`mf-aac`): send the samples it holds ahead of a `Gap` and a new `Segment`. Run
   `m3147_stream_events_through_transforms` with `mf-aac` on Windows, and add the
   deliberate `Gap` difference of `mfaacenc` to its table.
-- `av1enc` and `svtav2enc`: send the held pictures ahead of a `Gap` and a new `Segment`.
+- `svtav2enc`: send the held pictures ahead of a `Gap` and a new `Segment`.
 - `dav1ddec`, `rav1ddec` and `dav2ddec`: take the keyframe flag and the duration of a
   picture from the unit it was decoded from.
 - **V4L2 mem2mem decode and encode**, the hardware codec path on Raspberry Pi

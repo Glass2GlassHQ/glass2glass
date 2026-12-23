@@ -156,9 +156,11 @@ impl AudioKaraoke {
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let (format, _, rate) = audiofx::accept_audio(caps, Some(KARAOKE_CHANNELS))?;
         self.format = format;
-        self.sample_rate = rate;
         self.caps = Some(caps.clone());
-        self.update_filter();
+        if self.sample_rate != rate {
+            self.sample_rate = rate;
+            self.update_filter();
+        }
         Ok(())
     }
 

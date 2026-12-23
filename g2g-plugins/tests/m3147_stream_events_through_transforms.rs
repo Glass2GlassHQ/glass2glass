@@ -48,8 +48,8 @@ const VARIANTS: &[&str] = &[
     "videoscale width=32 height=24",
 ];
 
-// `clocksync` plays in real time, `imagefreeze` repeats its picture without end, `rav1e` takes minutes in a debug build
-const NOT_CHECKED: &[&str] = &["av1enc", "clocksync", "imagefreeze"];
+// `clocksync` plays in real time, `imagefreeze` repeats its picture without end
+const NOT_CHECKED: &[&str] = &["clocksync", "imagefreeze"];
 
 // elements that take any caps and work on one kind of stream
 const TAKES: &[(&str, &[&str])] = &[
@@ -229,6 +229,12 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known(
         "chopmydata",
+        Scenario::RepeatedCaps,
+        Every,
+        Deliberate(RandomSizes),
+    ),
+    known(
+        "chopmydata",
         Scenario::FlushingSeek,
         Every,
         Deliberate(RandomSizes),
@@ -384,6 +390,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Scenario::SegmentBack,
         Every,
         Deliberate(WritesOneFile),
+    ),
+    known(
+        "rndbuffersize",
+        Scenario::RepeatedCaps,
+        Every,
+        Deliberate(RandomSizes),
     ),
     known(
         "rndbuffersize",

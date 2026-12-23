@@ -1150,14 +1150,17 @@ impl AsyncElement for FfmpegVideoEnc {
         };
         // ffmpeg::init() registers codecs once per process; safe to repeat.
         ffmpeg::init().map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+        let previous = self.configured.then(|| (self.format, self.output_caps()));
         self.width = *w;
         self.height = *h;
         self.format = *format;
         self.framerate = framerate.clone();
         self.colorimetry = *colorimetry;
         self.pixel_aspect = *pixel_aspect;
-        self.caps_sent = false;
-        self.open_encoder()?;
+        if previous != Some((self.format, self.output_caps())) {
+            self.caps_sent = false;
+            self.open_encoder()?;
+        }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }

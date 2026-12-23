@@ -414,12 +414,23 @@ impl AsyncElement for OpenH264Enc {
         else {
             return Err(G2gError::CapsMismatch);
         };
+        let picture = |enc: &Self| {
+            (
+                enc.width,
+                enc.height,
+                enc.framerate.clone(),
+                enc.pixel_aspect,
+            )
+        };
+        let previous = picture(self);
         self.width = *width;
         self.height = *height;
         self.framerate = framerate.clone();
         self.pixel_aspect = *pixel_aspect;
-        self.caps_sent = false;
-        self.open()?;
+        if self.encoder.is_none() || previous != picture(self) {
+            self.caps_sent = false;
+            self.open()?;
+        }
         Ok(ConfigureOutcome::Accepted)
     }
 

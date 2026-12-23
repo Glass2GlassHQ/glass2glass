@@ -491,12 +491,15 @@ impl AsyncElement for VpxEnc {
             return Err(G2gError::CapsMismatch);
         };
         codec_interface(self.codec)?; // reject a non-VP8/VP9 selection before building libvpx
+        let previous = self.configured.then(|| self.output_caps());
         self.width = *w;
         self.height = *h;
         self.framerate = framerate.clone();
         self.pixel_aspect = *pixel_aspect;
-        self.caps_sent = false;
-        self.build_encoder()?;
+        if previous.as_ref() != Some(&self.output_caps()) {
+            self.caps_sent = false;
+            self.build_encoder()?;
+        }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }

@@ -348,6 +348,9 @@ impl OpusDec {
     }
 
     fn build_default_decoder(&mut self, channels: u8) -> Result<(), G2gError> {
+        if self.dec.is_some() && self.channels == channels {
+            return Ok(());
+        }
         self.build_decoder(ChannelMapping::default_for(channels).ok_or(G2gError::CapsMismatch)?)
     }
 
