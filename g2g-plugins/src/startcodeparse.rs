@@ -459,6 +459,7 @@ impl<C: StartCodeCodec> AsyncElement for StartCodeParse<C> {
                     // keyframes stamped 0 read as unstamped and otherwise take the next pts of the pre-seek stream
                     self.stream_pts = Default::default();
                     self.last_segment = None;
+                    self.config_interval.restart();
                     #[cfg(feature = "metadata")]
                     {
                         self.input_stamps = crate::inputstamp::PendingInputStamps::default();

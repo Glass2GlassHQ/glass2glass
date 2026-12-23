@@ -660,6 +660,7 @@ impl<C: NalCodec> AsyncElement for NalParse<C> {
                     self.stream_pts = Default::default();
                     self.leading_rasl.restart();
                     self.last_segment = None;
+                    self.config_interval.restart();
                     #[cfg(feature = "metadata")]
                     {
                         self.input_stamps = crate::inputstamp::PendingInputStamps::default();

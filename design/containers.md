@@ -2528,7 +2528,8 @@ They share `StartCodeParse<C>` in `startcodeparse.rs`, the `NalParse`
 counterpart for a `00 00 01 xx` byte stream. It accumulates input, splits at
 access-unit boundaries of one coded picture plus the headers that lead it,
 refines caps from the sequence header, stamps the keyframe flag, and re-inserts
-cached configuration headers on a `config-interval`. A `StartCodeCodec` marker
+cached configuration headers on a `config-interval`, counted from zero again after a
+`Flush` or a jump back in time, as `NalParse` does. A `StartCodeCodec` marker
 supplies the per-codec start-code classification, geometry parse and keyframe
 rule. Unlike Annex-B the prefix is exactly three bytes, so the scanner never
 matches `00 00 00 01`: a header ending in a zero byte would otherwise lose it.

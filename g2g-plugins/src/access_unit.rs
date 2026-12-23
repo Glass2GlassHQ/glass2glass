@@ -427,6 +427,10 @@ impl ConfigInterval {
         self.seconds == 0
     }
 
+    pub(crate) fn restart(&mut self) {
+        self.last_inserted_pts_ns = None;
+    }
+
     /// Whether to prepend the cached configuration before this access unit.
     /// An access unit that carries its own configuration restarts the clock.
     pub(crate) fn insertion_due(
@@ -448,7 +452,7 @@ impl ConfigInterval {
         let every_keyframe = self.seconds < 0;
         let elapsed = self
             .last_inserted_pts_ns
-            .is_none_or(|last| pts_ns.saturating_sub(last) >= interval_ns);
+            .is_none_or(|last| pts_ns < last || pts_ns - last >= interval_ns);
         if !(every_keyframe || elapsed) || !have_cached_config {
             return false;
         }
