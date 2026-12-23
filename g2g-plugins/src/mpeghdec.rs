@@ -537,6 +537,10 @@ impl AsyncElement for MpeghDec {
             self.decoder = None;
             self.last_decoded_pts_ns = None;
             self.framer.clear();
+            self.unfinished_unit_precedes_segment = false;
+            for waiting in &mut self.waiting_segments {
+                waiting.first_pts_ns = None;
+            }
             self.input_format = Some(format);
         }
         Ok(ConfigureOutcome::Accepted)
@@ -587,8 +591,10 @@ impl AsyncElement for MpeghDec {
                 },
                 PipelinePacket::Segment(segment) => {
                     self.unfinished_unit_precedes_segment = self.framer.has_unfinished_unit();
-                    if self.last_decoded_pts_ns.is_none() && !self.unfinished_unit_precedes_segment
-                    {
+                    let nothing_waits = self.last_decoded_pts_ns.is_none()
+                        && !self.unfinished_unit_precedes_segment
+                        && self.waiting_segments.is_empty();
+                    if nothing_waits {
                         return self.output.forward_segment(segment, out).await;
                     }
                     self.waiting_segments.push_back(WaitingSegment {
