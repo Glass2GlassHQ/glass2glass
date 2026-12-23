@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Vorbis comment-header rewriter element (`vorbistag`): a packetized Vorbis
-//! stream in, the same packets out with the comment header replaced.
+//! stream in, the same packets out with fields of the comment header set.
 //!
 //! A Vorbis stream opens with three header packets: identification, comment and
 //! setup. The comment packet (`\x03vorbis`) is the one that carries the
@@ -11,9 +11,10 @@
 //! other packet passes through untouched, the vendor string included: rewriting
 //! the tags should not relabel who encoded the audio.
 //!
-//! The tags come from the `tags` property ([`crate::tagproperty`]), not from
-//! upstream: a [`TagList`] travels out of band on the bus and
-//! an element cannot read the bus, so there is no in-band tag event to pick up.
+//! A tag of the `tags` property ([`crate::tagproperty`]) wins, then one that
+//! arrives with the stream (`PipelinePacket::Tags`), then the comment fields
+//! already in the packet. The fields no new tag sets keep their
+//! name and value, and the vendor string stays.
 //!
 //! # Example
 //!
@@ -46,7 +47,7 @@ use g2g_core::{
 
 use crate::streamtags::StreamTags;
 use crate::tagproperty::TagsProperty;
-use crate::vorbiscomment::{vorbis_comment, vorbis_comment_vendor, VENDOR, VORBIS_COMMENT_MAGIC};
+use crate::vorbiscomment::{retagged_comment, VORBIS_COMMENT_MAGIC};
 
 /// # Example
 ///
@@ -76,14 +77,6 @@ impl VorbisTag {
     // a tag of the `tags` property wins over the stream's
     fn written_tags(&self) -> TagList {
         self.stream_tags.under(self.tags.tags())
-    }
-
-    /// The comment packet this writes in place of `original`, keeping the vendor
-    /// string the stream already declared.
-    fn rewritten(&self, original: &[u8]) -> Vec<u8> {
-        let vendor = vorbis_comment_vendor(original);
-        let vendor = vendor.as_deref().map_or(VENDOR, str::as_bytes);
-        vorbis_comment(VORBIS_COMMENT_MAGIC, vendor, &self.written_tags())
     }
 }
 
@@ -140,11 +133,12 @@ impl AsyncElement for VorbisTag {
                     let slice = frame
                         .domain
                         .require_system_slice(short_type_name::<Self>())?;
-                    if !slice.starts_with(VORBIS_COMMENT_MAGIC) {
+                    let Some(comment_body) = slice.strip_prefix(VORBIS_COMMENT_MAGIC) else {
                         out.push(PipelinePacket::DataFrame(frame)).await?;
                         return Ok(());
-                    }
-                    let rewritten = self.rewritten(slice);
+                    };
+                    let rewritten =
+                        retagged_comment(VORBIS_COMMENT_MAGIC, comment_body, &self.written_tags());
                     let replacement =
                         Frame::from_system_bytes(rewritten, frame.timing, self.sequence);
                     self.sequence += 1;
@@ -196,7 +190,7 @@ mod tests {
     use super::*;
     use g2g_core::{FrameTiming, PushOutcome, Tag};
 
-    use crate::vorbiscomment::parse_vorbis_comment;
+    use crate::vorbiscomment::{comment_body_vendor, parse_vorbis_comment, vorbis_comment};
 
     /// The Vorbis identification header's magic, the packet ahead of the
     /// comment one.
@@ -274,7 +268,7 @@ mod tests {
         assert_eq!(written[2], setup);
         assert_eq!(parse_vorbis_comment(&written[1]).tags(), tags().tags());
         assert_eq!(
-            vorbis_comment_vendor(&written[1]).as_deref(),
+            comment_body_vendor(&written[1][VORBIS_COMMENT_MAGIC.len()..]).as_deref(),
             Some(core::str::from_utf8(UPSTREAM_VENDOR).unwrap()),
             "the encoder's vendor string survives the rewrite"
         );

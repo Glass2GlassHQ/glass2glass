@@ -1258,7 +1258,9 @@ to `covr`, `flactag` writes native `PICTURE` blocks, `vorbistag` writes
 `image="data:image/jpeg;base64,..."`. Supplying images to `flactag` replaces
 the file's existing picture blocks, while changing text tags alone preserves them.
 `flactag`, `vorbistag`, `id3v2mux` and `apev2mux` write the tags of the stream too,
-under the ones their `tags` property sets.
+under the ones their `tags` property sets. `flactag` and `vorbistag` set
+those fields in the stream's comment block and keep its other fields and its vendor
+string.
 
 `mp4mux` writes a ReplayGain tag as a `----` item under `com.apple.iTunes` with the
 key in lowercase, `replaygain_track_gain`, the spelling gst's `qtdemux` reads.

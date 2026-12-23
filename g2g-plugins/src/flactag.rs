@@ -6,14 +6,15 @@
 //! same stream with rewritten comments and optional cover art.
 //!
 //! A FLAC file opens with the `fLaC` marker and a run of metadata blocks, one of
-//! which (type 4) holds the VorbisComment fields. This element replaces that
-//! block and replaces PICTURE blocks when the supplied tags include images.
+//! which (type 4) holds the VorbisComment fields. This element sets fields in that
+//! block, and replaces PICTURE blocks when the supplied tags include images.
 //! STREAMINFO stays first, as the format requires, and the other blocks keep
 //! their order behind it. The audio frames pass through untouched.
 //!
-//! The tags come from the `tags` property ([`crate::tagproperty`]), not from
-//! upstream: a [`TagList`] travels out of band on the bus and
-//! an element cannot read the bus, so there is no in-band tag event to pick up.
+//! A tag of the `tags` property ([`crate::tagproperty`]) wins, then one that
+//! arrives with the stream (`PipelinePacket::Tags`), then the comment fields
+//! already in the file's header. The fields no new tag sets keep their
+//! name and value, and the vendor string stays.
 //!
 //! # Example
 //!
@@ -48,8 +49,8 @@ use crate::flacparse::complete_header_len;
 use crate::streamtags::StreamTags;
 use crate::tagproperty::TagsProperty;
 use crate::vorbiscomment::{
-    comment_body_vendor, flac_picture_body, vorbis_comment, FLAC_BLOCK_HEADER_LEN,
-    FLAC_COMMENT_BLOCK_TYPE, FLAC_PICTURE_BLOCK_TYPE, VENDOR,
+    flac_picture_body, retagged_comment, FLAC_BLOCK_HEADER_LEN, FLAC_COMMENT_BLOCK_TYPE,
+    FLAC_PICTURE_BLOCK_TYPE,
 };
 
 /// The 4 bytes a native FLAC stream opens with.
@@ -178,12 +179,11 @@ pub(crate) fn metadata_blocks(header: &[u8]) -> Option<Vec<MetadataBlock<'_>>> {
 /// supplied. `None` for a malformed header or an oversized metadata block.
 fn rewrite_header(header: &[u8], tags: &TagList) -> Option<Vec<u8>> {
     let blocks = metadata_blocks(header)?;
-    let vendor = blocks
+    let comment_body = blocks
         .iter()
         .find(|b| b.kind == FLAC_COMMENT_BLOCK_TYPE)
-        .and_then(|b| comment_body_vendor(b.body));
-    let vendor = vendor.as_deref().map_or(VENDOR, str::as_bytes);
-    let comment = vorbis_comment(&[], vendor, tags);
+        .map_or(&[][..], |b| b.body);
+    let comment = retagged_comment(&[], comment_body, tags);
     let pictures: Vec<_> = tags
         .tags()
         .iter()
@@ -342,7 +342,7 @@ mod tests {
     use g2g_core::Tag;
 
     use crate::flacparse::parse_streaminfo;
-    use crate::vorbiscomment::parse_comment_body;
+    use crate::vorbiscomment::{comment_body_vendor, parse_comment_body, vorbis_comment};
 
     use crate::testutil::{
         flac_block as block, flac_streaminfo as streaminfo, PADDING_TYPE, STREAMINFO_TYPE,

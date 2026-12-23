@@ -4,12 +4,9 @@
 
 //! The `tags` element property: gst's taglist syntax parsed into a [`TagList`].
 //!
-//! A [`TagList`] travels out of band on the bus
-//! ([`BusMessage::Tag`](g2g_core::BusMessage::Tag)) and an element cannot read
-//! the bus, so a tag writer ([`crate::id3v2mux`], [`crate::apev2mux`],
-//! [`crate::vorbistag`], [`crate::flactag`]) has no way to pick up the tags gst
-//! delivers to it as a tag event. It takes them from this property instead, in
-//! the same syntax [`crate::taginject`] accepts.
+//! The tag writers ([`crate::id3v2mux`], [`crate::apev2mux`],
+//! [`crate::vorbistag`], [`crate::flactag`]) write these tags over the ones that
+//! arrive with the stream, in the same syntax [`crate::taginject`] accepts.
 //!
 //! The syntax is `key=value` pairs separated by commas, with a value quoted when
 //! it holds a space or a comma:

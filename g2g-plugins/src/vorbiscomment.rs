@@ -53,12 +53,47 @@ pub(crate) fn empty_vorbis_comment(magic: &[u8]) -> Vec<u8> {
 /// `OpusTags` and the FLAC block do not carry one. FLAC writes images in
 /// separate PICTURE blocks.
 pub(crate) fn vorbis_comment(magic: &[u8], vendor: &[u8], tags: &TagList) -> Vec<u8> {
+    write_comment(magic, vendor, &[], tags)
+}
+
+// `body`, a comment block behind `magic`, with every field `tags` has another value for replaced
+pub(crate) fn retagged_comment(magic: &[u8], body: &[u8], tags: &TagList) -> Vec<u8> {
+    let vendor = comment_body_vendor(body);
+    let vendor = vendor.as_deref().map_or(VENDOR, str::as_bytes);
+    let mut kept = comment_fields(body);
+    kept.retain(|field| !tags.tags().iter().any(|tag| is_field_of(field, tag)));
+    write_comment(magic, vendor, &kept, tags)
+}
+
+// field names have no case, and one tag can be read from several of them
+fn is_field_of(field: &[u8], tag: &Tag) -> bool {
+    let name = field.split(|&byte| byte == b'=').next().unwrap_or_default();
+    let Ok(name) = core::str::from_utf8(name) else {
+        return false;
+    };
+    if matches!(tag, Tag::Image { .. }) {
+        return name.eq_ignore_ascii_case(PICTURE_FIELD_KEY);
+    }
+    Tag::from_key_value(name, "")
+        .key()
+        .eq_ignore_ascii_case(&tag.key())
+}
+
+fn write_comment(magic: &[u8], vendor: &[u8], kept: &[&[u8]], tags: &TagList) -> Vec<u8> {
     let mut p = Vec::from(magic);
     p.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
     p.extend_from_slice(vendor);
     let count_at = p.len();
     p.extend_from_slice(&0u32.to_le_bytes());
     let mut count = 0u32;
+    let mut push = |field: &[u8]| {
+        p.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        p.extend_from_slice(field);
+        count += 1;
+    };
+    for field in kept {
+        push(field);
+    }
     for tag in tags.tags() {
         let field = match tag {
             Tag::Image { data, .. } => {
@@ -70,9 +105,7 @@ pub(crate) fn vorbis_comment(magic: &[u8], vendor: &[u8], tags: &TagList) -> Vec
             }
             _ => alloc::format!("{}={}", vorbis_key(tag), tag.value_string()),
         };
-        p.extend_from_slice(&(field.len() as u32).to_le_bytes());
-        p.extend_from_slice(field.as_bytes());
-        count += 1;
+        push(field.as_bytes());
     }
     p[count_at..count_at + 4].copy_from_slice(&count.to_le_bytes());
     if magic.starts_with(b"\x03") {
@@ -105,15 +138,9 @@ fn vorbis_key(tag: &Tag) -> Cow<'_, str> {
     }
 }
 
-/// The vendor string of the VorbisComment block `packet` carries, or `None` when
-/// it is not one / is truncated. A tag writer reuses it so rewriting the tags
-/// does not relabel who encoded the stream.
-pub(crate) fn vorbis_comment_vendor(packet: &[u8]) -> Option<String> {
-    comment_body_vendor(comment_body(packet)?)
-}
-
-/// [`vorbis_comment_vendor`] for a body already stripped of its carrier, which
-/// is how a FLAC metadata block arrives.
+/// The vendor string of a comment body stripped of its carrier, or `None` when it
+/// is truncated. A tag writer reuses it so rewriting the tags does not relabel who
+/// encoded the stream.
 pub(crate) fn comment_body_vendor(body: &[u8]) -> Option<String> {
     let len = read_u32_le(body, &mut 0)? as usize;
     let vendor = body.get(4..4usize.checked_add(len)?)?;
@@ -155,28 +182,7 @@ pub(crate) fn parse_vorbis_comment(packet: &[u8]) -> TagList {
 /// how a FLAC metadata block arrives.
 pub(crate) fn parse_comment_body(body: &[u8]) -> TagList {
     let mut list = TagList::new();
-    let mut pos = 0usize;
-    let Some(vendor_len) = read_u32_le(body, &mut pos) else {
-        return list;
-    };
-    pos = match pos.checked_add(vendor_len as usize) {
-        Some(p) if p <= body.len() => p, // skip the vendor string
-        _ => return list,
-    };
-    let Some(count) = read_u32_le(body, &mut pos) else {
-        return list;
-    };
-    for _ in 0..count {
-        let Some(len) = read_u32_le(body, &mut pos) else {
-            break;
-        };
-        let Some(end) = pos.checked_add(len as usize) else {
-            break;
-        };
-        let Some(field) = body.get(pos..end) else {
-            break;
-        };
-        pos = end;
+    for field in comment_fields(body) {
         if let Ok(s) = core::str::from_utf8(field) {
             match s.split_once('=') {
                 Some((key, value)) if key.eq_ignore_ascii_case(PICTURE_FIELD_KEY) => {
@@ -192,6 +198,36 @@ pub(crate) fn parse_comment_body(body: &[u8]) -> TagList {
         }
     }
     list
+}
+
+// the fields of a comment body as they are stored, up to one that is cut off
+fn comment_fields(body: &[u8]) -> Vec<&[u8]> {
+    let mut fields = Vec::new();
+    let mut pos = 0usize;
+    let Some(vendor_len) = read_u32_le(body, &mut pos) else {
+        return fields;
+    };
+    pos = match pos.checked_add(vendor_len as usize) {
+        Some(p) if p <= body.len() => p, // skip the vendor string
+        _ => return fields,
+    };
+    let Some(count) = read_u32_le(body, &mut pos) else {
+        return fields;
+    };
+    for _ in 0..count {
+        let Some(len) = read_u32_le(body, &mut pos) else {
+            break;
+        };
+        let Some(end) = pos.checked_add(len as usize) else {
+            break;
+        };
+        let Some(field) = body.get(pos..end) else {
+            break;
+        };
+        pos = end;
+        fields.push(field);
+    }
+    fields
 }
 
 // a FLAC PICTURE block body: picture type, media type, description, geometry, then the picture, lengths big-endian
@@ -238,7 +274,7 @@ mod tests {
             let block = vorbis_comment(magic, VENDOR, &tags());
             assert_eq!(parse_vorbis_comment(&block).tags(), tags().tags());
             assert_eq!(
-                vorbis_comment_vendor(&block).as_deref(),
+                comment_body_vendor(&block[magic.len()..]).as_deref(),
                 Some(core::str::from_utf8(VENDOR).unwrap())
             );
         }
