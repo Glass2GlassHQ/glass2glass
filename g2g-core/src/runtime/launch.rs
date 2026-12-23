@@ -1761,7 +1761,11 @@ fn demuxed_file_streams(
     if !file_props.iter().any(|(key, _)| key == "location") {
         return Ok(None);
     }
-    let container = resolve_upstream_caps(registry, file, file_props)?;
+    let container = match resolve_upstream_caps(registry, file, file_props) {
+        // pcapparse and gdpdepay read formats that no sniff recognizes
+        Err(ParseError::UnrecognizedContent(_)) => return Ok(None),
+        container => container?,
+    };
     Ok(source_streams(
         registry,
         file_props,

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use g2g_core::log::short_type_name;
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
-use g2g_core::rtp::RtpTimestampExtender;
+use g2g_core::rtp::{RtpHeader, RtpTimestampExtender};
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, Frame,
@@ -47,13 +47,66 @@ pub fn depayloader_pad_templates(format: RtpPayloadFormat) -> Vec<PadTemplate> {
     ])
 }
 
+enum PacketOrder {
+    Next,
+    Late,
+    Restarted,
+}
+
+#[derive(Debug)]
+struct RtpStream {
+    ssrc: u32,
+    last_sequence: u16,
+    timestamps: RtpTimestampExtender,
+    first_timestamp: u64,
+    first_pts_ns: u64,
+    newest_pts_ns: u64,
+}
+
+impl RtpStream {
+    fn starting_at(header: RtpHeader, first_pts_ns: u64) -> Self {
+        let mut timestamps = RtpTimestampExtender::default();
+        Self {
+            ssrc: header.ssrc,
+            last_sequence: header.sequence,
+            first_timestamp: timestamps.extend(header.timestamp),
+            timestamps,
+            first_pts_ns,
+            newest_pts_ns: first_pts_ns,
+        }
+    }
+
+    fn pts_ns(&mut self, rtp_timestamp: u32, clock_rate_hz: u32) -> u64 {
+        let timestamp = self.timestamps.extend(rtp_timestamp);
+        let elapsed_ns = |from: u64, to: u64| ticks_to_ns(to.saturating_sub(from), clock_rate_hz);
+        let pts_ns = self
+            .first_pts_ns
+            .saturating_add(elapsed_ns(self.first_timestamp, timestamp))
+            .saturating_sub(elapsed_ns(timestamp, self.first_timestamp));
+        self.newest_pts_ns = self.newest_pts_ns.max(pts_ns);
+        pts_ns
+    }
+
+    fn order_of(&self, header: RtpHeader) -> PacketOrder {
+        // gst's max-reorder default: a packet further behind comes from a sender that started over
+        const MAX_REORDER: u16 = 100;
+        if header.ssrc != self.ssrc {
+            return PacketOrder::Restarted;
+        }
+        match self.last_sequence.wrapping_sub(header.sequence) {
+            0..MAX_REORDER => PacketOrder::Late,
+            MAX_REORDER..=0x7FFF => PacketOrder::Restarted,
+            _ => PacketOrder::Next,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct RtpDepayloaderElement {
     format: RtpPayloadFormat,
     encoding: Option<RtpEncoding>,
     depayloader: Option<RtpDepayloader>,
-    timestamps: RtpTimestampExtender,
-    first_timestamp: Option<u64>,
+    stream: Option<RtpStream>,
     announced: Option<Caps>,
     units_pushed: u64,
 }
@@ -64,8 +117,7 @@ impl RtpDepayloaderElement {
             format,
             encoding: None,
             depayloader: None,
-            timestamps: RtpTimestampExtender::default(),
-            first_timestamp: None,
+            stream: None,
             announced: None,
             units_pushed: 0,
         }
@@ -84,9 +136,10 @@ impl RtpDepayloaderElement {
 
     fn access_unit_frame(&mut self, unit: AccessUnit, arrival_ns: u64) -> Option<Frame> {
         let encoding = self.encoding.as_ref()?;
-        let timestamp = self.timestamps.extend(unit.rtp_timestamp);
-        let first = *self.first_timestamp.get_or_insert(timestamp);
-        let pts_ns = ticks_to_ns(timestamp.saturating_sub(first), encoding.clock_rate_hz());
+        let pts_ns = self
+            .stream
+            .as_mut()?
+            .pts_ns(unit.rtp_timestamp, encoding.clock_rate_hz());
         let keyframe = encoding.is_keyframe(&unit.data);
         let frame = Frame::from_system_bytes(
             unit.data,
@@ -107,8 +160,36 @@ impl RtpDepayloaderElement {
         let packet = frame
             .domain
             .require_system_slice(short_type_name::<Self>())?;
+        let Some(header) = RtpHeader::parse(packet).map(|parsed| parsed.header) else {
+            return Ok(());
+        };
+        let encoding = self.encoding.as_ref().ok_or(G2gError::NotConfigured)?;
+        let order = self
+            .stream
+            .as_ref()
+            .map_or(PacketOrder::Restarted, |stream| stream.order_of(header));
+        match (order, self.stream.as_mut()) {
+            (PacketOrder::Late, _) => return Ok(()),
+            (PacketOrder::Next, Some(stream)) => stream.last_sequence = header.sequence,
+            (_, ended) => {
+                let ended_pts_ns = ended.map_or(0, |stream| stream.newest_pts_ns);
+                // udpsrc leaves the pts at zero, so a second sender carries on from the first
+                let first_pts_ns = frame.timing.pts().unwrap_or(0).max(ended_pts_ns);
+                self.stream = Some(RtpStream::starting_at(header, first_pts_ns));
+                self.depayloader = Some(RtpDepayloader::new(encoding));
+            }
+        }
         let depayloader = self.depayloader.as_mut().ok_or(G2gError::NotConfigured)?;
         let units = depayloader.depacketize(packet);
+        self.push_units(units, frame.timing.arrival_ns, out).await
+    }
+
+    async fn push_units(
+        &mut self,
+        units: Vec<AccessUnit>,
+        arrival_ns: u64,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
         if units.is_empty() {
             return Ok(());
         }
@@ -122,7 +203,7 @@ impl RtpDepayloaderElement {
             self.announced = Some(caps);
         }
         for unit in units {
-            if let Some(frame) = self.access_unit_frame(unit, frame.timing.arrival_ns) {
+            if let Some(frame) = self.access_unit_frame(unit, arrival_ns) {
                 out.push(PipelinePacket::DataFrame(frame)).await?;
             }
         }
@@ -183,11 +264,13 @@ impl AsyncElement for RtpDepayloaderElement {
                 // the output caps follow the first access unit
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {
-                    self.timestamps = RtpTimestampExtender::default();
-                    self.first_timestamp = None;
+                    self.stream = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Eos => {}
+                PipelinePacket::Eos => {
+                    let last = self.depayloader.as_mut().and_then(RtpDepayloader::finish);
+                    self.push_units(last.into_iter().collect(), 0, out).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

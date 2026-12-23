@@ -256,6 +256,15 @@ impl RtpDepayloader {
             RtpDepayloader::AacLatm(depayloader) => depayloader.depacketize(packet),
         }
     }
+
+    // RFC 6184 and RFC 7798 senders may leave the marker bit off, so the last access unit closes at the end of the stream
+    pub fn finish(&mut self) -> Option<AccessUnit> {
+        match self {
+            RtpDepayloader::H264(depayloader) => depayloader.assembler.finish_stream(),
+            RtpDepayloader::H265(depayloader) => depayloader.assembler.finish_stream(),
+            _ => None,
+        }
+    }
 }
 
 /// Reassembles AV1 OBU elements into one low-overhead temporal unit per RTP timestamp.
@@ -1040,12 +1049,7 @@ impl NalAssembler {
         // the next one with a new RTP timestamp
         let mut closed_by_timestamp = None;
         if parsed.header.timestamp != self.timestamp {
-            self.abandon_fragment();
-            if !self.discarding && !self.au.is_empty() {
-                closed_by_timestamp = Some(self.take_access_unit());
-            }
-            self.au.clear();
-            self.discarding = false;
+            closed_by_timestamp = self.finish();
             self.timestamp = parsed.header.timestamp;
         }
 
@@ -1064,14 +1068,27 @@ impl NalAssembler {
             self.discarding = !marker;
             return None;
         }
-        if !marker {
-            return None;
-        }
+        marker.then(|| self.finish()).flatten()
+    }
+
+    // closes the in-flight access unit, `None` when part of it is missing
+    fn finish(&mut self) -> Option<AccessUnit> {
         self.abandon_fragment();
-        if self.au.is_empty() {
+        let whole = !self.discarding && !self.au.is_empty();
+        self.discarding = false;
+        if !whole {
+            self.au.clear();
             return None;
         }
         Some(self.take_access_unit())
+    }
+
+    // an open fragment run means the last packets are missing
+    fn finish_stream(&mut self) -> Option<AccessUnit> {
+        if self.fragment_start.is_some() {
+            self.drop_access_unit();
+        }
+        self.finish()
     }
 
     // `[ (16-bit size)(NAL) ]*`, the body of a STAP-A or an H.265 aggregation packet

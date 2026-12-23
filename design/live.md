@@ -862,7 +862,12 @@ standalone depayloader, registered as `rtph264depay`, `rtph265depay`,
 It takes `Caps::Rtp` and runs the same `RtpDepayloader` as `udpsrc`, the
 encoding coming from `RtpEncoding::from_rtp_caps`. The AAC formats need the
 clock rate and `fmtp` in the caps, so they follow a payloader rather than a
-gst caps string, which carries no `fmtp`. `udpsrc caps=application/x-rtp,...`
+gst caps string, which carries no `fmtp`. A frame's PTS is the first
+packet's PTS plus the RTP clock's advance since it, so `pcapparse` output stays inside
+its segment. A new SSRC, or a sequence number 100 or more behind, starts that over.
+Repeated and late packets are dropped, as gst's `max-reorder` does, and the end of the
+stream closes an H.264 or H.265 access unit whose marker bit was left off
+(`m3190_rtp_depayload_capture`). `udpsrc caps=application/x-rtp,...`
 pushes each datagram as it arrives, so this path has no jitter buffer, RTCP or
 NACK. Those stay in `udpsrc`'s RTP mode, since the runner ticks only fan-in
 elements on a deadline and a one-in one-out element cannot release held
