@@ -12,7 +12,7 @@ use crate::av1dpb::{
 };
 #[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
 use crate::av1frameheader::Av1SequenceHeader;
-use crate::decoderecovery::DecodeErrorRecovery;
+use crate::decoderecovery::{frames_to_recover, DecodeErrorRecovery};
 use crate::decoderinputs::DecoderInputs;
 use crate::displayorder::{PictureMeta, ReorderBuffer, TimedPicture};
 use crate::h264dpb::{
@@ -415,18 +415,22 @@ impl<B: HardwareDecoder> HardwareDec<B> {
         if !self.recovery.admits(is_keyframe) {
             return Ok(());
         }
-        // H.265 CRA pictures continue the picture order count, which a jump back breaks
+        let frames_to_recover = || frames_to_recover(B::Codec::CODEC, access_unit);
+        // H.265 CRA pictures and H.264 recovery points continue the picture order count
         if self
             .input_stamps
-            .jumps_back(frame.timing.pts_ns, is_keyframe)
+            .jumps_back(frame.timing.pts_ns, || frames_to_recover().is_some())
         {
-            self.unshown_unit = None;
             let held = self.reorder.flush();
             self.emit(held, out).await?;
-            self.decoder
-                .as_mut()
-                .ok_or(G2gError::NotConfigured)?
-                .reset();
+            // intra refresh pictures reference the ones before them until the refresh is complete
+            if frames_to_recover() == Some(0) {
+                self.unshown_unit = None;
+                self.decoder
+                    .as_mut()
+                    .ok_or(G2gError::NotConfigured)?
+                    .reset();
+            }
         }
         let pictures = match B::Codec::split_pictures(&mut self.parameter_sets, access_unit) {
             Ok(pictures) => pictures,

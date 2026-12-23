@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use g2g_core::Reconfigure;
+use g2g_core::{Reconfigure, VideoCodec};
 
 // gst's videodecoder max-errors default: decoding goes on through this many failures in a row
 const MAX_CONSECUTIVE_DECODE_ERRORS: u32 = 10;
@@ -44,6 +44,21 @@ impl DecodeErrorRecovery {
     pub(crate) fn take_keyframe_request(&mut self) -> Option<Reconfigure> {
         core::mem::take(&mut self.keyframe_request_pending).then_some(Reconfigure::ForceKeyframe)
     }
+}
+
+pub(crate) fn frames_to_recover(codec: VideoCodec, au: &[u8]) -> Option<u32> {
+    if crate::annexb::au_is_keyframe(codec, au) {
+        return Some(0);
+    }
+    let mut recovery_frame_cnt = None;
+    if codec == VideoCodec::H264 {
+        crate::sei::for_each_message(au, codec, |payload_type, payload| {
+            if payload_type == crate::sei::PAYLOAD_RECOVERY_POINT {
+                recovery_frame_cnt = crate::annexb::BitReader::new(payload).read_ue();
+            }
+        });
+    }
+    recovery_frame_cnt
 }
 
 #[cfg(test)]

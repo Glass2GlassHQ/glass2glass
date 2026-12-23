@@ -241,9 +241,12 @@ a sink drops as late. `openh264dec` and `mediacodecdec` stamp their pictures the
 way, all through `HeldPictures`, which counts repeated PTS values. A picture that
 starts a coded video sequence, as an IDR does, takes its PTS after every picture fed
 before it, so a jump back in time mixes no timestamps (`m3184_decoder_backward_jump`).
-`HardwareDec` also restarts its decoder at a keyframe that goes back in time, since an
-H.265 CRA picture continues the picture order count. Its leading pictures are dropped, as
-after a flush.
+At a jump back to a keyframe or an H.264 recovery point SEI, `HardwareDec` first sends
+the pictures it holds, since an H.265 CRA picture and a recovery point continue the
+picture order count. It also restarts its decoder at a keyframe and at a recovery point
+with `recovery_frame_cnt` 0, so the leading pictures of a CRA are dropped, as after a
+flush. With a higher count, as intra refresh has, the references stay
+(`m3229_d3d12_recovery_point_jump`).
 `vtdecode` gets pictures from VideoToolbox in decode order, each with its own PTS,
 and holds as many as the SPS says can be reordered. `HeldPictures` gives the order
 they leave in: a PTS below the last output starts another pass, and the pictures of

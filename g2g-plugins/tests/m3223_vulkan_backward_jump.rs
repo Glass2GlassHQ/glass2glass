@@ -11,6 +11,10 @@
 mod collect_sink;
 #[path = "common/parsed_access_units.rs"]
 mod parsed_access_units;
+#[path = "common/recovery_point.rs"]
+mod recovery_point;
+#[path = "common/timed_pictures.rs"]
+mod timed_pictures;
 #[path = "common/vulkan_element.rs"]
 mod vulkan_element;
 
@@ -20,13 +24,9 @@ use g2g_core::runtime::block_on;
 use g2g_core::{MemoryDomain, VideoCodec};
 use g2g_plugins::gpu::{read_rgba_texture, texture_of};
 use parsed_access_units::parsed_access_units;
+use recovery_point::{RecoveryPointStream, INTRA_REFRESH, OPEN_GOP};
+use timed_pictures::{times, Picture};
 use vulkan_element::{configured_decoder, decode_packets, on_a_gpu_that_decodes};
-
-#[derive(Debug, PartialEq)]
-struct Picture {
-    pts_ns: u64,
-    pixels: Vec<u8>,
-}
 
 struct Stream {
     codec: VideoCodec,
@@ -85,36 +85,13 @@ impl Stream {
         }
     }
 
-    // the pictures of units from `recovered` on do not reference anything from before the jump
-    fn assert_pictures_recover(&self, jump_from: usize, jump_to: usize, recovered: usize) {
-        let (before_jump, replayed) = (&self.units[..jump_from], &self.units[jump_to..]);
-        let recovered_pts = self.units[recovered].timing.pts_ns;
+    fn assert_pictures_recover(&self, fixture: &RecoveryPointStream, jump_from: usize) {
         for domain in [MemoryDomainKind::System, MemoryDomainKind::WgpuTexture] {
-            let whole = self.decode(domain, &[&self.units]);
-            let first_pass = self.decode(domain, &[before_jump]);
-            let replay = self.decode(domain, &[replayed]);
-            let pictures = self.decode(domain, &[before_jump, replayed]);
-            let case = format!("{domain:?}, unit {jump_from} to {jump_to}");
-            assert_eq!(
-                times(&pictures),
-                [times(&first_pass), times(&replay)].concat(),
-                "{case}"
-            );
-            let (before, after) = pictures.split_at(first_pass.len());
-            assert!(before == first_pass, "{case}: pictures before the jump");
-            for picture in after.iter().filter(|after| after.pts_ns >= recovered_pts) {
-                assert!(
-                    whole.contains(picture),
-                    "{case}: the picture at {} ns differs",
-                    picture.pts_ns
-                );
-            }
+            fixture.assert_pictures_recover(&self.units, jump_from, |passes| {
+                self.decode(domain, passes)
+            });
         }
     }
-}
-
-fn times(pictures: &[Picture]) -> Vec<u64> {
-    pictures.iter().map(|picture| picture.pts_ns).collect()
 }
 
 #[test]
@@ -160,26 +137,18 @@ fn a_jump_back_to_an_idr_or_key_frame_mixes_no_pictures() {
 
 #[test]
 fn a_jump_back_to_a_recovery_point_mixes_no_pictures() {
-    // an I picture with a recovery point SEI, and a B picture that also references the GOP before it
-    const RECOVERY_POINT_UNIT: usize = 9;
-    const LEADING_UNIT: usize = 10;
     on_a_gpu_that_decodes(VideoCodec::H264, || {
-        let bytes = include_bytes!("fixtures/h264_320x240_opengop.h264");
-        let stream = Stream::new(VideoCodec::H264, (320, 240), bytes);
-        for jump_from in [RECOVERY_POINT_UNIT + 2, stream.units.len()] {
-            stream.assert_pictures_recover(jump_from, RECOVERY_POINT_UNIT, LEADING_UNIT + 1);
+        let stream = Stream::new(VideoCodec::H264, (320, 240), OPEN_GOP.stream);
+        for jump_from in [OPEN_GOP.recovery_point_unit + 2, stream.units.len()] {
+            stream.assert_pictures_recover(&OPEN_GOP, jump_from);
         }
     });
 }
 
 #[test]
 fn intra_refresh_repairs_the_pictures_after_a_jump_back() {
-    // tools/h264-intra-refresh-fixture.sh
-    const RECOVERY_POINT_UNIT: usize = 15;
-    const RECOVERED_UNIT: usize = 30;
     on_a_gpu_that_decodes(VideoCodec::H264, || {
-        let bytes = include_bytes!("fixtures/h264_320x240_intra_refresh.h264");
-        let stream = Stream::new(VideoCodec::H264, (320, 240), bytes);
-        stream.assert_pictures_recover(stream.units.len(), RECOVERY_POINT_UNIT, RECOVERED_UNIT);
+        let stream = Stream::new(VideoCodec::H264, (320, 240), INTRA_REFRESH.stream);
+        stream.assert_pictures_recover(&INTRA_REFRESH, stream.units.len());
     });
 }

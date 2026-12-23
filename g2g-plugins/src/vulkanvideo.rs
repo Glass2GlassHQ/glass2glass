@@ -11542,21 +11542,6 @@ fn coded_extent_caps(input: &Caps) -> Caps {
     }
 }
 
-fn frames_to_recover(codec: VideoCodec, au: &[u8]) -> Option<u32> {
-    if crate::annexb::au_is_keyframe(codec, au) {
-        return Some(0);
-    }
-    let mut recovery_frame_cnt = None;
-    if codec == VideoCodec::H264 {
-        crate::sei::for_each_message(au, codec, |payload_type, payload| {
-            if payload_type == crate::sei::PAYLOAD_RECOVERY_POINT {
-                recovery_frame_cnt = crate::annexb::BitReader::new(payload).read_ue();
-            }
-        });
-    }
-    recovery_frame_cnt
-}
-
 impl VulkanVideoDec {
     fn input_caps_set() -> CapsSet {
         CapsSet::from_alternatives(
@@ -12611,12 +12596,12 @@ impl AsyncElement for VulkanVideoDec {
                     // H.265 CRA pictures and H.264 recovery points continue the picture order count
                     if self.reorder_enabled
                         && self.input_stamps.jumps_back(src_timing.pts_ns, || {
-                            frames_to_recover(codec, au).is_some()
+                            crate::decoderecovery::frames_to_recover(codec, au).is_some()
                         })
                     {
                         self.emit_held(out).await?;
                         // radv: intra refresh does not repair pictures that reference empty slots
-                        if frames_to_recover(codec, au) == Some(0) {
+                        if crate::decoderecovery::frames_to_recover(codec, au) == Some(0) {
                             self.first_field_unit = None;
                             self.decoder
                                 .as_mut()

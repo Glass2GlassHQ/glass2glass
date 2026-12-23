@@ -9,61 +9,19 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/decode_passes.rs"]
+mod decode_passes;
 #[path = "common/parsed_access_units.rs"]
 mod parsed_access_units;
+#[path = "common/timed_pictures.rs"]
+mod timed_pictures;
 
-use collect_sink::CollectSink;
-use g2g_core::frame::{Frame, PipelinePacket};
+use decode_passes::decode;
 use g2g_core::{AsyncElement, VideoCodec};
-use g2g_plugins::typefind::elementary_video_caps;
 use parsed_access_units::parsed_access_units;
+use timed_pictures::times;
 
 const B_FRAME_H264: &[u8] = include_bytes!("fixtures/h264_64x48_bframes.h264");
-
-#[derive(Debug, PartialEq)]
-struct Picture {
-    pts_ns: u64,
-    pixels: Vec<u8>,
-}
-
-async fn decode<D: AsyncElement>(
-    mut decoder: D,
-    codec: VideoCodec,
-    passes: &[&[Frame]],
-) -> Vec<Picture> {
-    decoder
-        .configure_pipeline(&elementary_video_caps(codec))
-        .expect("configure");
-    let mut sink = CollectSink::default();
-    for unit in passes.iter().copied().flatten() {
-        decoder
-            .process(PipelinePacket::DataFrame(unit.share()), &mut sink)
-            .await
-            .expect("access unit");
-    }
-    decoder
-        .process(PipelinePacket::Eos, &mut sink)
-        .await
-        .expect("end of stream");
-    sink.packets
-        .iter()
-        .filter_map(|packet| match packet {
-            PipelinePacket::DataFrame(frame) => Some(Picture {
-                pts_ns: frame.timing.pts_ns,
-                pixels: frame
-                    .domain
-                    .require_system_slice("test")
-                    .expect("system memory")
-                    .to_vec(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
-fn times(pictures: &[Picture]) -> Vec<u64> {
-    pictures.iter().map(|picture| picture.pts_ns).collect()
-}
 
 async fn assert_a_jump_back_mixes_no_pictures<D: AsyncElement>(
     decoder: fn() -> D,
