@@ -928,8 +928,10 @@ A `S_TEXT/UTF8` subtitle track maps to `MkvCodec::Subtitle(Utf8)` and fans out
 of `MkvDemuxN` as a `Caps::Text { Utf8 }` port, `MkvStream::Subtitle`, with the
 cue's display window carried on the frame and the `BlockGroup`'s
 `BlockDuration` scaled onto `MkvFrame.duration_ns`. A `SimpleBlock` leaves that
-`0`. `S_TEXT/ASS` and `S_TEXT/WEBVTT` are likewise de-framed to plain
-`Text{Utf8}` cue text via the `CodecPrivate` header, and `mkv_playbin`
+`0`. The tags and character references of `S_TEXT/UTF8` and `S_TEXT/WEBVTT` are
+resolved as in an SRT or WebVTT file, with the style of `<b>`, `<i>` and `<u>` on the
+frame as `TextCueMeta`. `S_TEXT/ASS` is de-framed to the plain text of its last field.
+`mkv_playbin`
 auto-plugs the subtitle overlay of [text.md](text.md).
 `S_VOBSUB` is the bitmap case: `MkvCodec::VobSub` maps to
 `Caps::SubPicture { VobSub }`, `MkvStream::VobSub`, whose blocks are forwarded

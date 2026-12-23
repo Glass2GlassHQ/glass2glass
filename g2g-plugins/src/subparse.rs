@@ -35,12 +35,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
-use g2g_core::memory::SystemSlice;
 use g2g_core::tensor::round_to_i32;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming,
-    G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, TextFormat,
+    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, TextFormat,
 };
 
 pub use crate::ttml::parse_ttml;
@@ -391,6 +390,19 @@ impl g2g_core::FrameMeta for TextCueMeta {
     }
     // Placement is normalized (percent of frame width / height), so it survives
     // a downstream scale / crop unchanged; the default `Keep` is correct.
+}
+
+pub(crate) fn frame_of_cue(cue: Cue, timing: FrameTiming, sequence: u64) -> Frame {
+    let frame = Frame::from_system_bytes(cue.text.into_bytes(), timing, sequence);
+    #[cfg(feature = "metadata")]
+    let frame = {
+        let mut frame = frame;
+        frame.meta.attach(TextCueMeta {
+            settings: cue.settings,
+        });
+        frame
+    };
+    frame
 }
 
 /// Parse SubRip (`.srt`) text into cues, in file order. Malformed blocks (no
@@ -1650,7 +1662,7 @@ fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// Strip ASS override blocks (`{...}`) and turn the `\N` / `\n` line breaks and
-/// `\h` hard space into plain text, the SSA analog of [`push_stripped`].
+/// `\h` hard space into plain text, the SSA analog of [`strip_cue_text`].
 fn strip_ass_markup(raw: &str) -> String {
     let mut out = String::new();
     let mut chars = raw.chars().peekable();
@@ -1678,41 +1690,40 @@ fn strip_ass_markup(raw: &str) -> String {
     out
 }
 
-/// De-frame one Matroska subtitle block payload to plain display text. The
+/// De-frame one Matroska subtitle block payload to plain display text and the
+/// style its markup gives it. The
 /// block carries a single cue and its timing rides the Matroska block (timestamp +
 /// `BlockDuration`), so only the text is extracted, by the track's source format:
-/// - [`TextFormat::Utf8`] (`S_TEXT/UTF8`): the payload is the text already.
+/// - [`TextFormat::Utf8`] (`S_TEXT/UTF8`) and [`TextFormat::WebVtt`]
+///   (`S_TEXT/WEBVTT`): the payload is the cue text of an SRT or WebVTT document,
+///   with its inline `<...>` tags and character references.
 /// - [`TextFormat::Ssa`] (`S_TEXT/ASS`): the block is the comma-separated fields
 ///   `ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text`; the `Text`
 ///   field (everything after the 8th comma) is taken and its `{...}` override tags
 ///   / `\N` line breaks resolved (via `strip_ass_markup`).
-/// - [`TextFormat::WebVtt`] (`S_TEXT/WEBVTT`): the payload is the cue text with
-///   inline `<...>` tags, which are stripped.
 ///
 /// Any other format returns the payload unchanged. The Matroska ASS framing omits
 /// `Dialogue:` and the timing fields (the block carries those), so it cannot be fed
 /// to the document `SubParse`; de-framing to plain UTF-8 here matches how the MP4
 /// `tx3g` / `wvtt` paths forward container-timed text.
-pub fn deframe_subtitle_block(payload: &str, format: TextFormat) -> String {
-    match format {
+pub fn deframe_subtitle_block(payload: &str, format: TextFormat) -> (String, CueSettings) {
+    let mut settings = CueSettings::default();
+    let text = match format {
         TextFormat::Ssa => {
             // Skip the 8 leading fields (ReadOrder..Effect) to the Text field, which
             // may itself contain commas, so split into at most 9 parts.
             let text = payload.splitn(9, ',').nth(8).unwrap_or("");
             strip_ass_markup(text)
         }
-        TextFormat::WebVtt => {
-            let mut out = String::new();
-            for (i, line) in payload.lines().enumerate() {
-                if i > 0 {
-                    out.push('\n');
-                }
-                push_stripped(line, &mut out);
-            }
-            out
+        TextFormat::Utf8 | TextFormat::WebVtt => {
+            let lines: Vec<&str> = payload.lines().collect();
+            let (text, spans) = strip_cue_text(&lines);
+            apply_cue_style(&[], None, &spans, &mut settings);
+            text
         }
         _ => String::from(payload),
-    }
+    };
+    (text, settings)
 }
 
 /// The `CodecPrivate` an `S_TEXT/ASS` track carries: the script header up to and
@@ -2357,20 +2368,6 @@ tts:displayAlign=\"after\" tts:textAlign=\"center\"/></layout></head>\n\
     )
 }
 
-/// Append `line` to `out` with any `<...>` markup removed. Handles `<i>`, `<b>`,
-/// `<c.class>`, and `<00:00:01.000>` inline cue timestamps uniformly.
-fn push_stripped(line: &str, out: &mut String) {
-    let mut in_tag = false;
-    for c in line.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-}
-
 /// Subtitle parser element: a `Caps::Text{Srt}` / `Caps::Text{WebVtt}`
 /// byte stream in, timed `Caps::Text{Utf8}` cues out, one frame per cue with the
 /// cue window carried as PTS + duration. The pipeline-native counterpart of the
@@ -2642,34 +2639,14 @@ impl AsyncElement for SubParse {
                 }
             };
             // a frame without a duration is text without an end
-            for cue in cues.into_iter().filter(|cue| cue.end_ns > cue.start_ns) {
-                if !self.caps_emitted {
-                    out.push(PipelinePacket::CapsChanged(Self::output_caps()))
-                        .await?;
-                    self.caps_emitted = true;
-                }
-                let timing = FrameTiming {
-                    pts_ns: cue.start_ns,
-                    duration_ns: cue.end_ns.saturating_sub(cue.start_ns),
-                    ..Default::default()
-                };
-                let payload = cue.text.into_bytes().into_boxed_slice();
-                #[cfg_attr(not(feature = "metadata"), allow(unused_mut))]
-                let mut frame = Frame::new(
-                    MemoryDomain::System(SystemSlice::from_boxed(payload)),
-                    timing,
-                    self.sequence,
-                );
-                // Carry the cue placement as frame-meta so an overlay can honour
-                // WebVTT / SSA positioning (no-op on the ZST baseline).
-                #[cfg(feature = "metadata")]
-                frame.meta.attach(TextCueMeta {
-                    settings: cue.settings,
-                });
-                self.sequence += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
-            }
-            Ok(())
+            let cues = cues.into_iter().filter(|cue| cue.end_ns > cue.start_ns);
+            crate::ccextract::push_cue_frames(
+                out,
+                cues.collect(),
+                &mut self.caps_emitted,
+                &mut self.sequence,
+            )
+            .await
         })
     }
 }
@@ -2692,23 +2669,26 @@ mod tests {
     fn deframe_subtitle_block_per_source_format() {
         // S_TEXT/UTF8: the block is the text already.
         assert_eq!(
-            deframe_subtitle_block("Hello\nworld", TextFormat::Utf8),
+            deframe_subtitle_block("Hello\nworld", TextFormat::Utf8).0,
             "Hello\nworld"
         );
 
         // S_TEXT/ASS: take the Text field (after 8 commas), strip {...} and \N.
         let ass = "0,0,Default,,0,0,0,,{\\i1}Hello{\\i0}\\Nworld";
-        assert_eq!(deframe_subtitle_block(ass, TextFormat::Ssa), "Hello\nworld");
+        assert_eq!(
+            deframe_subtitle_block(ass, TextFormat::Ssa).0,
+            "Hello\nworld"
+        );
         // A Text field that itself contains commas survives (split into 9 parts).
         let ass_commas = "1,0,Default,,0,0,0,,one, two, three";
         assert_eq!(
-            deframe_subtitle_block(ass_commas, TextFormat::Ssa),
+            deframe_subtitle_block(ass_commas, TextFormat::Ssa).0,
             "one, two, three"
         );
 
         // S_TEXT/WEBVTT: the block is cue text with inline tags, which are stripped.
         assert_eq!(
-            deframe_subtitle_block("<c.yellow>Hi</c> there", TextFormat::WebVtt),
+            deframe_subtitle_block("<c.yellow>Hi</c> there", TextFormat::WebVtt).0,
             "Hi there"
         );
     }
@@ -2720,12 +2700,15 @@ mod tests {
         let ass = frame_subtitle_block("Hello\nworld", TextFormat::Ssa, 7);
         assert_eq!(ass, "7,0,Default,,0,0,0,,Hello\\Nworld");
         assert_eq!(
-            deframe_subtitle_block(&ass, TextFormat::Ssa),
+            deframe_subtitle_block(&ass, TextFormat::Ssa).0,
             "Hello\nworld"
         );
         // A cue whose text contains commas survives the field split.
         let commas = frame_subtitle_block("one, two", TextFormat::Ssa, 0);
-        assert_eq!(deframe_subtitle_block(&commas, TextFormat::Ssa), "one, two");
+        assert_eq!(
+            deframe_subtitle_block(&commas, TextFormat::Ssa).0,
+            "one, two"
+        );
         // Plain UTF-8 is the payload as-is.
         assert_eq!(
             frame_subtitle_block("Hi", TextFormat::Utf8, 3),

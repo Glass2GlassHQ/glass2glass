@@ -26,21 +26,17 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
-use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ClosedCaptionFormat, ConfigureOutcome,
-    ElementMetadata, FrameTiming, G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment, TextFormat, VideoCodec,
+    ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec, Segment, TextFormat, VideoCodec,
 };
 
 use crate::access_unit::lowers_start;
 pub use crate::cea::CcSource;
 use crate::cea::{extract_cc_data, parse_cc_data, CaptionDecoder, CcTriple, Cea608Channel};
 use crate::presentationorder::PresentationOrder;
-use crate::subparse::Cue;
-#[cfg(feature = "metadata")]
-use crate::subparse::TextCueMeta;
+use crate::subparse::{frame_of_cue, Cue};
 
 use core::future::Future;
 use core::pin::Pin;
@@ -213,8 +209,7 @@ impl CcExtract {
 
 /// Emit a run of finished caption cues as `Caps::Text{Utf8}` `DataFrame`s, one per
 /// cue, announcing the text caps before the first frame (tracked by
-/// `caps_emitted`) and stamping each with `sequence`. Shared by [`CcExtract`] and
-/// the ST 2110-40 caption source, which differ only in where the cues come from.
+/// `caps_emitted`) and stamping each with `sequence`.
 pub(crate) async fn push_cue_frames(
     out: &mut dyn OutputSink,
     cues: Vec<Cue>,
@@ -234,19 +229,7 @@ pub(crate) async fn push_cue_frames(
             duration_ns: cue.end_ns.saturating_sub(cue.start_ns),
             ..Default::default()
         };
-        let payload = cue.text.into_bytes().into_boxed_slice();
-        // Carry the cue placement (608 row / indent, 708 window anchor) as
-        // frame-meta so the overlay can honour it (no-op on the ZST baseline).
-        #[cfg_attr(not(feature = "metadata"), allow(unused_mut))]
-        let mut frame = Frame::new(
-            MemoryDomain::System(SystemSlice::from_boxed(payload)),
-            timing,
-            *sequence,
-        );
-        #[cfg(feature = "metadata")]
-        frame.meta.attach(TextCueMeta {
-            settings: cue.settings,
-        });
+        let frame = frame_of_cue(cue, timing, *sequence);
         *sequence += 1;
         out.push(PipelinePacket::DataFrame(frame)).await?;
     }
@@ -418,6 +401,7 @@ mod tests {
     use crate::cea::CcTriple;
     use crate::testutil::CollectSink;
     use alloc::vec;
+    use g2g_core::frame::Frame;
 
     // A recording sink that captures the emitted packets so a test can assert on
     // the cue frames the element produced.

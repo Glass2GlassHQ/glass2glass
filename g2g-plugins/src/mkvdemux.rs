@@ -1047,23 +1047,15 @@ fn codec_to_stream(codec: MkvCodec) -> Option<MkvStream> {
     }
 }
 
-/// De-frame a demuxed frame's bytes for forwarding: a subtitle block is reduced to
-/// its plain UTF-8 cue text (the source-format framing stripped, see
-/// [`crate::subparse::deframe_subtitle_block`]) so every subtitle stream forwards
-/// as `Text { Utf8 }`; an H.264 / H.265 block converts from the container's
+/// De-frame a demuxed frame's bytes for forwarding: an H.264 / H.265 block converts from the container's
 /// length-prefixed framing to Annex-B (see [`video_block_to_annexb`]); an AAC
 /// block is ADTS-framed from the track's AudioSpecificConfig; big-endian PCM is
 /// byte-swapped to the graph's little-endian samples; every other codec passes
-/// through unchanged. The cue timing rides the frame (block
-/// PTS + `BlockDuration`), so only the text is extracted. `None` drops an
+/// through unchanged. `None` drops an
 /// uncompressed video frame too short for its track's geometry and a malformed
 /// WavPack block.
 fn deframe_block(demux: &MatroskaDemuxer, f: crate::matroska::MkvFrame) -> Option<Vec<u8>> {
     Some(match f.codec {
-        MkvCodec::Subtitle(format) => {
-            let text = alloc::string::String::from_utf8_lossy(&f.data);
-            crate::subparse::deframe_subtitle_block(&text, format).into_bytes()
-        }
         MkvCodec::H264 | MkvCodec::H265 | MkvCodec::H266 => {
             let private = demux.codec_private(f.track);
             video_block_to_annexb(f.codec, f.keyframe, private, f.data)
@@ -1372,6 +1364,17 @@ fn block_frame(
     sequence: u64,
 ) -> Option<Frame> {
     let timing = block_timing(&block);
+    if let MkvCodec::Subtitle(format) = block.codec {
+        let payload = alloc::string::String::from_utf8_lossy(&block.data);
+        let (text, settings) = crate::subparse::deframe_subtitle_block(&payload, format);
+        let cue = crate::subparse::Cue {
+            start_ns: timing.pts_ns,
+            end_ns: timing.pts_ns.saturating_add(timing.duration_ns),
+            text,
+            settings,
+        };
+        return Some(crate::subparse::frame_of_cue(cue, timing, sequence));
+    }
     #[cfg(feature = "metadata")]
     let alpha = block.alpha;
     let block = crate::matroska::MkvFrame {
@@ -3055,5 +3058,10 @@ mod tests {
             }]
         );
         assert_eq!(sink.frames, alloc::vec![b"Hi there".to_vec()]);
+
+        let bytes = mkv_subtitle(b"S_TEXT/WEBVTT", b"<v Ann>R&amp;D</v> is <i>1 &lt; 2</i>");
+        let mut sink = CaptureSink::default();
+        run(MkvStream::Subtitle(TextFormat::WebVtt), &bytes, &mut sink).await;
+        assert_eq!(sink.frames, alloc::vec![b"R&D is 1 < 2".to_vec()]);
     }
 }
