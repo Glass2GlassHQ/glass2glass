@@ -429,6 +429,11 @@ impl AsyncElement for VtEncode {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    #[cfg(feature = "metadata")]
+    fn meta_transform(&self) -> Option<g2g_core::meta::Transform> {
+        Some(g2g_core::meta::Transform::Encode)
+    }
+
     fn handles_keyframe_requests(&self) -> bool {
         true
     }

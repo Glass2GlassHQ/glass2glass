@@ -1139,7 +1139,8 @@ and most-recent-input for a pipelined one such as an encoder with lookahead.
 `mfencode` leaves it at `None` and matches metadata to its output by PTS
 (`PendingInputStamps`), dropping what `Transform::Encode` drops: a hardware MFT can
 emit a frame while a later one is fed, and the stash would then repeat that later
-frame's captions. The
+frame's captions. `vtencode` completes each frame before it takes the next, so it
+declares `Encode`. The
 standard elements declare the obvious mapping: videoconvert `Copy`, videoscale
 `Scale`, videocrop `Crop`, and the software video encoders (av1enc, vpxenc,
 ffmpegenc, mjpegenc) `Encode`. It is still a no-op when the `metadata` feature is
