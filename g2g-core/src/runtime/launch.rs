@@ -78,11 +78,12 @@ use crate::format_element::CapsConstraint;
 use crate::graph::{Graph, GraphError, NodeId, PadId};
 use crate::link::LinkPolicy;
 use crate::memory::MemoryDomainKind;
-use crate::property::{PropError, PropValue, PropertySpec, ValueError};
+use crate::property::{PropError, PropKind, PropValue, PropertySpec, ValueError};
 use crate::runtime::autoplug::{
     is_raw_audio, is_raw_video, ContainerStreams, FallbackSourceRole, FallbacksrcSourceFactory,
     FanoutRebuild, PadKind, PadRequest, PlaybinSinks, PrimaryStream, Registry, RestartPolicy, Uri,
     UriError, UriFanout, UriFanoutHead, UriFanoutPort, UriRebuild, UriSource, UriStage,
+    KEEP_TARGET_LATENCY,
 };
 use crate::runtime::content_keys::share_content_keys;
 use crate::runtime::joined_sources::JoinedSources;
@@ -1679,6 +1680,19 @@ fn expand_decodebin(
                     for element in decoders {
                         new_chain.push(Item::Prebuilt {
                             node: PrebuiltNode::Element(element),
+                            name: None,
+                        });
+                    }
+                    let keeps_target_latency = props.iter().any(|(key, value)| {
+                        key == KEEP_TARGET_LATENCY
+                            && PropValue::parse(PropKind::Bool, value) == Ok(PropValue::Bool(true))
+                    });
+                    if bin == AutoplugBin::Decode
+                        && keeps_target_latency
+                        && StreamType::of(&chain_input) == StreamType::Audio
+                    {
+                        new_chain.push(Item::Prebuilt {
+                            node: PrebuiltNode::Element(registry.audio_stretcher()?),
                             name: None,
                         });
                     }
@@ -3631,14 +3645,26 @@ fn expand_uri_sources(
             // `uridecodebin name=d  d. ! ...  d. ! ...` exposes every stream the URI
             // carries, as gst's does. A URI no fan-out hook claims has one stream.
             let keys = content_keys(&spec);
+            let source_props: Vec<(String, String)> = spec
+                .props
+                .iter()
+                .filter(|(key, _)| key == KEEP_TARGET_LATENCY)
+                .cloned()
+                .collect();
             if !is_playbin && is_referenced(&spec, &referenced) {
                 if let Some(mut fanout) = uri_fanout(registry, uri)? {
                     let mut fanouts = core::mem::take(&mut fanout.other_sources);
                     fanouts.insert(0, fanout);
                     let mut used = false;
                     for fanout in &mut fanouts {
-                        if let UriFanoutHead::Demux { demux, .. } = &mut fanout.head {
-                            used |= apply_content_keys(demux, &spec.name, &keys)?;
+                        match &mut fanout.head {
+                            UriFanoutHead::Demux { source, demux, .. } => {
+                                apply_props(source, &spec.name, &source_props)?;
+                                used |= apply_content_keys(demux, &spec.name, &keys)?;
+                            }
+                            UriFanoutHead::FanoutSource { source, .. } => {
+                                apply_props(source, &spec.name, &source_props)?;
+                            }
                         }
                     }
                     refuse_unused_content_keys(&spec.name, &keys, used)?;
@@ -3650,10 +3676,12 @@ fn expand_uri_sources(
                 }
             }
             let source_and_decodebin = |source: &str, location: String| {
+                let mut props = source_props.clone();
+                props.push(("location".to_string(), location));
                 [
                     Item::Element(ElementSpec {
                         name: source.to_string(),
-                        props: alloc::vec![("location".to_string(), location)],
+                        props,
                         instance: None,
                         log_category: None,
                         built: None,
@@ -3673,7 +3701,7 @@ fn expand_uri_sources(
                     continue;
                 }
             }
-            let built = registry
+            let mut built = registry
                 .build_uri_source(uri)
                 .map_err(|e: UriError| ParseError::Uri(alloc::format!("{uri}: {e:?}")))?;
             let local_container = registry
@@ -3683,6 +3711,7 @@ fn expand_uri_sources(
                 new_chain.extend(source_and_decodebin("filesrc", location));
                 continue;
             }
+            apply_props(&mut built.source, &spec.name, &source_props)?;
             let caps = built.caps;
             let plays_audio = is_playbin && decodes_only_to_audio(registry, &caps, avoided);
             // `playbin` names its own sink, a bare `uridecodebin` is followed by

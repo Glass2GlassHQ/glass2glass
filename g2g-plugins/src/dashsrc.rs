@@ -69,7 +69,7 @@ use g2g_core::log::LogSource;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::{
     eos_then_wait_for_seek, flushing_only, ContentKeyStore, PropTarget, SeekController, SeekFormat,
-    SeekRefusal, SourceLoop,
+    SeekRefusal, SourceLoop, KEEP_TARGET_LATENCY,
 };
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
@@ -159,6 +159,8 @@ pub(crate) struct FirstMedia {
     pub(crate) content: Option<StreamType>,
     pub(crate) encoding: ByteStreamEncoding,
     pub(crate) bytes: Vec<u8>,
+    // the MPD is live and has a ServiceDescription with the latency to play it at
+    pub(crate) has_target_latency: bool,
 }
 
 // the AdaptationSet `source` plays, then the audio one when that is another, without those that have no init segment
@@ -215,6 +217,7 @@ pub(crate) async fn first_media(source: DashSrc) -> Result<Vec<FirstMedia>, G2gE
             content,
             encoding,
             bytes,
+            has_target_latency: mpd.dynamic && mpd.service_latency.is_some(),
         });
     }
     Ok(media)
@@ -1701,7 +1704,6 @@ impl SourceLoop for DashSrc {
 
 const CONTENT_TYPE: &str = "content-type";
 const AUDIO_LANGUAGE: &str = "audio-lang";
-const KEEP_TARGET_LATENCY: &str = "keep-target-latency";
 
 static DASHSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(

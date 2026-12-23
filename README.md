@@ -115,7 +115,7 @@ g2g-launch 'filesrc location=clip.mp4 ! qtdemux ! h264parse ! clocksync
     minimum-update-period=1000 suggested-presentation-delay=1000 http-port=8080'
 ```
 
-`dashsrc location=http://localhost:8080/dash.mpd low-latency=true` plays it, and ffmpeg and GPAC read it too. The player's clock must match the server's, or set `utc-timing-url`. With `target-latency=1500` too, the MPD states the latency players aim for, as the DASH-IF low-latency profile asks. A keyframe that comes late starts a new Period. `dashsrc keep-target-latency=true` plays slightly faster or slower until it is at that latency, and its audio needs a `scaletempo` after the decoder.
+`dashsrc location=http://localhost:8080/dash.mpd low-latency=true` plays it, and ffmpeg and GPAC read it too. The player's clock must match the server's, or set `utc-timing-url`. With `target-latency=1500` too, the MPD states the latency players aim for, as the DASH-IF low-latency profile asks. A keyframe that comes late starts a new Period. `dashsrc keep-target-latency=true` plays slightly faster or slower until it is at that latency, and its audio needs a `scaletempo` after the decoder. `decodebin` adds that one itself. `playbin` does all this for an MPD that states a target latency, and `uridecodebin` with `keep-target-latency=true`.
 
 **Broadcast DASH over ROUTE (ATSC 3.0)**
 

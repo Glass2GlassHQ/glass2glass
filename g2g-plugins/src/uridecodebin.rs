@@ -35,6 +35,8 @@ use g2g_core::Caps;
 use crate::dashsrc::{DashSrc, FirstMedia, DASHSRC};
 #[cfg(any(feature = "hls", feature = "dash"))]
 use g2g_core::runtime::apply_props;
+#[cfg(feature = "dash")]
+use g2g_core::runtime::KEEP_TARGET_LATENCY;
 
 #[cfg(feature = "std")]
 #[path = "playbin_tracks.rs"]
@@ -3837,8 +3839,7 @@ pub fn hls_streams(uri: &str, props: &[(String, String)]) -> Option<ContainerStr
 
 // a separate audio AdaptationSet plays from a second source
 #[cfg(feature = "dash")]
-fn dash_fanouts(uri: &str) -> Vec<UriFanout> {
-    let first_media = mpd_source(uri).map(dash_first_media).unwrap_or_default();
+fn dash_fanouts(uri: &str, first_media: Vec<FirstMedia>) -> Vec<UriFanout> {
     let origin = (first_media.len() > 1).then(crate::adaptiveseek::SharedOrigin::default);
     let mut fanouts: Vec<UriFanout> = Vec::new();
     for media in first_media {
@@ -3880,7 +3881,8 @@ fn join_sources(fanouts: impl IntoIterator<Item = UriFanout>) -> Option<UriFanou
 
 #[cfg(feature = "dash")]
 pub fn dash_uri_fanout(_reg: &Registry, uri: &str) -> Result<Option<UriFanout>, ParseError> {
-    Ok(join_sources(dash_fanouts(uri)))
+    let first_media = mpd_source(uri).map(dash_first_media).unwrap_or_default();
+    Ok(join_sources(dash_fanouts(uri, first_media)))
 }
 
 #[cfg(feature = "dash")]
@@ -3889,9 +3891,19 @@ pub fn dash_playbin(
     sinks: &PlaybinSinks<'_>,
     uri: &str,
 ) -> Result<Option<Graph<GraphNode>>, ParseError> {
-    merge_fanouts(dash_fanouts(uri), |source, demux, ports| {
-        build_av_fanout(reg, sinks, source, demux, ports)
-    })
+    let first_media = mpd_source(uri).map(dash_first_media).unwrap_or_default();
+    let keeps_target_latency = first_media.iter().any(|media| media.has_target_latency);
+    let latency_props = [(
+        KEEP_TARGET_LATENCY.to_string(),
+        keeps_target_latency.to_string(),
+    )];
+    merge_fanouts(
+        dash_fanouts(uri, first_media),
+        |mut source, demux, ports| {
+            apply_props(&mut source, DASHSRC, &latency_props)?;
+            build_av_fanout(reg, sinks, source, demux, ports)
+        },
+    )
 }
 
 // the text the overlay of a variant's video draws

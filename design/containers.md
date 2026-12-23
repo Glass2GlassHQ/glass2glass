@@ -4120,6 +4120,11 @@ only while segments arrive at least 100 ms before they are due, so a target the
 download cannot meet does not stall playback. A seek ends it for the rest of the run
 (`m2960_dash_target_latency`).
 
+`playbin` sets it for a live MPD whose `ServiceDescription` has a `Latency`. `uridecodebin`
+has a `keep-target-latency` property of its own, off by default, because its output can go
+to a file. In both, and for `dashsrc ! decodebin`, the auto-plugger puts a `scaletempo`
+behind the audio decoder (`m3090_playbin_target_latency`).
+
 A reloaded live MPD whose newest segment starts before the last one played comes
 from an origin that started its timeline over. The source sends a `Flush` and
 starts again at the live edge of the Period now playing.

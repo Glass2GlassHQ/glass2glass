@@ -1793,6 +1793,24 @@ mod factory {
 
     const CLEAN_APERTURE_CROP: &str = "videocrop";
     const TILE_GRID_ASSEMBLER: &str = "tilegridassembler";
+    const AUDIO_STRETCHER: &str = "scaletempo";
+
+    // the property of a source that changes the playback rate to hold a live stream at its latency
+    pub const KEEP_TARGET_LATENCY: &str = "keep-target-latency";
+
+    fn keeps_target_latency(graph: &Graph<GraphNode>, demuxed: PadId) -> bool {
+        graph
+            .edges()
+            .iter()
+            .find(|edge| edge.dst.node == demuxed.node)
+            .and_then(|edge| graph.element(edge.src.node))
+            .is_some_and(|node| match node {
+                GraphNodeRef::Source(source) => {
+                    source.get_property(KEEP_TARGET_LATENCY) == Some(PropValue::Bool(true))
+                }
+                _ => false,
+            })
+    }
 
     const RANK_SPEC_EXCLUDED: &str = "none";
     const RANK_SPEC_MAX: &str = "max";
@@ -3202,7 +3220,20 @@ mod factory {
                 .autoplug_preferring(input, target, max_depth, preferred)
                 .ok_or(DecodebinError::NoChain)?;
             let _ = self.maybe_prepend_parser(input, &mut elements);
+            let from: PadId = from.into();
+            if StreamType::of(input) == StreamType::Audio && keeps_target_latency(graph, from) {
+                let stretcher = self
+                    .audio_stretcher()
+                    .map_err(|_| DecodebinError::NoChain)?;
+                elements.push(stretcher);
+            }
             Self::splice_chain(graph, from, to, elements)
+        }
+
+        // plays the decoded sound at the rate of its segment
+        pub(crate) fn audio_stretcher(&self) -> Result<Box<dyn DynAsyncElement>, ParseError> {
+            self.make_element(AUDIO_STRETCHER)
+                .ok_or_else(|| ParseError::UnknownElement(AUDIO_STRETCHER.to_string()))
         }
 
         // a port whose pictures carry a crop rectangle gets a bare `videocrop` after its decoder
@@ -3789,7 +3820,7 @@ pub use factory::{
     PrimaryStream, PrimaryStreamHook, PropertyDoc, RankOverride, RankSpecError, Registry,
     RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, SpliceInfoShift, Uri,
     UriError, UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild,
-    UriSource, UriSourceFactory, UriStage,
+    UriSource, UriSourceFactory, UriStage, KEEP_TARGET_LATENCY,
 };
 
 #[cfg(test)]

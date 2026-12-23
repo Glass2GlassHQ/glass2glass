@@ -209,7 +209,7 @@ pub use autoplug::{
     PrimaryStream, PrimaryStreamHook, PropertyDoc, RankOverride, RankSpecError, Registry,
     RestartFanoutSourceHook, RestartPolicy, RestartSourceHook, SourceFactory, SpliceInfoShift, Uri,
     UriError, UriFanout, UriFanoutHead, UriFanoutHook, UriFanoutPort, UriPlaylistHook, UriRebuild,
-    UriSource, UriSourceFactory, UriStage,
+    UriSource, UriSourceFactory, UriStage, KEEP_TARGET_LATENCY,
 };
 
 #[cfg(feature = "std")]

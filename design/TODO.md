@@ -264,8 +264,9 @@ libraries installed.
 
 - `v4l2h264enc`, `v4l2vp8enc` and the WebCodecs encoder answer keyframe requests and
   open a keyframe at an SCTE-35 splice time.
-- `playbin` and `uridecodebin` on a live MPD: set `keep-target-latency` on their
-  `dashsrc`, with a `scaletempo` behind the audio decoder.
+- `playbin` on a live MPD with its audio in a separate AdaptationSet: one playback rate
+  for both `dashsrc`. Each works out its own, so the sound can be off by up to a few
+  hundred milliseconds while they catch up.
 - `g2g-discover --mpd`: a trick mode AdaptationSet for fMP4 I-frame ranges that end
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
