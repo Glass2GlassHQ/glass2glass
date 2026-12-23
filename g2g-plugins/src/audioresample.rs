@@ -31,6 +31,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::SystemSlice;
 use g2g_core::time::ticks_to_ns;
@@ -227,8 +228,6 @@ pub struct AudioResample {
     emitted: u64,
     // where the last output frame's samples end, the pts of the EOS tail frame
     next_output_pts_ns: u64,
-    // the last output of an input whose caps have changed since
-    replaced_tail: Option<Frame>,
 }
 
 impl AudioResample {
@@ -257,7 +256,6 @@ impl AudioResample {
             last_caps: None,
             emitted: 0,
             next_output_pts_ns: 0,
-            replaced_tail: None,
         }
     }
 
@@ -298,13 +296,6 @@ impl AudioResample {
             return Err(G2gError::CapsMismatch);
         }
         Ok((*format, *channels, *sample_rate))
-    }
-
-    /// Reset the streaming state (on flush or a rate/format change), so the next
-    /// buffer restarts the interpolation grid without carrying stale samples.
-    fn reset_state(&mut self) {
-        self.carry.clear();
-        self.phase = 0.0;
     }
 }
 
@@ -364,8 +355,6 @@ impl AsyncElement for AudioResample {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (format, channels, rate) = self.accept_input(absolute_caps)?;
-        self.replaced_tail = self.tail_frame()?;
-        self.reset_state();
         self.input = Some((format, channels, rate));
         self.channel_layout = declared_layout(absolute_caps)?;
         self.configured = true;
@@ -394,9 +383,6 @@ impl AsyncElement for AudioResample {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
-            }
-            if let Some(tail) = self.replaced_tail.take() {
-                out.push(PipelinePacket::DataFrame(tail)).await?;
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
@@ -446,38 +432,40 @@ impl AsyncElement for AudioResample {
                     // then `configure_output` (output) immediately before pushing
                     // this packet, whose caps `c` is the arm's pre-fixed forward
                     // *output*, not a new input. `configure_pipeline` already set
-                    // the input and reset the resampler state, so just forward the
-                    // output caps and record `last_caps`. Do NOT `accept_input`
-                    // here: `c` is our output, and adopting it as the input
-                    // corrupts the next frame (the stacked-transform bug; see
-                    // videoconvert.rs).
+                    // the input, so just forward the output caps and record
+                    // `last_caps`. Do NOT `accept_input` here: `c` is our
+                    // output, and adopting it as the input corrupts the next
+                    // frame (the stacked-transform bug; see videoconvert.rs).
                     out.push(PipelinePacket::CapsChanged(c.clone())).await?;
                     self.last_caps = Some(c);
                 }
                 PipelinePacket::Flush => {
-                    self.reset_state();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
-                }
-                // Segment is control: forward unchanged.
-                PipelinePacket::Segment(seg) => {
-                    out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 // The runner's transform arm calls `process(Eos)` before it
                 // forwards Eos downstream, so the flushed tail frame lands ahead
                 // of Eos. Flush the pending final-window output, then let the
                 // runner emit Eos (do not re-emit it here).
-                PipelinePacket::Eos => {
-                    if let Some(tail) = self.tail_frame()? {
-                        out.push(PipelinePacket::DataFrame(tail)).await?;
-                    }
-                }
+                PipelinePacket::Eos => self.send_tail(out).await?,
                 other => {
                     out.push(other).await?;
                 }
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.send_tail(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.carry.clear();
+        self.phase = 0.0;
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -687,6 +675,13 @@ impl AudioResample {
         };
         self.emitted += 1;
         Ok(Some(frame))
+    }
+
+    async fn send_tail(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if let Some(tail) = self.tail_frame()? {
+            out.push(PipelinePacket::DataFrame(tail)).await?;
+        }
+        Ok(())
     }
 
     /// At end of stream, emit the output samples the per-buffer loop deferred:

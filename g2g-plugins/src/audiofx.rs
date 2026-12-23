@@ -20,8 +20,8 @@ use alloc::vec::Vec;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    AudioFormat, Caps, CapsConstraint, CapsSet, G2gError, MemoryDomain, PadTemplate, PropError,
-    PropValue, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    AudioFormat, Caps, CapsConstraint, CapsSet, G2gError, MemoryDomain, OutputSink, PadTemplate,
+    PipelinePacket, PropError, PropValue, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 pub(crate) use crate::audioconvert::{decode, encode};
@@ -713,6 +713,7 @@ pub(crate) struct FirTransform {
     channels: usize,
     rate: u32,
     caps: Option<Caps>,
+    sent_caps: Option<Caps>,
     start_pts_ns: u64,
     /// Everything but pts / dts / duration is carried over from the last input.
     timing: FrameTiming,
@@ -728,6 +729,7 @@ impl Default for FirTransform {
             channels: 0,
             rate: 0,
             caps: None,
+            sent_caps: None,
             start_pts_ns: 0,
             timing: FrameTiming::default(),
             emitted: 0,
@@ -751,6 +753,9 @@ impl FirTransform {
         latency: usize,
     ) -> Result<(), G2gError> {
         let (format, channels, rate) = accept_audio(caps, None)?;
+        if self.caps.as_ref() == Some(caps) {
+            return Ok(());
+        }
         self.format = format;
         self.channels = channels;
         self.rate = rate;
@@ -758,10 +763,6 @@ impl FirTransform {
         self.stream
             .configure_with_latency(kernel, channels, latency);
         Ok(())
-    }
-
-    pub(crate) fn caps(&self) -> Option<&Caps> {
-        self.caps.as_ref()
     }
 
     pub(crate) fn rate(&self) -> u32 {
@@ -792,6 +793,9 @@ impl FirTransform {
         frame: &Frame,
         element: &'static str,
     ) -> Result<Option<Frame>, G2gError> {
+        if self.caps.is_none() {
+            return Err(G2gError::NotConfigured);
+        }
         let src = frame.domain.require_system_slice(element)?;
         if !self.stream.started() {
             self.start_pts_ns = frame.timing.pts_ns;
@@ -801,10 +805,33 @@ impl FirTransform {
         Ok(self.wrap())
     }
 
-    /// The kernel's tail at `Eos`.
-    pub(crate) fn drain(&mut self) -> Option<Frame> {
+    pub(crate) async fn send(
+        &mut self,
+        filtered: Option<Frame>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let Some(frame) = filtered else {
+            return Ok(());
+        };
+        if self.sent_caps != self.caps {
+            let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
+            out.push(PipelinePacket::CapsChanged(caps)).await?;
+            self.sent_caps = self.caps.clone();
+        }
+        out.push(PipelinePacket::DataFrame(frame)).await?;
+        Ok(())
+    }
+
+    // sends the kernel's tail
+    pub(crate) async fn finish(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         self.stream.drain();
-        self.wrap()
+        let tail = self.wrap();
+        self.reset();
+        self.send(tail, out).await
+    }
+
+    pub(crate) fn forget_sent_caps(&mut self) {
+        self.sent_caps = None;
     }
 
     fn wrap(&mut self) -> Option<Frame> {

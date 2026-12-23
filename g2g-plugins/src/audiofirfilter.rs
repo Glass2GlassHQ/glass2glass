@@ -25,6 +25,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
     PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
@@ -52,7 +53,6 @@ pub struct AudioFirFilter {
     kernel: Vec<f64>,
     latency: u64,
     transform: audiofx::FirTransform,
-    last_caps: Option<Caps>,
 }
 
 impl Default for AudioFirFilter {
@@ -67,7 +67,6 @@ impl AudioFirFilter {
             kernel: audiofx::parse_coefficients(DEFAULT_KERNEL_TEXT).unwrap_or_default(),
             latency: DEFAULT_LATENCY,
             transform: audiofx::FirTransform::default(),
-            last_caps: None,
         }
     }
 
@@ -140,41 +139,36 @@ impl AsyncElement for AudioFirFilter {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let caps = self
-                        .transform
-                        .caps()
-                        .cloned()
-                        .ok_or(G2gError::NotConfigured)?;
                     let filtered = self
                         .transform
                         .filter(&frame, g2g_core::log::short_type_name::<Self>())?;
-                    if let Some(out_frame) = filtered {
-                        if self.last_caps.as_ref() != Some(&caps) {
-                            out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                            self.last_caps = Some(caps);
-                        }
-                        out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                    }
+                    self.transform.send(filtered, out).await?;
                 }
                 PipelinePacket::CapsChanged(c) => {
                     self.configure(&c)?;
                 }
                 PipelinePacket::Flush => {
-                    self.transform.reset();
-                    self.last_caps = None;
+                    self.transform.forget_sent_caps();
                     out.push(PipelinePacket::Flush).await?;
                 }
-                PipelinePacket::Eos => {
-                    if let Some(tail) = self.transform.drain() {
-                        out.push(PipelinePacket::DataFrame(tail)).await?;
-                    }
-                }
+                PipelinePacket::Eos => self.transform.finish(out).await?,
                 other => {
                     out.push(other).await?;
                 }
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.transform.finish(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.transform.reset();
     }
 
     fn properties(&self) -> &'static [PropertySpec] {

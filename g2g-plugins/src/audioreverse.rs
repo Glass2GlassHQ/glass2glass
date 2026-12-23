@@ -32,6 +32,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
     pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, ChannelLayout,
@@ -151,20 +152,11 @@ impl AudioReverse {
 
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let input = self.accept_input(caps)?;
-        if self.input != Some(input) {
-            self.input = Some(input);
-            self.reset_stream();
-        }
+        self.input = Some(input);
         self.channel_layout = declared_layout(caps)?;
         self.update_chunk_frames();
         self.configured = true;
         Ok(())
-    }
-
-    fn reset_stream(&mut self) {
-        self.adapter.clear();
-        self.anchor_ns = 0;
-        self.anchor_offset = 0;
     }
 
     /// Cut whole chunks out of the adapter, reversed. `force` also emits a final
@@ -282,7 +274,6 @@ impl AsyncElement for AudioReverse {
                     self.configure(&c)?;
                 }
                 PipelinePacket::Flush => {
-                    self.reset_stream();
                     self.last_caps = None;
                     out.push(PipelinePacket::Flush).await?;
                 }
@@ -295,6 +286,19 @@ impl AsyncElement for AudioReverse {
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.emit_chunks(true, out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.adapter.clear();
+        self.anchor_ns = 0;
+        self.anchor_offset = 0;
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
