@@ -250,10 +250,12 @@ pub(crate) fn ts_track_info(
             h265_codec_string(unit).map(|codecs| codecs.replacen("hev1", "hvc1", 1)),
             H265Codec::extract_sps_info(unit),
         ),
-        STREAM_TYPE_AAC => Ok(adts_header(unit).map(|header| SampleEntryInfo::Audio {
-            codecs: alloc::format!("mp4a.40.{}", header.profile + 1),
-            sample_rate: header.sample_rate,
-            channels: u16::from(header.channels),
+        STREAM_TYPE_AAC => Ok(adts_header(unit).and_then(|header| {
+            Some(SampleEntryInfo::Audio {
+                codecs: alloc::format!("mp4a.40.{}", header.profile + 1),
+                sample_rate: header.sample_rate,
+                channels: u16::from(header.channels?),
+            })
         })),
         STREAM_TYPE_AC3 => Ok(ac3_header(unit).map(|header| SampleEntryInfo::Audio {
             codecs: String::from("ac-3"),

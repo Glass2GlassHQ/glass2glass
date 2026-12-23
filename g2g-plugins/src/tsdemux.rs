@@ -1801,16 +1801,26 @@ impl TsDemuxN {
                 .collect(),
             _ => alloc::vec![data],
         };
+        let mut samples_before = 0;
         for unit in units {
-            let frame = Frame::from_system_bytes(
-                unit,
-                FrameTiming {
-                    pts_ns,
-                    dts_ns,
-                    ..FrameTiming::default()
-                },
-                self.emitted,
-            );
+            let samples = match stream {
+                TsStream::Opus => u64::from(crate::opusparse::packet_samples(&unit)),
+                _ => 0,
+            };
+            let mut timing = FrameTiming {
+                pts_ns,
+                dts_ns,
+                ..FrameTiming::default()
+            };
+            // the PTS of a PES is that of its first packet
+            if u.pts_90khz.is_some() {
+                let after_first_ns =
+                    g2g_core::time::ticks_to_ns(samples_before, crate::opusparse::OPUS_RATE_HZ);
+                timing.pts_ns = pts_ns.saturating_add(after_first_ns);
+                timing.dts_ns = dts_ns.saturating_add(after_first_ns);
+            }
+            samples_before += samples;
+            let frame = Frame::from_system_bytes(unit, timing, self.emitted);
             self.emitted += 1;
             out.push_to(port, PipelinePacket::DataFrame(frame)).await?;
         }

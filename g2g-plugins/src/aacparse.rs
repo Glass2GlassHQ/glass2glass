@@ -597,6 +597,8 @@ pub struct AacParse {
     buf_offset: u64,
     adts_frames: FrameLocator<AdtsHeader>,
     clock: FrameClock,
+    // the count of the last ADTS header or program config element that gave one
+    last_channels: Option<u8>,
     // a seek re-reads the file from its start and drops the access units before the target
     seek: DemuxSeek<Frame>,
     sequence: u64,
@@ -769,7 +771,16 @@ impl AacParse {
         start_offset: u64,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        self.announce(header.info().caps(), out).await?;
+        self.last_channels = header.channels.or(self.last_channels);
+        // a decoder cannot open on a frame whose program config element it never got
+        let Some(channels) = self.last_channels else {
+            return Ok(());
+        };
+        let info = AacInfo {
+            channels,
+            sample_rate: header.sample_rate,
+        };
+        self.announce(info.caps(), out).await?;
         let frame_samples = u64::from(SAMPLES_PER_ACCESS_UNIT);
         let pts_ns = self
             .clock
@@ -983,7 +994,8 @@ impl AacInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AdtsHeader {
     pub(crate) sample_rate: u32,
-    pub(crate) channels: u8,
+    // `None` where the channel configuration refers to a program config element in an earlier frame
+    pub(crate) channels: Option<u8>,
     /// Bytes this access unit occupies, header and any CRC included.
     pub(crate) frame_len: usize,
     /// Bytes of header ahead of the payload: 7, or 9 with a CRC.
@@ -994,11 +1006,11 @@ pub(crate) struct AdtsHeader {
 }
 
 impl AdtsHeader {
-    fn info(&self) -> AacInfo {
-        AacInfo {
-            channels: self.channels,
+    fn info(&self) -> Option<AacInfo> {
+        Some(AacInfo {
+            channels: self.channels?,
             sample_rate: self.sample_rate,
-        }
+        })
     }
 
     /// Whether two headers declare the same coding: the profile, sampling
@@ -1055,9 +1067,8 @@ fn adts_header_len(byte1: u8) -> usize {
 
 /// Decode the ADTS header at the start of `buf`, or `None` when `buf` does not
 /// open on a usable one: too short, no `0xFFF` syncword with layer 00, a
-/// reserved sampling-frequency index, a channel configuration that does not pin
-/// a channel count (0 without a leading program config element), or an
-/// `aac_frame_length` shorter than its own header.
+/// reserved sampling-frequency index, or an `aac_frame_length` shorter than its
+/// own header.
 pub(crate) fn adts_header(buf: &[u8]) -> Option<AdtsHeader> {
     let head = buf.get(..ADTS_HEADER_LEN)?;
     // Syncword 0xFFF (12 bits) + layer 00: byte0 all ones, byte1 high nibble all
@@ -1071,10 +1082,10 @@ pub(crate) fn adts_header(buf: &[u8]) -> Option<AdtsHeader> {
     let &sample_rate = SAMPLE_RATES.get(freq_index as usize)?;
     let header_len = adts_header_len(head[1]);
     let channels = match channel_config {
-        1..=6 => channel_config, // 1ch..5.1
-        7 => 8,                  // 7.1
-        // 0: a program config element opens the payload, or the layout is unknown
-        _ => pce_channels(buf.get(header_len..)?)?,
+        1..=6 => Some(channel_config), // 1ch..5.1
+        7 => Some(8),                  // 7.1
+        // ffmpeg writes the program config element in the first frame only
+        _ => buf.get(header_len..).and_then(pce_channels),
     };
     let frame_len =
         (((head[3] & 0x03) as usize) << 11) | ((head[4] as usize) << 3) | ((head[5] >> 5) as usize);
@@ -1104,7 +1115,7 @@ fn parse_aac(au: &[u8]) -> Option<AacInfo> {
 /// sample rate. `None` if no header parses.
 fn parse_adts(au: &[u8]) -> Option<AacInfo> {
     let last = au.len().checked_sub(ADTS_HEADER_LEN)?;
-    (0..=last).find_map(|i| adts_header(&au[i..]).map(|h| h.info()))
+    (0..=last).find_map(|i| adts_header(&au[i..])?.info())
 }
 
 /// Scan `au` for the first LOAS `AudioSyncStream` frame (syncword 0x2B7, 11 bits)
@@ -1337,7 +1348,7 @@ mod tests {
         let au = [0xAA, 0xBB];
         let frame = adts_from_asc(&channel_config_zero_asc(), &au).expect("ADTS with a PCE");
         let header = adts_header(&frame).expect("the header parses");
-        assert_eq!((header.channel_config, header.channels), (0, 3));
+        assert_eq!((header.channel_config, header.channels), (0, Some(3)));
         assert_eq!(header.sample_rate, SAMPLE_RATES[RATE_INDEX_44100 as usize]);
         assert_eq!(header.frame_len, frame.len());
         assert!(frame.ends_with(&au));
@@ -1401,7 +1412,7 @@ mod tests {
         const PROFILE_AAC_LC: u8 = 1;
         assert_eq!(header.profile, PROFILE_AAC_LC);
         assert_eq!(header.freq_index, 6);
-        assert_eq!(header.channels, 2);
+        assert_eq!(header.channels, Some(2));
     }
 
     // AAC-LC at `core_index`, stereo, then the sync extension announcing SBR at `output_index`
