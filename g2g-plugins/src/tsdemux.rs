@@ -560,6 +560,7 @@ fn accepts_stream_type(stream: TsStream, stream_type: u8) -> bool {
         TsStream::Mpeg2 => {
             stream_type == STREAM_TYPE_MPEG1_VIDEO || stream_type == STREAM_TYPE_MPEG2_VIDEO
         }
+        TsStream::H265 => stream_type == STREAM_TYPE_H265 || stream_type == STREAM_TYPE_PRIVATE_PES,
         other => selected_stream_type(other) == stream_type,
     }
 }
@@ -638,7 +639,7 @@ static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "pid",
         PropKind::Uint,
-        "PID of the elementary stream to emit among those carrying `stream` (0 = the first of them)",
+        "PID of the elementary stream to emit among those carrying `stream` (0 = the first of them, never a Dolby Vision enhancement layer)",
     ),
     #[cfg(feature = "sample-aes")]
     SampleAesKeys::KEY_SPEC,
@@ -1316,7 +1317,10 @@ impl TsDemuxN {
     fn port_pid(&self, port: usize) -> Result<Option<u16>, G2gError> {
         let stream = self.ports[port];
         let pid = match self.port_pids[port] {
-            PortPid::FirstInPmtOrder => return Ok(pids_carrying(&self.demux, stream).next()),
+            PortPid::FirstInPmtOrder => {
+                return Ok(pids_carrying(&self.demux, stream)
+                    .find(|&pid| !self.demux.is_enhancement_layer(pid)))
+            }
             PortPid::Track(pid) => return Ok(Some(pid)),
             PortPid::NthOfKind { kind, index } => {
                 return Ok(nth_of_kind(&self.demux, kind, index).map(|(pid, _)| pid))
@@ -1966,6 +1970,7 @@ fn pid_carries(demux: &TsDemuxer, stream: TsStream, pid: u16, stream_type: u8) -
         TsStream::Opus => demux.opus_channels(pid).is_some(),
         TsStream::Ac3 => !private || demux.is_dvb_ac3(pid),
         TsStream::Ac4 => demux.is_ac4(pid),
+        TsStream::H265 => !private || demux.is_enhancement_layer(pid),
         TsStream::Klv => demux.is_klv(pid),
         TsStream::Av1 => demux.is_av1(pid),
         TsStream::DvbSub => demux.subtitling(pid).is_some(),
@@ -2315,6 +2320,7 @@ mod tests {
             opus: None,
             ac3: false,
             ac4: false,
+            dolby_vision_base_pid: None,
             klv: false,
             av1: false,
             subtitling: None,
@@ -2345,6 +2351,7 @@ mod tests {
                 opus: None,
                 ac3: false,
                 ac4: false,
+                dolby_vision_base_pid: None,
                 klv: false,
                 av1: false,
                 subtitling: None,

@@ -51,6 +51,13 @@ const UHD_60_LEVEL: u8 = 9;
 const HDR10_COMPATIBLE: u8 = 1;
 const SDR_COMPATIBLE: u8 = 2;
 const HLG_COMPATIBLE: u8 = 4;
+const BLU_RAY_COMPATIBLE: u8 = 6;
+
+pub(crate) const ENHANCEMENT_LAYER_NEEDS_A_BASE: &str =
+    "a Dolby Vision enhancement layer needs exactly one H.265 input without RPUs, its base layer";
+
+const DUAL_LAYER_SDR_PROFILE: u8 = 4;
+const DUAL_LAYER_BLU_RAY_PROFILE: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DolbyVisionConfig {
@@ -145,10 +152,29 @@ impl DolbyVisionConfig {
         brands
     }
 
-    // the fields of the MPEG-TS DOVI_video_stream_descriptor of a stream with its base layer on its PID
-    pub(crate) fn stream_descriptor_fields(&self) -> [u8; 5] {
+    // an enhancement layer and its RPUs, apart from the base layer they complete
+    pub(crate) fn is_enhancement_track(&self) -> bool {
+        !self.base_layer_present
+    }
+
+    // the level counts the pixels of the picture both layers make, which has the base layer's size
+    pub(crate) fn at_level_of(self, base: &VideoGeometry, frame_ns: u64) -> Self {
+        Self {
+            level: level(base, frame_ns),
+            ..self
+        }
+    }
+
+    // the MPEG-TS DOVI_video_stream_descriptor fields, `base_pid` for an enhancement layer on its own PID
+    pub(crate) fn stream_descriptor_fields(&self, base_pid: Option<u16>) -> Vec<u8> {
         let record = self.record();
-        *record.first_chunk().expect("the record is longer")
+        let (up_to_flags, compatibility) = record.split_at(4);
+        let mut fields = up_to_flags.to_vec();
+        if let Some(pid) = base_pid {
+            fields.extend((pid << 3).to_be_bytes());
+        }
+        fields.push(compatibility[0]);
+        fields
     }
 
     // Dolby's ISO-BMFF spec names the box by profile range, and Matroska its BlockAddIDType
@@ -165,10 +191,11 @@ impl DolbyVisionConfig {
         mp4_box(self.config_fourcc(), &self.record())
     }
 
-    // a stream with no backward-compatible base layer gets a Dolby Vision sample entry
+    // a track without a base layer other decoders read gets a Dolby Vision sample entry
     pub(crate) fn sample_entry(&self, base: &'static [u8; 4]) -> &'static [u8; 4] {
-        match (self.compatibility_id, dolby_vision_sample_entry(base)) {
-            (0, Some(entry)) => entry,
+        let readable = self.has_compatible_base_layer() && self.base_layer_present;
+        match dolby_vision_sample_entry(base) {
+            Some(entry) if !readable => entry,
             _ => base,
         }
     }
@@ -322,11 +349,13 @@ fn compatibility_id_for(colorimetry: Colorimetry) -> u8 {
     }
 }
 
-// a profile a single-layer stream of `codec` can carry, with the compatibility ids it allows
+// a profile a stream of `codec` can carry, with the compatibility ids it allows
 fn profile_compatibility_ids(codec: VideoCodec, profile: u8) -> Option<&'static [u8]> {
     match (codec, profile) {
         (VideoCodec::H264, 9) => Some(&[SDR_COMPATIBLE]),
+        (VideoCodec::H265, DUAL_LAYER_SDR_PROFILE) => Some(&[SDR_COMPATIBLE]),
         (VideoCodec::H265, 5) => Some(&[0]),
+        (VideoCodec::H265, DUAL_LAYER_BLU_RAY_PROFILE) => Some(&[BLU_RAY_COMPATIBLE]),
         (VideoCodec::H265, 8) => Some(&[HDR10_COMPATIBLE, SDR_COMPATIBLE, HLG_COMPATIBLE]),
         (VideoCodec::Av1, 10) => Some(&[0, HDR10_COMPATIBLE, SDR_COMPATIBLE, HLG_COMPATIBLE]),
         _ => None,
@@ -350,7 +379,7 @@ impl DolbyVisionSignalling {
     pub(crate) const SPEC: PropertySpec = PropertySpec::new(
         "dolby-vision-profile",
         PropKind::Str,
-        "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (5, 8.1, 8.2, 8.4, 9.2, 10.0, 10.1, 10.2, 10.4)",
+        "Dolby Vision signalling, as MP4Box's dvp: auto (when the keyframe carries an RPU), none, or a profile and base-layer compatibility id (4.2, 5, 7.6, 8.1, 8.2, 8.4, 9.2, 10.0, 10.1, 10.2, 10.4). With 4.2 or 7.6 an H.265 input that has RPUs and no base layer is the enhancement layer of the other H.265 input",
     )
     .with_default("auto");
 
@@ -426,8 +455,7 @@ impl DolbyVisionSignalling {
                 profile,
                 compatibility_id,
             } => (profile, compatibility_id),
-            // dual-layer profiles 4 and 7 are left to an explicit setting
-            Self::Auto if !layers.rpu || layers.enhancement => return None,
+            Self::Auto if !layers.rpu => return None,
             Self::Auto => {
                 let colorimetry = keyframe_colorimetry(codec, keyframe)?;
                 let compatibility_id = compatibility_id_for(colorimetry);
@@ -438,19 +466,31 @@ impl DolbyVisionSignalling {
                         (9, SDR_COMPATIBLE)
                     }
                     (VideoCodec::H264, _) => return None,
+                    (VideoCodec::H265, HDR10_COMPATIBLE) if layers.enhancement => {
+                        (DUAL_LAYER_BLU_RAY_PROFILE, BLU_RAY_COMPATIBLE)
+                    }
+                    (VideoCodec::H265, SDR_COMPATIBLE) if layers.enhancement => {
+                        (DUAL_LAYER_SDR_PROFILE, SDR_COMPATIBLE)
+                    }
+                    (VideoCodec::H265, _) if layers.enhancement => return None,
                     (VideoCodec::Av1, _) => (10, compatibility_id),
                     (_, 0) => (5, 0),
                     _ => (8, compatibility_id),
                 }
             }
         };
+        let dual_layer = matches!(profile, DUAL_LAYER_SDR_PROFILE | DUAL_LAYER_BLU_RAY_PROFILE);
+        if dual_layer && !layers.rpu {
+            // the base layer of an enhancement layer on another input
+            return None;
+        }
         Some(DolbyVisionConfig {
             profile,
             level: level(geometry, frame_ns),
             // Dolby's ISO-BMFF spec 2.6 requires the flag set whatever the stream
             rpu_present: true,
-            enhancement_layer_present: layers.enhancement,
-            base_layer_present: true,
+            enhancement_layer_present: layers.enhancement || dual_layer,
+            base_layer_present: layers.enhancement || !dual_layer,
             compatibility_id,
         })
     }
@@ -526,6 +566,26 @@ mod tests {
     }
 
     #[test]
+    fn an_enhancement_layer_has_the_level_of_its_base_layer() {
+        let enhancement = DolbyVisionConfig {
+            profile: 7,
+            level: 5,
+            rpu_present: true,
+            enhancement_layer_present: true,
+            base_layer_present: false,
+            compatibility_id: 6,
+        };
+        let base = VideoGeometry {
+            width: 3840,
+            height: 2160,
+            ..VideoGeometry::default()
+        };
+        let leveled = enhancement.at_level_of(&base, NANOS_PER_SECOND / 60);
+        assert_eq!(leveled.level, 9);
+        assert_eq!(leveled.sample_entry(b"hvc1"), b"dvh1");
+    }
+
+    #[test]
     fn profile_setting_takes_mp4box_dvp_values() {
         assert_eq!(
             DolbyVisionSignalling::parse("8.1"),
@@ -541,7 +601,7 @@ mod tests {
         // profile 8 must name what its base layer is compatible with
         assert_eq!(DolbyVisionSignalling::parse("8"), None);
         assert_eq!(DolbyVisionSignalling::parse("5.1"), None);
-        assert_eq!(DolbyVisionSignalling::parse("7.6"), None);
+        assert_eq!(DolbyVisionSignalling::parse("7.1"), None);
         assert_eq!(DolbyVisionSignalling::parse("8.6"), None);
     }
 }

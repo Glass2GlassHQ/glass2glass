@@ -37,6 +37,7 @@ use crate::cenc::{
     fragment_sample_crypt, parse_movie_seig, parse_sinf, stored_sample_crypt, CencDefaults,
     CencTrack, FileWindow, SampleCrypt,
 };
+use crate::dolbyvision::DolbyVisionConfig;
 use crate::flacparse::parse_streaminfo;
 use crate::flactag::{metadata_blocks, FLAC_MARKER};
 #[cfg(any(test, feature = "dash"))]
@@ -486,6 +487,8 @@ pub(crate) struct TrackHeader {
     pub(crate) grid_tile: Option<GridTile>,
     // an hvt1 track's tile base, whose stream the track's samples join
     pub(crate) tile_base: Option<u32>,
+    // Dolby Vision samples that complete another track's pictures, and show nothing decoded alone
+    pub(crate) is_enhancement_layer: bool,
     // ticks the edit list has moved by to follow its fragments' composition shift
     composition_shift: u64,
 }
@@ -550,8 +553,14 @@ impl TrackHeader {
             clean_aperture,
             grid_tile: None,
             tile_base: None,
+            is_enhancement_layer: false,
             composition_shift: 0,
         }
+    }
+
+    // false for a track whose samples form pictures only with another track's
+    pub(crate) fn stands_alone(&self) -> bool {
+        self.tile_base.is_none() && !self.is_enhancement_layer
     }
 
     // what the edit list adds to a media time to present it
@@ -1001,10 +1010,7 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
     };
     let mut tags = track_tags(trak, language, orientation);
     if handler == b"vide" {
-        let children = boxes(entries)
-            .next()
-            .and_then(|(_, entry)| entry.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..));
-        for tag in children
+        for tag in visual_entry_children(entries)
             .map(crate::spherical::spherical_video_tags)
             .unwrap_or_default()
         {
@@ -1054,8 +1060,18 @@ fn parse_trak(trak: &[u8]) -> Result<Option<TrackHeader>, G2gError> {
         clean_aperture,
         grid_tile: None,
         tile_base: tile_base_track(trak, entries),
+        is_enhancement_layer: find_path(trak, &[b"tref", b"vdep"]).is_some()
+            && visual_entry_children(entries)
+                .and_then(DolbyVisionConfig::from_sample_entry_children)
+                .is_some_and(|config| config.is_enhancement_track()),
         composition_shift: 0,
     }))
+}
+
+// the boxes in the first sample entry behind the fields every visual entry has
+fn visual_entry_children(entries: &[u8]) -> Option<&[u8]> {
+    let (_, entry) = boxes(entries).next()?;
+    entry.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..)
 }
 
 // ISO/IEC 14496-15 10.4.1: the tbas reference of an hvt1 track names the track with its parameter sets
@@ -4649,6 +4665,7 @@ mod tests {
             clean_aperture: None,
             grid_tile: None,
             tile_base: None,
+            is_enhancement_layer: false,
             composition_shift: 0,
         };
         let gap_ns = ns(u64::from(SECOND_EDIT_MEDIA)) - ns(first_end);
@@ -4741,6 +4758,7 @@ mod tests {
             clean_aperture: None,
             grid_tile: None,
             tile_base: None,
+            is_enhancement_layer: false,
             composition_shift: 0,
         };
         let ns = |ticks: u32| ticks_to_ns(u64::from(ticks), TIMESCALE);

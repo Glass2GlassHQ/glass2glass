@@ -63,7 +63,10 @@ use crate::atsctime::{TimeZone, DEFAULT_TIME_ZONE};
 use crate::audioframe::{ac3_audio_stream_descriptor, eac3_audio_stream_descriptor};
 use crate::compositiondelay::SharedCompositionDelay;
 #[cfg(feature = "std")]
-use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
+use crate::dolbyvision::{
+    DolbyVisionConfig, DolbyVisionSignalling, ENHANCEMENT_LAYER_NEEDS_A_BASE,
+    PROFILE_OF_ANOTHER_CODEC,
+};
 use crate::dvbsub::{parse_page_ids, PageIds, DEFAULT_PAGE_ID, DEFAULT_SUBTITLING_TYPE};
 #[cfg(feature = "std")]
 use crate::fmp4mux::VideoGeometry;
@@ -486,11 +489,22 @@ const AC3_SETUP_DATA_LEN: usize = 10;
 #[cfg(feature = "std")]
 #[derive(Debug, Clone)]
 enum DolbyVisionPad {
-    // the codec, picture size and frame period of a video pad whose keyframe has not arrived
+    // a video pad whose keyframe has not arrived
     Undecided {
-        video: Option<(VideoCodec, VideoGeometry, u64)>,
+        video: Option<DolbyVisionVideo>,
     },
-    Known(Option<DolbyVisionConfig>),
+    Known {
+        video: DolbyVisionVideo,
+        config: Option<DolbyVisionConfig>,
+    },
+}
+
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy)]
+struct DolbyVisionVideo {
+    codec: VideoCodec,
+    geometry: VideoGeometry,
+    frame_ns: u64,
 }
 
 #[cfg(feature = "std")]
@@ -1178,9 +1192,7 @@ impl TsMux {
                 mux.set_stream_opus(i, channels);
             }
             #[cfg(feature = "std")]
-            if let DolbyVisionPad::Known(Some(config)) = &self.dolby_vision[i] {
-                mux.set_stream_dolby_vision(i, config);
-            }
+            self.describe_dolby_vision(&mut mux, i)?;
             if self.ac4[i] {
                 mux.set_stream_ac4(i);
             }
@@ -1231,7 +1243,11 @@ impl TsMux {
             (&self.dolby_vision[input], VideoGeometry::from_caps(caps))
         {
             self.dolby_vision[input] = DolbyVisionPad::Undecided {
-                video: Some((*codec, geometry, frame_period_ns(&caps.framerate()))),
+                video: Some(DolbyVisionVideo {
+                    codec: *codec,
+                    geometry,
+                    frame_ns: frame_period_ns(&caps.framerate()),
+                }),
             };
         }
         Ok(())
@@ -1239,28 +1255,89 @@ impl TsMux {
 
     // the PMT names the profile, which comes from the stream's first keyframe
     #[cfg(feature = "std")]
-    fn declare_dolby_vision(&mut self, input: usize, frame: &Frame) {
-        let DolbyVisionPad::Undecided {
-            video: Some((codec, geometry, frame_ns)),
-        } = &self.dolby_vision[input]
-        else {
-            return;
+    fn declare_dolby_vision(&mut self, input: usize, frame: &Frame) -> Result<(), G2gError> {
+        let DolbyVisionPad::Undecided { video: Some(video) } = self.dolby_vision[input] else {
+            return Ok(());
         };
         // av1parse leaves the keyframe flag unset, so the parameter sets mark the keyframe
         let Some(keyframe) = frame
             .domain
             .as_system_slice()
-            .filter(|unit| keyframe_codec_config(*codec, unit).is_some())
+            .filter(|unit| keyframe_codec_config(video.codec, unit).is_some())
         else {
-            return;
+            return Ok(());
         };
-        let config = self
-            .dolby_vision_signalling
-            .stream_config(*codec, keyframe, geometry, *frame_ns);
-        if let (Some(mux), Some(config)) = (self.mux.as_mut(), &config) {
-            mux.set_stream_dolby_vision(input, config);
+        let config = self.dolby_vision_signalling.stream_config(
+            video.codec,
+            keyframe,
+            &video.geometry,
+            video.frame_ns,
+        );
+        self.dolby_vision[input] = DolbyVisionPad::Known { video, config };
+        let Some(mut mux) = self.mux.take() else {
+            return Ok(());
+        };
+        // the enhancement layer of another input can have waited for this one
+        let described = (0..self.inputs)
+            .filter(|&other| other == input || self.is_enhancement_input(other))
+            .try_for_each(|other| self.describe_dolby_vision(&mut mux, other));
+        self.mux = Some(mux);
+        described
+    }
+
+    #[cfg(feature = "std")]
+    fn is_enhancement_input(&self, input: usize) -> bool {
+        matches!(
+            &self.dolby_vision[input],
+            DolbyVisionPad::Known { config: Some(config), .. } if config.is_enhancement_track()
+        )
+    }
+
+    #[cfg(feature = "std")]
+    fn describe_dolby_vision(&self, mux: &mut TsMuxer, input: usize) -> Result<(), G2gError> {
+        let DolbyVisionPad::Known {
+            config: Some(config),
+            ..
+        } = &self.dolby_vision[input]
+        else {
+            return Ok(());
+        };
+        if !config.is_enhancement_track() {
+            mux.set_stream_dolby_vision(input, config, None);
+            return Ok(());
         }
-        self.dolby_vision[input] = DolbyVisionPad::Known(config);
+        let others = || (0..self.inputs).filter(|&other| other != input);
+        let undecided = others().any(|other| {
+            matches!(
+                self.dolby_vision[other],
+                DolbyVisionPad::Undecided { video: Some(_) }
+            )
+        });
+        if undecided {
+            // its base layer can still be the input without a keyframe so far
+            return Ok(());
+        }
+        let mut bases = others().filter_map(|other| match self.dolby_vision[other] {
+            DolbyVisionPad::Known {
+                video,
+                config: None,
+            } if video.codec == VideoCodec::H265
+                && self.program_numbers[other] == self.program_numbers[input] =>
+            {
+                Some((other, video))
+            }
+            _ => None,
+        });
+        let (Some((base, video)), None) = (bases.next(), bases.next()) else {
+            g2g_error!(
+                Target::category(short_type_name::<Self>()),
+                "{ENHANCEMENT_LAYER_NEEDS_A_BASE}"
+            );
+            return Err(G2gError::CapsMismatch);
+        };
+        let config = config.at_level_of(&video.geometry, video.frame_ns);
+        mux.set_stream_dolby_vision(input, &config, Some(base));
+        Ok(())
     }
 
     #[cfg(feature = "sample-aes")]
@@ -1670,7 +1747,7 @@ impl MultiInputElement for TsMux {
                         }
                     }
                     #[cfg(feature = "std")]
-                    self.declare_dolby_vision(input, &frame);
+                    self.declare_dolby_vision(input, &frame)?;
                     #[cfg(feature = "sample-aes")]
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.declare_sample_aes(input, s)?;

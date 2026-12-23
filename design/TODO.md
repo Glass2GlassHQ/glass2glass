@@ -371,8 +371,9 @@ libraries installed.
 - **AC-4:** the channel count and the `dac4` of object audio, alternative
   presentations and `bitstream_version` 0 and 1, encrypted `ac-4` tracks, and the
   CMAF brands `ca4m` and `ca4s`.
-- **Dolby Vision:** dual-layer profiles 4 and 7 (an enhancement layer in its own
-  track, linked by `vdep`, or on its own MPEG-TS PID).
+- **Dolby Vision:** the `hvcE` box of a single dual-layer track, equal sample counts in
+  the fragments of a base layer and its enhancement layer track, and joining the two
+  tracks or PIDs of a dual-layer stream into one.
 - **MXF colorimetry:** read the transfer characteristic, coding equations and colour
   primaries labels of a picture descriptor into the caps in `mxfdemux`.
 - **MXF essences:** 10-bit and 4:4:4 YCbCr uncompressed pictures, pictures stored

@@ -244,7 +244,7 @@ pub fn forwardable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                     )
                 })
                 .filter(|t| unframable_aac_object_type(&t.kind).is_none())
-                .filter(|t| t.tile_base.is_none())
+                .filter(|t| t.stands_alone())
                 .map(|t| {
                     let (caps, video) = nego_caps(&t.kind);
                     let config = match &t.kind {
@@ -308,10 +308,10 @@ pub fn unsupported_sample_entries(data: &[u8]) -> Vec<alloc::string::String> {
         .iter()
         .filter_map(|track| Some((track.track_id, unframable_aac_object_type(&track.kind)?)))
         .collect();
-    let is_tile = |track_id: u32| {
+    let completes_another = |track_id: u32| {
         tracks
             .iter()
-            .any(|track| track.track_id == track_id && track.tile_base.is_some())
+            .any(|track| track.track_id == track_id && !track.stands_alone())
     };
     let Some(moov) = find_box(data, b"moov") else {
         return Vec::new();
@@ -325,7 +325,7 @@ pub fn unsupported_sample_entries(data: &[u8]) -> Vec<alloc::string::String> {
                 _ => TKHD_V1_TRACK_ID,
             };
             let track_id = be32(tkhd, track_id_offset).ok()?;
-            if forwarded.contains(&track_id) || is_tile(track_id) {
+            if forwarded.contains(&track_id) || completes_another(track_id) {
                 return None;
             }
             if let Some((_, object_type)) = unframable_aac.iter().find(|(id, _)| *id == track_id) {
@@ -980,7 +980,10 @@ impl Mp4DemuxN {
                 PortTrack::Track(_) => continue,
                 PortTrack::Matching { stream, track_id } => tracks
                     .iter()
-                    .filter(|track| track_id.is_none_or(|id| track.track_id == id))
+                    .filter(|track| match track_id {
+                        Some(id) => track.track_id == *id,
+                        None => !track.is_enhancement_layer,
+                    })
                     .find(|track| stream.matches(&track.kind)),
                 PortTrack::NthOfKind {
                     kind,
@@ -988,7 +991,7 @@ impl Mp4DemuxN {
                     stream,
                 } => tracks
                     .iter()
-                    .filter(|track| track.tile_base.is_none())
+                    .filter(|track| track.stands_alone())
                     .filter(|track| StreamType::of(&nego_caps(&track.kind).0) == *kind)
                     .nth(*index)
                     .filter(|track| stream.is_none_or(|stream| stream.matches(&track.kind))),
@@ -1021,7 +1024,7 @@ impl Mp4DemuxN {
         }
         let streams: Vec<Stream> = tracks
             .iter()
-            .filter(|t| t.tile_base.is_none())
+            .filter(|t| t.stands_alone())
             .map(|t| {
                 let ty = match t.kind {
                     TrackKind::Video { .. } | TrackKind::RawVideo { .. } => StreamType::Video,

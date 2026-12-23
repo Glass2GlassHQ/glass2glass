@@ -229,7 +229,7 @@ impl SourceLoop for Mp4Src {
                 let streams: Vec<Stream> = match &tracks {
                     Ok(tracks) => tracks
                         .iter()
-                        .filter(|t| t.tile_base.is_none())
+                        .filter(|t| t.stands_alone())
                         .map(|t| {
                             let stream_type = match &t.kind {
                                 TrackKind::Video { .. } | TrackKind::RawVideo { .. } => {

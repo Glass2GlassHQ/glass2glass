@@ -55,10 +55,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
-use g2g_core::log::short_type_name;
+use g2g_core::log::{short_type_name, Target};
 
 use g2g_core::{
-    AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
+    g2g_error, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
     ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement,
     OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec,
     RawVideoFormat, SubPictureFormat, TagList, TagNamespace, TextFormat, VideoCodec,
@@ -555,6 +555,15 @@ impl MkvMuxN {
                                 &geometry,
                                 self.frame_ns[input],
                             );
+                            let is_enhancement = self.dolby_vision[input]
+                                .is_some_and(|config| config.is_enhancement_track());
+                            if is_enhancement {
+                                g2g_error!(
+                                    Target::category(short_type_name::<Self>()),
+                                    "input {input} is a Dolby Vision enhancement layer, which Matroska has no track for"
+                                );
+                                return Err(G2gError::CapsMismatch);
+                            }
                             self.inits[input] = Some(TrackInit::Video {
                                 codec,
                                 geometry,

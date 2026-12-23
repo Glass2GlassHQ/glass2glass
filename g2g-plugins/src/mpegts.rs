@@ -389,6 +389,8 @@ pub struct ElementaryStream {
     pub ac3: bool,
     // a private (0x06) stream with the DVB AC-4_descriptor or an 'AC-4' registration
     pub ac4: bool,
+    // the PID of the H.265 base layer a Dolby Vision enhancement layer completes
+    pub dolby_vision_base_pid: Option<u16>,
     /// True for a KLV metadata stream (STANAG 4609 / MISB ST 1402): a private
     /// (0x06) stream carrying a 'KLVA' registration descriptor (asynchronous
     /// KLV), or any metadata-in-PES (0x15) stream (synchronous KLV).
@@ -918,6 +920,13 @@ impl TsDemuxer {
             .iter()
             .find(|s| s.pid == pid)
             .is_some_and(|s| s.ac3)
+    }
+
+    pub(crate) fn is_enhancement_layer(&self, pid: u16) -> bool {
+        self.streams()
+            .iter()
+            .find(|s| s.pid == pid)
+            .is_some_and(|s| s.dolby_vision_base_pid.is_some())
     }
 
     pub fn is_ac4(&self, pid: u16) -> bool {
@@ -1652,6 +1661,9 @@ impl TsDemuxer {
                 && !id3
                 && metadata_format.is_none_or(|format| format == KLVA_REGISTRATION_ID))
                 || private.is_some_and(|d| has_registration(d, &[KLVA_REGISTRATION_ID]));
+            let dolby_vision_base_pid = descriptors
+                .filter(|_| matches!(stream_type, STREAM_TYPE_PRIVATE_PES | STREAM_TYPE_H265))
+                .and_then(dolby_vision_base_pid);
             // DVB E-AC-3, incompatible Dolby Vision and every DTS form go on under the codec's own type, so a reader has one type to match
             let stream_type = if private
                 .is_some_and(|d| has_codec_descriptor(d, DESC_TAG_EAC3, EAC3_REGISTRATION_ID))
@@ -1661,6 +1673,9 @@ impl TsDemuxer {
                 STREAM_TYPE_H265
             } else if is_dts(stream_type, descriptors.unwrap_or(&[]), program_descriptors) {
                 STREAM_TYPE_DTS
+            } else if dolby_vision_base_pid.is_some() {
+                // whatever the PMT has, so an H.265 reader takes the base layer
+                STREAM_TYPE_PRIVATE_PES
             } else {
                 stream_type
             };
@@ -1670,6 +1685,7 @@ impl TsDemuxer {
                 opus,
                 ac3,
                 ac4: private.is_some_and(has_ac4_descriptor),
+                dolby_vision_base_pid,
                 klv,
                 av1: private.is_some_and(|d| {
                     has_registration(d, &[AV1_REGISTRATION_ID, AV1_REGISTRATION_ID_GSTREAMER])
@@ -2357,25 +2373,40 @@ fn has_codec_descriptor(mut desc: &[u8], dvb_tag: u8, registration: &[u8; 4]) ->
     false
 }
 
-// Dolby puts H.265 with no backward-compatible base layer in a private PES, so other decoders skip it
-fn carries_dolby_vision_hevc(mut desc: &[u8]) -> bool {
-    const HEVC_PROFILES: core::ops::RangeInclusive<u8> = 4..=8;
-    if !has_registration(desc, &[DOLBY_VISION_REGISTRATION_ID]) {
-        return false;
-    }
+fn dolby_vision_descriptor(mut desc: &[u8]) -> Option<&[u8]> {
     while let [tag, len, rest @ ..] = desc {
-        let Some((body, following)) = rest.split_at_checked(usize::from(*len)) else {
-            return false;
-        };
-        if let (DESC_TAG_DOLBY_VISION, [_, _, profile_and_level, level_and_flags, ..]) =
-            (*tag, body)
-        {
-            let base_layer_present = level_and_flags & 1 == 1;
-            return base_layer_present && HEVC_PROFILES.contains(&(profile_and_level >> 1));
+        let (body, following) = rest.split_at_checked(usize::from(*len))?;
+        if *tag == DESC_TAG_DOLBY_VISION {
+            return Some(body);
         }
         desc = following;
     }
-    false
+    None
+}
+
+const DOLBY_VISION_BASE_LAYER_FLAG: u8 = 1;
+
+// Dolby puts H.265 with no backward-compatible base layer in a private PES, so other decoders skip it
+fn carries_dolby_vision_hevc(desc: &[u8]) -> bool {
+    const HEVC_PROFILES: core::ops::RangeInclusive<u8> = 4..=8;
+    let Some([_, _, profile_and_level, level_and_flags, ..]) = dolby_vision_descriptor(desc) else {
+        return false;
+    };
+    has_registration(desc, &[DOLBY_VISION_REGISTRATION_ID])
+        && level_and_flags & DOLBY_VISION_BASE_LAYER_FLAG != 0
+        && HEVC_PROFILES.contains(&(profile_and_level >> 1))
+}
+
+fn dolby_vision_base_pid(desc: &[u8]) -> Option<u16> {
+    const DUAL_LAYER_PROFILES: [u8; 2] = [4, 7];
+    let [_, _, profile_and_level, level_and_flags, pid_high, pid_low, ..] =
+        dolby_vision_descriptor(desc)?
+    else {
+        return None;
+    };
+    let is_dual_layer = DUAL_LAYER_PROFILES.contains(&(profile_and_level >> 1));
+    let has_base_layer = level_and_flags & DOLBY_VISION_BASE_LAYER_FLAG != 0;
+    (is_dual_layer && !has_base_layer).then(|| u16::from_be_bytes([*pid_high, *pid_low]) >> 3)
 }
 
 fn has_ac4_descriptor(mut desc: &[u8]) -> bool {
@@ -3188,18 +3219,21 @@ impl TsMuxer {
         &mut self,
         index: usize,
         config: &crate::dolbyvision::DolbyVisionConfig,
+        // the stream with the base layer, for an enhancement layer in a stream of its own
+        base: Option<usize>,
     ) {
+        let base_pid = base.map(|base| self.streams[base].pid);
         let stream = &mut self.streams[index];
         let mut descriptors = Vec::new();
         if stream.stream_type == STREAM_TYPE_PRIVATE_PES {
             descriptors.extend(registration_descriptor(AV1_REGISTRATION_ID_GSTREAMER));
-        } else if !config.has_compatible_base_layer() {
+        } else if base.is_some() || !config.has_compatible_base_layer() {
             stream.stream_type = STREAM_TYPE_PRIVATE_PES;
         }
         if stream.stream_type == STREAM_TYPE_PRIVATE_PES {
             descriptors.extend(registration_descriptor(DOLBY_VISION_REGISTRATION_ID));
         }
-        let fields = config.stream_descriptor_fields();
+        let fields = config.stream_descriptor_fields(base_pid);
         descriptors.extend([DESC_TAG_DOLBY_VISION, fields.len() as u8]);
         descriptors.extend(fields);
         stream.replace_identity(&descriptors);
@@ -4507,6 +4541,7 @@ pub(crate) mod tests {
                 opus: None,
                 ac3: false,
                 ac4: false,
+                dolby_vision_base_pid: None,
                 klv: false,
                 av1: false,
                 subtitling: None,

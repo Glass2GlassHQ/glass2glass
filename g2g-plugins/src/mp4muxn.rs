@@ -76,7 +76,10 @@ use crate::cenc::{
 use crate::cenc::{sinf_box, CencDefaults, SampleEncryption};
 use crate::compositiondelay::{CompositionDelay, OpeningFrames, StreamReorder};
 use crate::dolbyvision::keyframe_colorimetry;
-use crate::dolbyvision::{DolbyVisionConfig, DolbyVisionSignalling, PROFILE_OF_ANOTHER_CODEC};
+use crate::dolbyvision::{
+    DolbyVisionConfig, DolbyVisionSignalling, ENHANCEMENT_LAYER_NEEDS_A_BASE,
+    PROFILE_OF_ANOTHER_CODEC,
+};
 use crate::flacparse::{
     native_header_from_streaminfo, parse_frame_header, parse_streaminfo, streaminfo_body,
 };
@@ -236,6 +239,31 @@ impl TrackInit {
                 .ac4_frame_time()
                 .map_or(audio.params.sample_rate, |time| time.timescale),
             TrackInit::Text(_) => TEXT_TIMESCALE,
+        }
+    }
+
+    fn dolby_vision(&self) -> Option<&DolbyVisionConfig> {
+        match self {
+            TrackInit::Video { dolby_vision, .. } => dolby_vision.as_ref(),
+            _ => None,
+        }
+    }
+
+    // an enhancement layer's level comes from its base layer, whose size arrives on another input
+    fn at_level_of(&self, base: &DolbyVisionBase) -> Self {
+        match self {
+            TrackInit::Video {
+                codec,
+                geometry,
+                param_sets,
+                dolby_vision: Some(dolby_vision),
+            } => TrackInit::Video {
+                codec: *codec,
+                geometry: *geometry,
+                param_sets: param_sets.clone(),
+                dolby_vision: Some(dolby_vision.at_level_of(&base.geometry, base.frame_ns)),
+            },
+            _ => self.clone(),
         }
     }
 
@@ -867,9 +895,9 @@ impl Mp4MuxN {
 
     /// The metadata the `moov` writes, with tags split by the shared global /
     /// per-stream merge policy into the file's own list and one list per pad slot.
-    fn moov_metadata(&self) -> MoovMetadata {
+    fn moov_metadata(&self) -> Result<MoovMetadata, G2gError> {
         let (global, per_track) = self.stream_tags.split(self.tags.tags(), &self.track_tags);
-        MoovMetadata {
+        Ok(MoovMetadata {
             global,
             per_track,
             chapters: self.chapters.clone(),
@@ -888,7 +916,8 @@ impl Mp4MuxN {
             pssh: None,
             tile_base: self.has_tiles().then(|| self.tile_base().ok()).flatten(),
             image_sequence: self.image_sequence,
-        }
+            dolby_vision_base: self.dolby_vision_base()?,
+        })
     }
 
     // CMAF (ISO/IEC 23000-19) allows WebVTT and IMSC1 text tracks, not tx3g
@@ -1319,6 +1348,48 @@ impl Mp4MuxN {
             Some(PadKind::Video { codec, .. }) => video_header_config(codec),
             Some(PadKind::Audio { format, .. }) => audio_header_config(format),
             _ => CODEC_CONFIG,
+        }
+    }
+
+    // the H.265 input an enhancement layer input completes, `None` when no input is one
+    fn dolby_vision_base(&self) -> Result<Option<DolbyVisionBase>, G2gError> {
+        let mut layers = (0..self.inputs).filter(|&input| {
+            self.inits[input]
+                .as_ref()
+                .and_then(TrackInit::dolby_vision)
+                .is_some_and(DolbyVisionConfig::is_enhancement_track)
+        });
+        let Some(enhancement_input) = layers.next() else {
+            return Ok(None);
+        };
+        let mut bases = (0..self.inputs).filter_map(|input| {
+            match (self.kinds[input], self.inits[input].as_ref()?) {
+                (
+                    Some(PadKind::Video { frame_ns, .. }),
+                    TrackInit::Video {
+                        codec: VideoCodec::H265,
+                        geometry,
+                        dolby_vision: None,
+                        ..
+                    },
+                ) => Some(DolbyVisionBase {
+                    enhancement_input,
+                    input,
+                    geometry: *geometry,
+                    frame_ns,
+                }),
+                _ => None,
+            }
+        });
+        match (layers.next(), bases.next(), bases.next()) {
+            (None, Some(base), None) => Ok(Some(base)),
+            _ => {
+                g2g_error!(
+                    Target::category(short_type_name::<Self>()),
+                    "{ENHANCEMENT_LAYER_NEEDS_A_BASE}"
+                );
+                Err(G2gError::CapsMismatch)
+            }
         }
     }
 
@@ -2031,18 +2102,18 @@ impl Mp4MuxN {
         pend.started = false;
     }
 
-    fn fragmented_header(&mut self) -> Vec<u8> {
+    fn fragmented_header(&mut self) -> Result<Vec<u8>, G2gError> {
         let mut bytes = self.file_type();
         let moov = LeadingMoov {
             offset: bytes.len() as u64,
-            metadata: self.moov_metadata(),
+            metadata: self.moov_metadata()?,
             media_starts: self.media_starts(),
         };
         bytes.extend_from_slice(&moov.build(&self.inits, |_| 0));
         // fragments follow the first moov, so the offset of any later one is not known here
         self.leading_moov = (self.sequence == 0).then_some(moov);
         self.header_written = true;
-        bytes
+        Ok(bytes)
     }
 
     fn has_only_text_tracks(&self) -> bool {
@@ -2081,7 +2152,7 @@ impl Mp4MuxN {
         let track_id = (input + 1) as u32;
         let mut bytes = Vec::new();
         if !self.header_written {
-            bytes = self.fragmented_header();
+            bytes = self.fragmented_header()?;
         }
         if opens_fragment {
             if self.cmaf {
@@ -2325,7 +2396,7 @@ impl Mp4MuxN {
             mdat_len = mdat_len.saturating_add(s.bytes.len() as u64);
         }
 
-        let metadata = self.moov_metadata();
+        let metadata = self.moov_metadata()?;
         let head_len = head.len() as u64;
         // The sample tables address the mdat by absolute file offset, so the
         // moov's contents depend on where the mdat lands. `force_co64` pins the
@@ -3200,7 +3271,7 @@ impl MultiInputElement for Mp4MuxN {
                     self.priming.note_segment_start(input, seg.start);
                     // the first cue can be minutes away, and dashsink writes no MPD without the track's moov
                     if self.fragmented && !self.header_written && self.has_only_text_tracks() {
-                        let header = self.fragmented_header();
+                        let header = self.fragmented_header()?;
                         let timing = FrameTiming {
                             pts_ns: seg.start,
                             ..FrameTiming::default()
@@ -3284,6 +3355,23 @@ pub(crate) struct MoovMetadata {
     pssh: Option<Vec<u8>>,
     tile_base: Option<usize>,
     image_sequence: bool,
+    dolby_vision_base: Option<DolbyVisionBase>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DolbyVisionBase {
+    enhancement_input: usize,
+    input: usize,
+    geometry: VideoGeometry,
+    frame_ns: u64,
+}
+
+impl MoovMetadata {
+    fn base_of_enhancement(&self, input: usize) -> Option<&DolbyVisionBase> {
+        self.dolby_vision_base
+            .as_ref()
+            .filter(|base| base.enhancement_input == input)
+    }
 }
 
 /// Build a multi-track `moov`: `mvhd` + one `trak` per track + `mvex` (one
@@ -3364,7 +3452,9 @@ pub(crate) fn av_moov(
                 Some(track_reference_box(b"tbas", &[base as u32 + 1]))
             }
             (_, Some(base)) if base == i => Some(track_reference_box(b"sabt", &tile_track_ids)),
-            _ => None,
+            _ => metadata
+                .base_of_enhancement(i)
+                .map(|base| track_reference_box(b"vdep", &[base.input as u32 + 1])),
         };
         body.extend_from_slice(&trak(
             i,
@@ -4107,6 +4197,10 @@ fn trak(
     track_reference: Option<Vec<u8>>,
 ) -> Vec<u8> {
     let track_id = index as u32 + 1;
+    let base = metadata.base_of_enhancement(index);
+    let leveled =
+        |init: &TrackInit| base.map_or_else(|| init.clone(), |base| init.at_level_of(base));
+    let init = &leveled(init);
     let tags = metadata.per_track.get(index);
     // the mdhd language and tkhd matrix take a file-wide tag too, which split_tags moved off the track
     let header_tags = &resolve_tags(&metadata.global, tags.unwrap_or(&TagList::new()));
@@ -4199,7 +4293,7 @@ fn trak(
             p.extend_from_slice(&sample_entry);
             for init in later_sample_entries {
                 p.extend_from_slice(
-                    &trak_media(init, clean_aperture, &spherical_video).sample_entry,
+                    &trak_media(&leveled(init), clean_aperture, &spherical_video).sample_entry,
                 );
             }
             full_box(b"stsd", 0, 0, &p)

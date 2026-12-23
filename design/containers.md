@@ -1143,15 +1143,28 @@ track whose `ac4_dsi_version` is not 1. The codecs string is E.13's, `ac-4.02.01
 `mp4mux` derives a single-layer Dolby Vision configuration from each H.264, H.265
 and AV1 track's first keyframe, as GPAC's NAL reframer does. An RPU is NAL type 28
 in H.264, a number only GPAC's source gives, and NAL type 62 in H.265. An AV1 RPU is
-an ITU-T T.35 metadata OBU with Dolby's country, provider and provider oriented codes. The base layer's colour description sets
-the cross-compatibility id: limited-range BT.2020 PQ is 1 (HDR10), BT.2020 HLG
-is 4, BT.709 is 2, and anything else is 0. H.265 with id 0 is profile 5, any
+an ITU-T T.35 metadata OBU with Dolby's country, provider and provider oriented
+codes. The base layer's colour description sets the cross-compatibility id:
+limited-range BT.2020 PQ is 1 (HDR10), BT.2020 HLG is 4, BT.709 is 2, and anything else is 0. H.265 with id 0 is profile 5, any
 other id profile 8, and AV1 is profile 10. H.264 with a BT.709 or no colour
 description is profile 9, whose only id is 2. The level comes from the caps size
 and whole frames per second against Dolby's pixel-rate table. Chroma siting does
 not change the id: Dolby's Profiles and Levels 1.5 lets every profile but 7 be sited
-top left and lists id 6 for profile 7 alone, so a stream GPAC calls 8.6 is 8.1. A
-keyframe with an enhancement layer (NAL type 63) gets no signalling unless the profile is set.
+top left and lists id 6 for profile 7 alone, so a stream GPAC calls 8.6 is 8.1.
+
+A keyframe that also has an enhancement layer (NAL type 63, dovi_tool's interleaving)
+is dual-layer: profile 7 with id 6 over an HDR10 base layer, profile 4 with id 2 over a
+BT.709 one. The two layers can also come on two H.265 inputs of `mp4mux` or
+`mpegtsmux`, which only `dolby-vision-profile=7.6` or `4.2` turns on, since an
+enhancement layer looks like a profile 8.1 stream. The input with RPUs is then the
+enhancement layer of the one other H.265 input. Its MP4 track is a `dvh1` entry with
+`bl_present_flag` 0 and a `vdep` reference to the base layer's plain `hvc1` track. Its
+MPEG-TS PID is a private PES with the `DOVI` registration and the base layer's PID as
+`dependency_pid`. The level is the base layer's. Dolby's ISOBMFF 2.7.1 and "Dolby Vision
+Streams Within the MPEG-2 Transport Stream Format" 1.2 define both. The demuxers leave
+an enhancement layer, in MP4 a track with both that flag and that reference, out of their stream lists, so a player shows the base layer, and
+`qtdemux track-id=` or `tsdemux stream=h265 pid=` reads it. `matroskamux` refuses one
+(`m3099_dolby_vision_dual_layer`).
 
 The record goes in a `dvcC` box for profiles up to 7, `dvvC` up to 10 and
 `dvwC` above, after the `hvcC` or `av1C`. A stream with id 0 has no compatible
