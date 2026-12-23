@@ -63,10 +63,7 @@ use crate::dxva::{
     h264_picture_parameters, h264_scaling_matrices, DxvaH264Picture, DxvaSliceShort, DxvaStruct,
 };
 use crate::dxvaav1::{av1_picture_parameters, av1_tiles};
-use crate::dxvah265::{
-    check_h265_parameter_sets, h265_picture_parameters, h265_scaling_matrices,
-    DXVA_H265_REFERENCE_FRAMES,
-};
+use crate::dxvah265::{h265_picture_parameters, h265_scaling_matrices, DXVA_H265_REFERENCE_FRAMES};
 use crate::gpu::{GpuContext, WgpuNv12Texture};
 use crate::h264dpb::{
     chroma_rectangle, h264_dpb_slots, h264_visible_picture, H264DpbState, H264Picture,
@@ -903,7 +900,6 @@ impl D3D12Codec for H265 {
         if references.0.skips(picture) {
             return Ok(D3D12Work::Skip);
         }
-        check_h265_parameter_sets(&picture.sets)?;
         let visible = h265_visible_picture(&picture.sets.sps)?;
         let slots = references.0.begin_picture(picture).ok_or(H265_DPB_FULL)?;
         let slices = annex_b_slices(&picture.slices);

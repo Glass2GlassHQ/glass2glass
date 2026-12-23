@@ -78,9 +78,21 @@ impl Decoded {
     }
 }
 
+pub(crate) fn compressed_caps(codec: VideoCodec, (width, height): (u32, u32)) -> Caps {
+    Caps::CompressedVideo {
+        codec,
+        width: Dim::Fixed(width),
+        height: Dim::Fixed(height),
+        framerate: Rate::Any,
+        colorimetry: Colorimetry::UNKNOWN,
+        pixel_aspect: PixelAspect::Any,
+        alignment: BitstreamAlignment::Unspecified,
+    }
+}
+
 pub(crate) fn configured_decoder(
     codec: VideoCodec,
-    (width, height): (u32, u32),
+    picture: (u32, u32),
     domain: MemoryDomainKind,
 ) -> VulkanVideoDec {
     let mut decoder = VulkanVideoDec::new();
@@ -93,15 +105,7 @@ pub(crate) fn configured_decoder(
         ..Default::default()
     });
     decoder
-        .configure_pipeline(&Caps::CompressedVideo {
-            codec,
-            width: Dim::Fixed(width),
-            height: Dim::Fixed(height),
-            framerate: Rate::Any,
-            colorimetry: Colorimetry::UNKNOWN,
-            pixel_aspect: PixelAspect::Any,
-            alignment: BitstreamAlignment::Unspecified,
-        })
+        .configure_pipeline(&compressed_caps(codec, picture))
         .expect("configure opens the decode device");
     decoder
 }

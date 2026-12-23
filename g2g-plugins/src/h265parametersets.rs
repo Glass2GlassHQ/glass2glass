@@ -456,6 +456,81 @@ pub fn extract_h265_parameter_sets(au: &[u8]) -> Option<H265ParameterSets> {
     table.first_complete()
 }
 
+const OUT_OF_RANGE_PARAMETER_SETS: StreamRefused =
+    StreamRefused("H.265 parameter sets have a size outside the range the specification allows");
+
+// every size and count the driver sizes its tables by
+fn check_h265_parameter_sets(sets: &H265ParameterSets) -> Result<(), StreamRefused> {
+    let H265ParameterSets { sps, pps, .. } = sets;
+    let wide = |value: u8| u32::from(value);
+    // H.265 7.4.3.2.1
+    let min_coding_block = wide(sps.log2_min_luma_coding_block_size_minus3) + 3;
+    let coding_tree_block = min_coding_block + wide(sps.log2_diff_max_min_luma_coding_block_size);
+    let min_transform_block = wide(sps.log2_min_luma_transform_block_size_minus2) + 2;
+    let max_transform_block =
+        min_transform_block + wide(sps.log2_diff_max_min_luma_transform_block_size);
+    let block_sizes_in_range = (4..=6).contains(&coding_tree_block)
+        && min_transform_block < min_coding_block
+        && max_transform_block <= coding_tree_block.min(5);
+    if !block_sizes_in_range {
+        return Err(OUT_OF_RANGE_PARAMETER_SETS);
+    }
+    let deepest_hierarchy = coding_tree_block - min_transform_block;
+    let hierarchy_in_range = wide(sps.max_transform_hierarchy_depth_inter) <= deepest_hierarchy
+        && wide(sps.max_transform_hierarchy_depth_intra) <= deepest_hierarchy;
+    let picture = (
+        sps.pic_width_in_luma_samples,
+        sps.pic_height_in_luma_samples,
+    );
+    let min_coding_block_size = 1 << min_coding_block;
+    let picture_in_range = [picture.0, picture.1].iter().all(|&size| {
+        size > 0
+            && size.is_multiple_of(min_coding_block_size)
+            && size >> min_coding_block <= u32::from(u16::MAX)
+    });
+    let min_pcm_block = wide(sps.log2_min_pcm_luma_coding_block_size_minus3) + 3;
+    let max_pcm_block = min_pcm_block + wide(sps.log2_diff_max_min_pcm_luma_coding_block_size);
+    let pcm_in_range = sps.pcm_enabled_flag == 0
+        || (min_pcm_block >= min_coding_block.min(5) && max_pcm_block <= coding_tree_block.min(5));
+
+    // H.265 7.4.3.3.1
+    let picture_in_ctbs = (
+        picture.0.div_ceil(1 << coding_tree_block),
+        picture.1.div_ceil(1 << coding_tree_block),
+    );
+    let tiles_fit = |last: u8, sizes_minus1: &[u16], ctbs: u32| {
+        let explicit: u32 = sizes_minus1[..usize::from(last)]
+            .iter()
+            .map(|&size| u32::from(size) + 1)
+            .sum();
+        wide(last) < ctbs && (pps.uniform_spacing_flag == 1 || explicit < ctbs)
+    };
+    let tiles_in_range = pps.tiles_enabled_flag == 0
+        || (tiles_fit(
+            pps.num_tile_columns_minus1,
+            &pps.column_width_minus1,
+            picture_in_ctbs.0,
+        ) && tiles_fit(
+            pps.num_tile_rows_minus1,
+            &pps.row_height_minus1,
+            picture_in_ctbs.1,
+        ));
+    let quantization_in_range = (-(26 + 6 * i32::from(sps.bit_depth_luma_minus8))..=25)
+        .contains(&i32::from(pps.init_qp_minus26))
+        && pps.diff_cu_qp_delta_depth <= sps.log2_diff_max_min_luma_coding_block_size
+        && [pps.pps_cb_qp_offset, pps.pps_cr_qp_offset]
+            .iter()
+            .all(|offset| (-12..=12).contains(offset));
+    let merge_level_in_range = wide(pps.log2_parallel_merge_level_minus2) + 2 <= coding_tree_block;
+    let in_range = hierarchy_in_range
+        && picture_in_range
+        && pcm_in_range
+        && tiles_in_range
+        && quantization_in_range
+        && merge_level_in_range;
+    in_range.then_some(()).ok_or(OUT_OF_RANGE_PARAMETER_SETS)
+}
+
 /// The newest VPS, SPS and PPS of each id an H.265 stream has sent.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct H265ParameterSetTable {
@@ -538,11 +613,13 @@ impl H265ParameterSetTable {
             .vps
             .get(&sps.sps_video_parameter_set_id)
             .ok_or(MISSING_H265_PARAMETER_SET)?;
-        Ok(H265ParameterSets {
+        let sets = H265ParameterSets {
             vps: vps.clone(),
             sps: sps.clone(),
             pps: pps.clone(),
-        })
+        };
+        check_h265_parameter_sets(&sets)?;
+        Ok(sets)
     }
 
     // the lowest-id PPS whose SPS and VPS are both present
@@ -766,6 +843,7 @@ mod tests {
     use super::*;
 
     const H265_CLIP: &[u8] = include_bytes!("../tests/fixtures/h265_640x480.h265");
+    const SLICES: &[u8] = include_bytes!("../tests/fixtures/h265_320x180_slices.hevc");
 
     #[test]
     fn parses_h265_vps_sps_pps_from_real_clip() {
@@ -863,5 +941,36 @@ mod tests {
             parse_h265_vps(&rbsp[..4]).is_err(),
             "truncated VPS rejected"
         );
+    }
+
+    #[test]
+    fn sizes_a_driver_would_index_by_are_refused_out_of_range() {
+        let sets = extract_h265_parameter_sets(SLICES).expect("parameter sets");
+        assert_eq!(check_h265_parameter_sets(&sets), Ok(()));
+        let breaks: [fn(&mut H265ParameterSets); 7] = [
+            |sets| sets.sps.log2_min_luma_coding_block_size_minus3 = 44,
+            |sets| sets.sps.log2_diff_max_min_luma_transform_block_size = 200,
+            |sets| sets.sps.max_transform_hierarchy_depth_inter = 9,
+            |sets| sets.sps.pic_width_in_luma_samples = 321,
+            |sets| {
+                sets.pps.tiles_enabled_flag = 1;
+                sets.pps.num_tile_columns_minus1 = 19;
+            },
+            |sets| {
+                sets.pps.tiles_enabled_flag = 1;
+                sets.pps.uniform_spacing_flag = 0;
+                sets.pps.num_tile_columns_minus1 = 1;
+                sets.pps.column_width_minus1[0] = 4000;
+            },
+            |sets| sets.pps.diff_cu_qp_delta_depth = 7,
+        ];
+        for (index, damage) in breaks.iter().enumerate() {
+            let mut damaged = sets.clone();
+            damage(&mut damaged);
+            assert!(
+                check_h265_parameter_sets(&damaged).is_err(),
+                "case {index} passed"
+            );
+        }
     }
 }
