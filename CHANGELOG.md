@@ -6,6 +6,22 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3227: `avmux_au` and `wavenc` refuse new caps after the header.
+- M3211: `avimux` with one input and `aiffmux` refuse new caps after the first frame.
+- M3210: `speed` keeps its timestamps when a segment only lowers its start.
+- M3209: audio parsers, caption extractors and `ffmpegdec` send what they hold ahead of a gap.
+- M3208: `mpegaudioparse` drops the Xing header frame after a flush.
+- M3207: still and raw parsers restart their timestamps after a seek, a loop or a restart.
+- M3206: `mpegaudiodec` plays on after new channels or a new rate.
+- M3205: `flvmux` timestamps count from the first frame written.
+- M3204: `matroskamux` and `mpegtsmux` count each input from its segment start.
+- M3202: `deinterlace` and `videorate` send their held picture before new caps.
+- M3201: `audioresample`, `audioreverse` and the FIR filters end a stream before new caps or a new segment.
+- M3200: audio encoders end a stream before new caps or a new segment, and run on when a segment only lowers its start.
+- M3195: `ac4parse` reads a frame's table of contents once.
+- M3183: `audiomixer`, `interleave` and `livesync sync=true` make an input that runs ahead wait instead of queueing it without a limit.
+- M3182: the runner has an element send held data before new caps or a new segment.
+- M3146: `cea608mux` takes `cc3` without `cc1`.
 - M3196: `fallbacksrc`, `playbin`, `uriplaylistbin` and `uritranscodebin` play an HLS media playlist or an MPD that has one stream.
 - M3194: `flvmux` and `mpegpsmux` count each input from its segment start.
 - M3193: H.264, H.265 and H.266 frames from RTP get decode times, so B-frames keep their times in `mp4mux`.
