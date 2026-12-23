@@ -114,9 +114,6 @@ pub mod audiomixmatrix;
 pub mod audiopanorama;
 pub mod audiorate;
 pub mod audioresample;
-// Radix-2 FFT shared by the FIR overlap-save path and `spectrum`.
-mod fft;
-// Front-read queue shared by the elements that cut fixed-size blocks from a stream.
 #[cfg(any(
     all(
         any(target_os = "linux", target_os = "macos", windows),
@@ -139,6 +136,9 @@ mod fft;
     all(target_arch = "wasm32", feature = "web-codecs"),
 ))]
 mod decoderinputs;
+// Radix-2 FFT shared by the FIR overlap-save path and `spectrum`.
+mod fft;
+// Front-read queue shared by the elements that cut fixed-size blocks from a stream.
 mod fifobuffer;
 // Input metadata a decoder or a re-framing parser carries to the unit it emits.
 #[cfg(any(
