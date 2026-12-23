@@ -689,9 +689,13 @@ fn a_host_registers_its_own_pipeline_in_process() {
     assert_eq!(qos["jitter_ns"], -7);
     assert_eq!(qos["processed"], 12);
     assert_eq!(qos["dropped"], 1);
-    let buffering = find("buffering");
-    assert_eq!(buffering["percent"], 42);
-    assert_eq!(buffering["element"], "base");
+    // the graph runner posts buffering of its own as a link fills
+    assert!(
+        events.iter().any(|event| event["kind"] == "buffering"
+            && event["percent"] == 42
+            && event["element"] == "base"),
+        "{tail}"
+    );
     assert_eq!(
         find("negotiation-failed")["text"],
         format!("{:?}", NegotiationFailure::Degenerate)
