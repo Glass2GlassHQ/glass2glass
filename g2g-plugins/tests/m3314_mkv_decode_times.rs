@@ -22,8 +22,11 @@ use separate_audio::presented_frames;
 
 // ffmpeg -f lavfi -i testsrc2=size=64x48:rate=25:duration=1 -c:v mpeg4 -bf 2 -g 12 -q:v 20
 const MPEG4: &str = "mpeg4_64x48_25fps_bframes.mkv";
+// ffmpeg -f lavfi -i "testsrc2=size=64x48:rate=50:duration=1,select=not(mod(n\,2))+not(mod(n\,7))" -fps_mode passthrough
+// -enc_time_base 1/1000 -c:v libx264 -crf 40 -bf 3 -x264-params b-pyramid=normal:b-adapt=0
+const VARIABLE_RATE: &str = "h264_64x48_variable_rate_bframes.mkv";
 
-const FRAME_PERIOD_MS: [(&str, u64); 1] = [(MPEG4, 40)];
+const FRAME_PERIOD_MS: [(&str, u64); 2] = [(MPEG4, 40), (VARIABLE_RATE, 20)];
 
 fn demuxed(name: &str) -> Vec<MkvFrame> {
     let mut demuxer = MatroskaDemuxer::new();

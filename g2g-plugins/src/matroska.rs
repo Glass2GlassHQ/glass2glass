@@ -44,7 +44,7 @@ use g2g_core::{
 };
 
 use crate::av2obu::{is_sync_unit, parse_decoder_config_record, PacketDemuxer, TimedUnit};
-use crate::decodetimestamper::DecodeTimestamper;
+use crate::decodetimestamper::{DecodeTimestamper, DelayedDecodeTimes};
 use crate::dvbsub::{page_id_blob, parse_page_ids, segment_span, PageIds, DEFAULT_SUBTITLING_TYPE};
 use crate::fifobuffer::FifoBuffer;
 use crate::subparse::ASS_SCRIPT_HEADER;
@@ -1056,7 +1056,7 @@ pub struct MatroskaDemuxer {
     /// so the demuxer can prefetch an end-of-file `Cues` before reaching it.
     /// `None` until a `SeekHead` indexing `Cues` is parsed.
     cues_index_pos: Option<u64>,
-    decode_timestampers: Vec<(u64, DecodeTimestamper<MkvFrame>)>,
+    decode_timestampers: Vec<(u64, DecodeTimestamper<MkvFrame>, DelayedDecodeTimes)>,
     av2_packets: Vec<(u64, PacketDemuxer)>,
     // every track's pts moves later by this, so a derived dts is never below 0
     reorder_shift_ns: u64,
@@ -1179,8 +1179,9 @@ impl MatroskaDemuxer {
         self.open_cluster_ts = None;
         self.resyncing = false;
         self.completed.clear();
-        for (_, timestamper) in &mut self.decode_timestampers {
+        for (_, timestamper, decode_times) in &mut self.decode_timestampers {
             timestamper.clear();
+            decode_times.clear();
         }
         for (_, packets) in &mut self.av2_packets {
             packets.clear();
@@ -1316,9 +1317,9 @@ impl MatroskaDemuxer {
 
     // releases the frames held for their decode time, at the end of the stream
     pub fn finish(&mut self) {
-        for (_, timestamper) in &mut self.decode_timestampers {
-            for (dts_ns, mut frame) in timestamper.drain() {
-                frame.dts_ns = Some(dts_ns);
+        for (_, timestamper, decode_times) in &mut self.decode_timestampers {
+            for (shown_ns, mut frame) in timestamper.drain() {
+                frame.dts_ns = Some(decode_times.next(shown_ns));
                 self.completed.push(frame);
             }
         }
@@ -1342,16 +1343,16 @@ impl MatroskaDemuxer {
         }
         let pts_ns = frame.pts_ns;
         frame.pts_ns = pts_ns.saturating_add(self.reorder_shift_ns);
-        let Some((_, timestamper)) = self
+        let Some((_, timestamper, decode_times)) = self
             .decode_timestampers
             .iter_mut()
-            .find(|(track, _)| *track == frame.track)
+            .find(|(track, ..)| *track == frame.track)
         else {
             self.completed.push(frame);
             return;
         };
-        if let Some((dts_ns, mut frame)) = timestamper.push(pts_ns, frame) {
-            frame.dts_ns = Some(dts_ns);
+        if let Some((shown_ns, mut frame)) = timestamper.push(pts_ns, frame) {
+            frame.dts_ns = Some(decode_times.next(shown_ns));
             self.completed.push(frame);
         }
     }
@@ -1516,16 +1517,17 @@ impl MatroskaDemuxer {
                                 reorder_depth(parsed.track.codec, &parsed.codec_private)
                                     .filter(|_| parsed.track.default_duration_ns > 0)
                             {
+                                let decode_times = DelayedDecodeTimes::new(
+                                    reorder_depth,
+                                    parsed.track.default_duration_ns,
+                                );
+                                self.reorder_shift_ns =
+                                    self.reorder_shift_ns.max(decode_times.delay_ns());
                                 self.decode_timestampers.push((
                                     parsed.track.number,
                                     DecodeTimestamper::new(reorder_depth),
+                                    decode_times,
                                 ));
-                                self.reorder_shift_ns = self.reorder_shift_ns.max(
-                                    parsed
-                                        .track
-                                        .default_duration_ns
-                                        .saturating_mul(reorder_depth as u64),
-                                );
                             }
                             if parsed.track.codec == MkvCodec::Av2 {
                                 // libavm writes a record of its own here and the sequence header in the blocks
