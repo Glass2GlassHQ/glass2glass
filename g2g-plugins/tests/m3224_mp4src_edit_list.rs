@@ -5,7 +5,6 @@
 #![cfg(feature = "std")]
 
 #[path = "common/collect_sink.rs"]
-#[allow(dead_code)] // the helpers for byte streams are not used here
 mod collect_sink;
 #[path = "common/demux_ports.rs"]
 mod demux_ports;
