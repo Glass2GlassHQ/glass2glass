@@ -84,7 +84,7 @@ fn spa_position(p: ChannelPosition) -> Option<u32> {
 }
 
 /// The SPA position array for our interleave order, so PipeWire routes a
-/// > 2-channel stream by speaker instead of treating it as unpositioned. `None`
+/// stream of three and more channels by speaker instead of treating it as unpositioned. `None`
 /// when an undeclared layout has more than 8 channels, or when a position has no
 /// SPA channel id.
 fn spa_positions(channels: u32, declared: ChannelLayout) -> Option<[u32; MAX_CHANNELS]> {

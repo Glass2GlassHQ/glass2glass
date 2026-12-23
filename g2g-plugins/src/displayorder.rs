@@ -66,7 +66,6 @@ impl FieldParity {
 
 // copies each row of `field` over the row of the other field beside it
 #[cfg(any(
-    test,
     feature = "vulkan-video",
     all(target_os = "windows", feature = "d3d12-decode")
 ))]
