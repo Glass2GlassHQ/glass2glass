@@ -13,10 +13,11 @@ use alloc::vec::Vec;
 use g2g_core::log::{short_type_name, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
-    g2g_error, g2g_warn, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ColorRange,
-    Colorimetry, ConfigureOutcome, Dim, ElementMetadata, Frame, FrameTiming, G2gError,
-    MultiInputElement, OutputSink, PipelineClock, PipelinePacket, PixelAspect, ProResVariant,
-    PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec,
+    g2g_error, g2g_warn, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ColorPrimaries,
+    ColorRange, Colorimetry, ConfigureOutcome, Dim, ElementMetadata, Frame, FrameTiming, G2gError,
+    MatrixCoefficients, MultiInputElement, OutputSink, PipelineClock, PipelinePacket, PixelAspect,
+    ProResVariant, PropError, PropKind, PropValue, PropertySpec, Rate, TransferCharacteristics,
+    VideoCodec,
 };
 
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
@@ -28,7 +29,7 @@ use crate::jpeg2000::{
 };
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::matroska::{has_prores_frame_header, prores_frame_with_header, PRORES_FRAME_HEADER_LEN};
-use crate::mpeg2video::{parse_sequence_header, sequence_profile};
+use crate::mpeg2video::{parse_sequence_header, sequence_colorimetry, sequence_profile};
 use crate::mux::{push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because};
 use crate::mxf::{Rational, PRORES_CODING};
 use crate::mxfd10::{D10Format, D10_SOUND_RATE_HZ, MAX_D10_SOUND_CHANNELS};
@@ -591,6 +592,7 @@ fn with_sequence_header(format: PictureFormat, unit: &[u8]) -> PictureFormat {
                 PixelAspect::Any => sequence.pixel_aspect,
                 known => known,
             },
+            colorimetry: known_colorimetry(format.colorimetry, sequence_colorimetry(unit)),
             ..format
         },
         _ => format,
@@ -636,10 +638,13 @@ fn d10_picture(format: PictureFormat, d10: D10Format) -> Result<PictureEssence, 
             version: 0x01,
             coding: [compression, profile, d10_family, d10.number],
         },
+        colorimetry: Colorimetry {
+            range: ColorRange::Limited,
+            ..format.colorimetry
+        },
         components: PictureComponents::LumaAndChroma {
             depth: 8,
             subsampling: ChromaSubsampling::of_chroma_format(2),
-            range: ColorRange::Limited,
         },
         scan: PictureScan::FieldsFrom(1),
         coding: PictureCoding::D10(d10),
@@ -655,20 +660,18 @@ fn aspect_ratio(format: PictureFormat) -> Result<(u32, u32), &'static str> {
 fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence, &'static str> {
     let PictureFormat { width, height, .. } = format;
     let aspect_ratio = aspect_ratio(format)?;
-    let range = format.colorimetry.range;
     let CodedPicture {
         coding_label,
+        colorimetry,
         components,
         scan,
         coding,
     } = match format.codec {
-        VideoCodec::Mpeg2 => {
-            mpeg2_picture(unit, range).ok_or("it has no MPEG video sequence header")?
-        }
+        VideoCodec::Mpeg2 => mpeg2_picture(unit).ok_or("it has no MPEG video sequence header")?,
         VideoCodec::Jpeg2000 => jpeg2000_picture(unit, format.colorimetry)?,
-        VideoCodec::ProRes { variant } => prores_picture(unit, variant, range)?,
-        VideoCodec::DnxHd => vc3_picture(unit, range)?,
-        _ => avc_picture(unit, range).ok_or("it has no SPS")?,
+        VideoCodec::ProRes { variant } => prores_picture(unit, variant)?,
+        VideoCodec::DnxHd => vc3_picture(unit)?,
+        _ => avc_picture(unit).ok_or("it has no SPS")?,
     };
     // smpte st 2019-1 table c.1: every high definition raster is shown 16:9
     let aspect_ratio = match coding {
@@ -682,6 +685,7 @@ fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence,
         height,
         aspect_ratio,
         coding_label,
+        colorimetry: known_colorimetry(format.colorimetry, colorimetry),
         components,
         scan,
         coding,
@@ -691,9 +695,17 @@ fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence,
 // what the first coded picture says about its stream
 struct CodedPicture {
     coding_label: CodingLabel,
+    colorimetry: Colorimetry,
     components: PictureComponents,
     scan: PictureScan,
     coding: PictureCoding,
+}
+
+fn known_colorimetry(of_caps: Colorimetry, of_picture: Colorimetry) -> Colorimetry {
+    match of_caps {
+        Colorimetry::UNKNOWN => of_picture,
+        known => known,
+    }
 }
 
 fn interlaced_unless(progressive: bool) -> PictureScan {
@@ -703,7 +715,7 @@ fn interlaced_unless(progressive: bool) -> PictureScan {
     }
 }
 
-fn mpeg2_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
+fn mpeg2_picture(unit: &[u8]) -> Option<CodedPicture> {
     let header = parse_sequence_header(unit)?;
     let profile = sequence_profile(unit);
     let profile_and_level = profile.as_ref().map_or(0, |found| found.profile_and_level);
@@ -712,19 +724,19 @@ fn mpeg2_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
             version: 0x03,
             coding: mpeg2_coding(profile_and_level),
         },
+        colorimetry: Colorimetry::UNKNOWN,
         components: PictureComponents::LumaAndChroma {
             depth: 8,
             subsampling: ChromaSubsampling::of_chroma_format(
                 profile.map_or(1, |found| found.chroma_format),
             ),
-            range,
         },
         scan: interlaced_unless(header.progressive),
         coding: PictureCoding::Mpeg2,
     })
 }
 
-fn avc_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
+fn avc_picture(unit: &[u8]) -> Option<CodedPicture> {
     let sps = nal_units_any(unit).find(|nal| h264_nal_type(nal) == Some(H264_NAL_SPS))?;
     let rbsp = strip_emulation_prevention(sps.get(1..)?);
     let (head, _) = parse_h264_sps_head(&rbsp)?;
@@ -733,10 +745,10 @@ fn avc_picture(unit: &[u8], range: ColorRange) -> Option<CodedPicture> {
             version: 0x0a,
             coding: avc_coding(head.profile_idc),
         },
+        colorimetry: Colorimetry::UNKNOWN,
         components: PictureComponents::LumaAndChroma {
             depth: head.bit_depth_luma_minus8 + 8,
             subsampling: ChromaSubsampling::of_chroma_format(head.chroma_format_idc),
-            range,
         },
         scan: interlaced_unless(head.poc.frame_mbs_only_flag),
         coding: PictureCoding::Avc(AvcProfile {
@@ -754,10 +766,7 @@ fn jpeg2000_picture(image: &[u8], colorimetry: Colorimetry) -> Result<CodedPictu
     }
     let codestream = codestream_of(image).ok_or(NO_CODESTREAM)?;
     let size = ImageSize::of_codestream(codestream).ok_or(NO_CODESTREAM)?;
-    let colorimetry = match colorimetry {
-        Colorimetry::UNKNOWN => header.colorimetry,
-        colorimetry => colorimetry,
-    };
+    let colorimetry = known_colorimetry(colorimetry, header.colorimetry);
     let depth = size.components.iter().map(|c| c.precision).max();
     let depth = depth.ok_or(NO_CODESTREAM)?;
     // smpte st 377-1 annex g: X', Y' and Z' of digital cinema
@@ -781,12 +790,12 @@ fn jpeg2000_picture(image: &[u8], colorimetry: Colorimetry) -> Result<CodedPictu
                     horizontal: 1 << across,
                     vertical: 1 << down,
                 },
-                range: colorimetry.range,
             }
         }
     };
     Ok(CodedPicture {
         coding_label: jpeg2000_coding(size.capabilities),
+        colorimetry,
         components,
         // a codestream says nothing about fields
         scan: PictureScan::Progressive,
@@ -810,19 +819,19 @@ fn jpeg2000_coding(capabilities: u16) -> CodingLabel {
 }
 
 // smpte rdd 36: what a ProRes frame header says, smpte rdd 44: how an MXF file states it
-fn prores_picture(
-    frame: &[u8],
-    variant: ProResVariant,
-    range: ColorRange,
-) -> Result<CodedPicture, &'static str> {
+fn prores_picture(frame: &[u8], variant: ProResVariant) -> Result<CodedPicture, &'static str> {
     const FRAME_FLAGS_AT: usize = 12;
+    const COLOR_AT: usize = 14;
     const CHROMA_422: u8 = 2;
     const CHROMA_444: u8 = 3;
     let header = match has_prores_frame_header(frame) {
         true => &frame[PRORES_FRAME_HEADER_LEN..],
         false => frame,
     };
-    let flags = header.get(FRAME_FLAGS_AT).ok_or("its frame is cut")?;
+    const CUT: &str = "its frame is cut";
+    let flags = header.get(FRAME_FLAGS_AT).ok_or(CUT)?;
+    let color = header.get(COLOR_AT..).and_then(|color| color.first_chunk());
+    let &[primaries, transfer, matrix] = color.ok_or(CUT)?;
     let (depth, chroma_format) = match flags >> 6 {
         CHROMA_422 => (10, CHROMA_422),
         CHROMA_444 => (12, CHROMA_444),
@@ -844,10 +853,15 @@ fn prores_picture(
             version: 0x0d,
             coding: [compression, family, label, 0x00],
         },
+        colorimetry: Colorimetry {
+            range: ColorRange::Unknown,
+            primaries: ColorPrimaries::from_cicp(primaries),
+            transfer: TransferCharacteristics::from_cicp(transfer),
+            matrix: MatrixCoefficients::from_cicp(matrix),
+        },
         components: PictureComponents::LumaAndChroma {
             depth,
             subsampling: ChromaSubsampling::of_chroma_format(chroma_format.into()),
-            range,
         },
         scan,
         coding: PictureCoding::ProRes,
@@ -855,7 +869,7 @@ fn prores_picture(
 }
 
 // smpte st 2019-1 7.2: a VC-3 frame header, smpte st 2019-4: how an MXF file states it
-fn vc3_picture(frame: &[u8], range: ColorRange) -> Result<CodedPicture, &'static str> {
+fn vc3_picture(frame: &[u8]) -> Result<CodedPicture, &'static str> {
     const VERSION_AT: usize = 0x04;
     const ALPHA_AT: usize = 0x07;
     const DEPTH_AT: usize = 0x21;
@@ -891,6 +905,11 @@ fn vc3_picture(frame: &[u8], range: ColorRange) -> Result<CodedPicture, &'static
         2 => return Err("a 4:4:4 VC-3 frame can be RGB or YCbCr"),
         _ => return Err("its VC-3 frame header has no chroma format"),
     };
+    let colorimetry = match header[COLOR_AT] >> 1 & 0b11 {
+        0 => Colorimetry::BT709,
+        1 => Colorimetry::BT2020,
+        _ => Colorimetry::UNKNOWN,
+    };
     Ok(CodedPicture {
         coding_label: CodingLabel {
             // the labels register added these to the ones of its version 10 later
@@ -900,10 +919,10 @@ fn vc3_picture(frame: &[u8], range: ColorRange) -> Result<CodedPicture, &'static
             },
             coding: [0x71, (compression_id - VARIANT_ZERO_ID) as u8, 0x00, 0x00],
         },
+        colorimetry,
         components: PictureComponents::LumaAndChroma {
             depth,
             subsampling: ChromaSubsampling::of_chroma_format(chroma_format),
-            range,
         },
         scan: interlaced_unless(header[SCAN_AT] & INTERLACED == 0),
         coding: PictureCoding::Vc3 {

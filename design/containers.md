@@ -2538,6 +2538,11 @@ with alpha are refused, and so is 4:4:4: SMPTE ST 2019-1 sets a header bit for R
 ffmpeg sets the same bit for YCbCr. High definition rasters are always
 described as 16:9, which is how SMPTE ST 2019-1 defines them.
 
+The picture descriptor has the SMPTE labels of the caps' transfer, matrix and
+primaries, each left out when it is unknown. With no colorimetry in the caps they come from the
+first JP2, MPEG-2, ProRes or VC-3 header. BT.601 and BT.709 have one transfer label, because
+they have one curve.
+
 An interlaced stream (`progressive_sequence` or `frame_mbs_only_flag` at 0) is
 described as separate fields with field heights.
 

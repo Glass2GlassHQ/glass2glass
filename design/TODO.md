@@ -365,7 +365,7 @@ libraries installed.
   substreams 1 to 3, which needs their `bsmod`, the event tables
   (EIT, ETT), and a rating table (RRT).
 - **`mxfmux`:** VC-3 pictures in 4:4:4 or with alpha, a time stamp in the D-10 system item,
-  VANC, OP-Atom, the picture's colorimetry labels, start timecode from the
+  VANC, OP-Atom, start timecode from the
   frames, one edit unit for the two fields of an H.264 field picture pair, and
   the AVC-Intra picture coding labels.
 - **AC-4:** a parser that types an `.ac4` file and reads channels, rate and frame
@@ -374,6 +374,8 @@ libraries installed.
   track, linked by `vdep`, or on its own MPEG-TS PID), H.264 profile 9
   (`dva1` / `dvav`), compatibility id 6 from the VUI chroma siting, and the
   CMAF Dolby Vision brands (`dv58`, `chd1`, `clg1`).
+- **MXF colorimetry:** read the transfer characteristic, coding equations and colour
+  primaries labels of a picture descriptor into the caps in `mxfdemux`.
 - **MXF essences:** 10-bit and 4:4:4 YCbCr uncompressed pictures, pictures stored
   as separate fields, and Avid's uncompressed RGBA OP-Atom in `mxfdemux`.
 

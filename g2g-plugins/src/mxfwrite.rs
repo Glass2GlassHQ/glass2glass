@@ -5,7 +5,10 @@
 use alloc::vec::Vec;
 
 use g2g_core::caps::{framerate_q16_from_fraction, framerate_q16_to_fraction};
-use g2g_core::{AudioFormat, ColorRange, G2gError};
+use g2g_core::{
+    AudioFormat, ColorPrimaries, ColorRange, Colorimetry, G2gError, MatrixCoefficients,
+    TransferCharacteristics,
+};
 
 use crate::klv::push_ber_length;
 use crate::mxf::*;
@@ -40,8 +43,11 @@ const SAMPLED_WIDTH_TAG: u16 = 0x3205;
 const DISPLAY_Y_OFFSET_TAG: u16 = 0x320b;
 const VIDEO_LINE_MAP_TAG: u16 = 0x320d;
 const ASPECT_RATIO_TAG: u16 = 0x320e;
+const TRANSFER_CHARACTERISTIC_TAG: u16 = 0x3210;
 const FIELD_DOMINANCE_TAG: u16 = 0x3212;
 const SIGNAL_STANDARD_TAG: u16 = 0x3215;
+const COLOR_PRIMARIES_TAG: u16 = 0x3219;
+const CODING_EQUATIONS_TAG: u16 = 0x321a;
 const BLACK_LEVEL_TAG: u16 = 0x3304;
 const WHITE_LEVEL_TAG: u16 = 0x3305;
 const CHROMA_LEVELS_TAG: u16 = 0x3306;
@@ -81,7 +87,7 @@ const JPEG2000_COMPONENT_COUNT_TAG: u16 = 0x840a;
 const JPEG2000_COMPONENTS_TAG: u16 = 0x840b;
 
 // the registry version and designator that end each local tag's label
-const PRIMER_ENTRIES: [(u16, u8, u64); 91] = [
+const PRIMER_ENTRIES: [(u16, u8, u64); 94] = [
     (DATA_DEFINITION_TAG, 0x02, 0x0407_0100_0000_0000),
     (COMPONENT_DURATION_TAG, 0x02, 0x0702_0201_0103_0000),
     (STRUCTURAL_COMPONENTS_TAG, 0x02, 0x0601_0104_0609_0000),
@@ -105,6 +111,9 @@ const PRIMER_ENTRIES: [(u16, u8, u64); 91] = [
     (DISPLAY_HEIGHT_TAG, 0x01, 0x0401_0501_0b00_0000),
     (DISPLAY_WIDTH_TAG, 0x01, 0x0401_0501_0c00_0000),
     (DISPLAY_Y_OFFSET_TAG, 0x01, 0x0401_0501_0e00_0000),
+    (TRANSFER_CHARACTERISTIC_TAG, 0x02, 0x0401_0201_0101_0200),
+    (CODING_EQUATIONS_TAG, 0x02, 0x0401_0201_0103_0100),
+    (COLOR_PRIMARIES_TAG, 0x09, 0x0401_0201_0106_0100),
     (SIGNAL_STANDARD_TAG, 0x05, 0x0405_0113_0000_0000),
     (FRAME_LAYOUT_TAG, 0x01, 0x0401_0301_0400_0000),
     (VIDEO_LINE_MAP_TAG, 0x02, 0x0401_0302_0500_0000),
@@ -208,6 +217,7 @@ pub(crate) struct PictureEssence {
     pub(crate) height: u32,
     pub(crate) aspect_ratio: (u32, u32),
     pub(crate) coding_label: CodingLabel,
+    pub(crate) colorimetry: Colorimetry,
     pub(crate) components: PictureComponents,
     pub(crate) scan: PictureScan,
     pub(crate) coding: PictureCoding,
@@ -225,7 +235,6 @@ pub(crate) enum PictureComponents {
     LumaAndChroma {
         depth: u32,
         subsampling: ChromaSubsampling,
-        range: ColorRange,
     },
     // each component's letter then its bit depth
     PixelLayout(Vec<u8>),
@@ -1024,16 +1033,12 @@ impl MxfWriter {
             )
             .item(PICTURE_CODING_TAG, &coding);
         descriptor = match &picture.components {
-            PictureComponents::LumaAndChroma {
-                depth,
-                subsampling,
-                range,
-            } => {
+            PictureComponents::LumaAndChroma { depth, subsampling } => {
                 descriptor = descriptor
                     .u32(COMPONENT_DEPTH_TAG, *depth)
                     .u32(HORIZONTAL_SUBSAMPLING_TAG, subsampling.horizontal)
                     .u32(VERTICAL_SUBSAMPLING_TAG, subsampling.vertical);
-                match reference_levels(*range, *depth) {
+                match reference_levels(picture.colorimetry.range, *depth) {
                     Some([black, white, chroma]) => descriptor
                         .u32(BLACK_LEVEL_TAG, black)
                         .u32(WHITE_LEVEL_TAG, white)
@@ -1048,6 +1053,11 @@ impl MxfWriter {
                 descriptor.item(PIXEL_LAYOUT_TAG, &layout)
             }
         };
+        for (tag, label) in color_labels(picture.colorimetry) {
+            if let Some(label) = label {
+                descriptor = descriptor.item(tag, &label);
+            }
+        }
         if self.d10().is_some() {
             const STANDARD_DEFINITION: u8 = 1;
             descriptor = descriptor
@@ -1426,6 +1436,47 @@ fn d10_container(format: D10Format) -> Label {
 
 fn multiple_wrappings() -> Label {
     container_label(0x03, MULTIPLE_WRAPPINGS_MAPPING, 0x01, 0x00)
+}
+
+// the smpte labels register's names for each colour, with the register version that added them
+fn color_labels(colorimetry: Colorimetry) -> [(u16, Option<Label>); 3] {
+    let label = |version: u8, kind: u8, value: u8| {
+        Some([
+            0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, version, 0x04, 0x01, 0x01, 0x01, kind, value,
+            0x00, 0x00,
+        ])
+    };
+    let transfer = |version, value| label(version, 0x01, value);
+    let equations = |version, value| label(version, 0x02, value);
+    let primaries = |version, value| label(version, 0x03, value);
+    let transfer = match colorimetry.transfer {
+        // BT.601 and BT.709 have one curve
+        TransferCharacteristics::Bt601 | TransferCharacteristics::Bt709 => transfer(0x01, 0x02),
+        TransferCharacteristics::Srgb => transfer(0x0d, 0x0d),
+        TransferCharacteristics::Bt2020 => transfer(0x0e, 0x09),
+        TransferCharacteristics::Pq => transfer(0x0d, 0x0a),
+        TransferCharacteristics::Hlg => transfer(0x0d, 0x0b),
+        _ => None,
+    };
+    let equations = match colorimetry.matrix {
+        MatrixCoefficients::Bt601 => equations(0x01, 0x01),
+        MatrixCoefficients::Bt709 => equations(0x01, 0x02),
+        MatrixCoefficients::Identity => equations(0x0d, 0x05),
+        MatrixCoefficients::Bt2020Ncl => equations(0x0d, 0x06),
+        _ => None,
+    };
+    let primaries = match colorimetry.primaries {
+        ColorPrimaries::Smpte170m => primaries(0x06, 0x01),
+        ColorPrimaries::Bt470bg => primaries(0x06, 0x02),
+        ColorPrimaries::Bt709 => primaries(0x06, 0x03),
+        ColorPrimaries::Bt2020 => primaries(0x0d, 0x04),
+        _ => None,
+    };
+    [
+        (TRANSFER_CHARACTERISTIC_TAG, transfer),
+        (CODING_EQUATIONS_TAG, equations),
+        (COLOR_PRIMARIES_TAG, primaries),
+    ]
 }
 
 // the black and white level and the number of chroma levels

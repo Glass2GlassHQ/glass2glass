@@ -158,6 +158,31 @@ pub(crate) fn sequence_profile(au: &[u8]) -> Option<SequenceProfile> {
     })
 }
 
+// iso/iec 13818-2 6.3.6: the colour description of a sequence display extension, in CICP numbers
+#[cfg(feature = "std")]
+pub(crate) fn sequence_colorimetry(au: &[u8]) -> g2g_core::Colorimetry {
+    use g2g_core::{ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristics};
+    const SEQUENCE_DISPLAY_EXTENSION_ID: u8 = 2;
+    const COLOUR_DESCRIPTION: u8 = 1;
+    let extension = au.windows(8).find(|bytes| {
+        bytes[..4] == [0x00, 0x00, 0x01, EXTENSION_START_CODE]
+            && bytes[4] >> 4 == SEQUENCE_DISPLAY_EXTENSION_ID
+    });
+    match extension {
+        Some(&[_, _, _, _, head, primaries, transfer, matrix])
+            if head & COLOUR_DESCRIPTION != 0 =>
+        {
+            g2g_core::Colorimetry {
+                range: ColorRange::Unknown,
+                primaries: ColorPrimaries::from_cicp(primaries),
+                transfer: TransferCharacteristics::from_cicp(transfer),
+                matrix: MatrixCoefficients::from_cicp(matrix),
+            }
+        }
+        _ => g2g_core::Colorimetry::UNKNOWN,
+    }
+}
+
 // bits per second, the main fields only: the extension's bits start at 104 Mb/s
 #[cfg(feature = "std")]
 pub(crate) fn sequence_bit_rate(au: &[u8]) -> Option<u32> {
