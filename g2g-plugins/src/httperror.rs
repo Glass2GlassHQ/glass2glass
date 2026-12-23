@@ -16,6 +16,7 @@ const TRANSPORT_FAILURES: [(FailedAt, HttpTransportFailure); 6] = [
     (reqwest::Error::is_request, HttpTransportFailure::Request),
 ];
 
+#[cfg(feature = "http-src")]
 pub(crate) const HTTP_STALLED: G2gError =
     G2gError::Hardware(HardwareError::HttpTransport(HttpTransportFailure::Timeout));
 
