@@ -31,18 +31,17 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::vec;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata,
-    FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, SubPictureFormat,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming,
+    G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
+    PropValue, PropertySpec, SubPictureFormat,
 };
 
 use crate::pgs::{PgsDecoder, DEFAULT_VIDEO_HEIGHT, DEFAULT_VIDEO_WIDTH, MAX_VIDEO_DIM};
+use crate::subtitlecanvas::{default_canvas_caps, SubtitleCanvases};
 
 const PGS_CLOCK_HZ: u32 = 90_000;
 
@@ -62,18 +61,12 @@ pub struct PgsDec {
     dec: PgsDecoder,
     width: u32,
     height: u32,
-    framerate_q16: u32,
+    canvases: SubtitleCanvases,
     forced_only: bool,
     configured: bool,
-    emitted: u64,
-    /// Whether the opening empty canvas has gone out (see [`prime`](Self::prime)).
-    primed: bool,
     /// Whether a cue is on screen, so a run of empty display sets does not emit
     /// a clear canvas per display set.
     showing: bool,
-    /// The output caps last announced, so a geometry refinement from the
-    /// presentation composition emits one `CapsChanged` and no more.
-    last_caps: Option<Caps>,
 }
 
 impl Default for PgsDec {
@@ -88,15 +81,10 @@ impl PgsDec {
             dec: PgsDecoder::new(),
             width: DEFAULT_VIDEO_WIDTH,
             height: DEFAULT_VIDEO_HEIGHT,
-            // Nominal: display sets are sparse and carry their own PTS, so this
-            // only labels the output caps for downstream negotiation.
-            framerate_q16: 25 << 16,
+            canvases: SubtitleCanvases::default(),
             forced_only: false,
             configured: false,
-            emitted: 0,
-            primed: false,
             showing: false,
-            last_caps: None,
         }
     }
 
@@ -111,7 +99,7 @@ impl PgsDec {
 
     /// Set the nominal output framerate in fps (labels the output caps only).
     pub fn with_framerate(mut self, fps: u32) -> Self {
-        self.framerate_q16 = fps << 16;
+        self.canvases.framerate_q16 = fps << 16;
         self
     }
 
@@ -124,52 +112,13 @@ impl PgsDec {
 
     /// Canvases emitted so far.
     pub fn emitted(&self) -> u64 {
-        self.emitted
+        self.canvases.emitted
     }
 
     fn input_caps() -> Caps {
         Caps::SubPicture {
             format: SubPictureFormat::Pgs,
         }
-    }
-
-    fn output_caps(&self) -> Caps {
-        Caps::RawVideo {
-            format: RawVideoFormat::Rgba8,
-            width: Dim::Fixed(self.width),
-            height: Dim::Fixed(self.height),
-            framerate: Rate::Fixed(self.framerate_q16),
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        }
-    }
-
-    fn canvas_frame(&mut self, pixels: Vec<u8>, timing: FrameTiming) -> Frame {
-        let seq = self.emitted;
-        self.emitted += 1;
-        Frame::from_system_bytes(pixels, timing, seq)
-    }
-
-    /// Emit the empty canvas each timeline starts on, at the first display
-    /// set (which is what fixes the geometry, so it cannot go out before then).
-    /// A zero-order-hold consumer needs a frame to represent "no subtitle yet",
-    /// and a compositor waits for every overlay input before it releases output,
-    /// so without this the video stalls until the first cue.
-    async fn prime(&mut self, pts_ns: u64, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        if self.primed {
-            return Ok(());
-        }
-        self.primed = true;
-        let bytes = (self.width as usize) * (self.height as usize) * 4;
-        let timing = FrameTiming {
-            pts_ns,
-            dts_ns: pts_ns,
-            ..FrameTiming::default()
-        };
-        let frame = self.canvas_frame(vec![0u8; bytes], timing);
-        out.push(PipelinePacket::DataFrame(frame)).await?;
-        Ok(())
     }
 
     /// Decode one buffer of segments into its canvas frames. A buffer normally
@@ -187,11 +136,13 @@ impl PgsDec {
             if (set.width, set.height) != (self.width, self.height) {
                 self.width = set.width;
                 self.height = set.height;
-                let caps = self.output_caps();
-                self.last_caps = Some(caps.clone());
-                out.push(PipelinePacket::CapsChanged(caps)).await?;
+                self.canvases
+                    .announce_caps((self.width, self.height), out)
+                    .await?;
             }
-            self.prime(0, out).await?;
+            self.canvases
+                .prime((self.width, self.height), 0, out)
+                .await?;
             // An empty display set clears whatever is on screen; a run of them
             // (or one before any cue) owes nothing.
             if !set.visible && !self.showing {
@@ -213,8 +164,7 @@ impl PgsDec {
                 ..timing
             };
             self.showing = set.visible;
-            let frame = self.canvas_frame(set.canvas, shown);
-            out.push(PipelinePacket::DataFrame(frame)).await?;
+            self.canvases.send(set.canvas, shown, out).await?;
         }
         Ok(())
     }
@@ -245,7 +195,7 @@ impl AsyncElement for PgsDec {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        let output = self.output_caps();
+        let output = self.canvases.caps((self.width, self.height));
         CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
             Caps::SubPicture {
                 format: SubPictureFormat::Pgs,
@@ -263,7 +213,7 @@ impl AsyncElement for PgsDec {
     }
 
     fn reset_timeline(&mut self) {
-        self.primed = false;
+        self.canvases.reset_timeline();
         self.showing = false;
     }
 
@@ -276,6 +226,7 @@ impl AsyncElement for PgsDec {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            let size = (self.width, self.height);
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame
@@ -286,20 +237,10 @@ impl AsyncElement for PgsDec {
                     self.decode_buffer(&data, timing, out).await?;
                 }
                 PipelinePacket::Segment(segment) => {
-                    out.push(PipelinePacket::Segment(segment)).await?;
-                    // the size is not known ahead of the first canvas
-                    if self.emitted > 0 {
-                        self.prime(segment.start, out).await?;
-                    }
+                    self.canvases.start_segment(segment, size, out).await?;
                 }
-                // The runner feeds back our own solved output caps; accept them
-                // and re-announce only what we have not already sent.
                 PipelinePacket::CapsChanged(caps) => {
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        let ours = self.output_caps();
-                        self.last_caps = Some(ours.clone());
-                        out.push(PipelinePacket::CapsChanged(ours)).await?;
-                    }
+                    self.canvases.receive_caps(&caps, size, out).await?;
                 }
                 other => {
                     out.push(other).await?;
@@ -335,7 +276,7 @@ impl AsyncElement for PgsDec {
             }
             "framerate" if v == 0 || v > 1000 => Err(PropError::Value),
             "framerate" => {
-                self.framerate_q16 = v << 16;
+                self.canvases.framerate_q16 = v << 16;
                 Ok(())
             }
             _ => Err(PropError::Unknown),
@@ -346,7 +287,7 @@ impl AsyncElement for PgsDec {
         Some(match name {
             "width" => PropValue::Uint(self.width as u64),
             "height" => PropValue::Uint(self.height as u64),
-            "framerate" => PropValue::Uint((self.framerate_q16 >> 16) as u64),
+            "framerate" => PropValue::Uint((self.canvases.framerate_q16 >> 16) as u64),
             "forced-subs-only" => PropValue::Bool(self.forced_only),
             _ => return None,
         })
@@ -384,15 +325,10 @@ impl PadTemplates for PgsDec {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([
             PadTemplate::sink(CapsSet::one(PgsDec::input_caps())),
-            PadTemplate::source(CapsSet::one(Caps::RawVideo {
-                format: RawVideoFormat::Rgba8,
-                width: Dim::Fixed(DEFAULT_VIDEO_WIDTH),
-                height: Dim::Fixed(DEFAULT_VIDEO_HEIGHT),
-                framerate: Rate::Fixed(25 << 16),
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            })),
+            PadTemplate::source(CapsSet::one(default_canvas_caps((
+                DEFAULT_VIDEO_WIDTH,
+                DEFAULT_VIDEO_HEIGHT,
+            )))),
         ])
     }
 }
@@ -401,6 +337,9 @@ impl PadTemplates for PgsDec {
 mod tests {
     use super::*;
     use crate::testutil::CollectSink;
+    use alloc::vec;
+    use g2g_core::frame::Frame;
+    use g2g_core::{Dim, Rate, RawVideoFormat};
 
     fn segment(kind: u8, body: &[u8]) -> Vec<u8> {
         let mut out = Vec::from([kind]);
