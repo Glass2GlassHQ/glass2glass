@@ -21,6 +21,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use windows::Win32::Media::MediaFoundation::{
@@ -41,11 +42,10 @@ use crate::mfcommon::{
     read_sample_bytes, send_drain_command, OutputPull,
 };
 use crate::pcmoutput::{pcm_decoder_output, DecodedPcm, PcmOutput};
-use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet,
-    ChannelLayout, ConfigureOutcome, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    ChannelLayout, ConfigureOutcome, FrameTiming, G2gError, HardwareError, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, Segment, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 const PCM_BITS: u32 = 16;
@@ -56,6 +56,12 @@ struct DecoderState {
     transform: IMFTransform,
     out_size: u32,
     provides_samples: bool,
+}
+
+#[derive(Debug)]
+enum HeldInput {
+    AccessUnit(FrameTiming),
+    Segment(Segment),
 }
 
 /// # Example
@@ -74,8 +80,8 @@ pub struct MfAacDecode {
     sample_rate: u32,
     /// AudioSpecificConfig supplied before configuration.
     asc: Vec<u8>,
-    /// Running output-sample-frame count, for monotonic PCM timing.
-    out_frames: u64,
+    // media foundation's aac decoder outputs one sample per access unit, one access unit late
+    held: VecDeque<HeldInput>,
     output: PcmOutput,
 }
 
@@ -98,7 +104,7 @@ impl MfAacDecode {
             channels: 0,
             sample_rate: 0,
             asc: Vec::new(),
-            out_frames: 0,
+            held: VecDeque::new(),
             output: PcmOutput::default(),
         }
     }
@@ -167,7 +173,41 @@ impl MfAacDecode {
             return Ok(None);
         };
         let pcm = read_sample_bytes(&sample, <[u8]>::to_vec)?;
-        Ok((!pcm.is_empty()).then_some(pcm))
+        Ok(Some(pcm))
+    }
+
+    async fn push_decoded(
+        &mut self,
+        decoded: Vec<Vec<u8>>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        for pcm in decoded {
+            self.push_held_segments(out).await?;
+            let Some(HeldInput::AccessUnit(timing)) = self.held.pop_front() else {
+                return Err(G2gError::Hardware(HardwareError::Other));
+            };
+            if pcm.is_empty() {
+                continue;
+            }
+            let decoded = DecodedPcm {
+                pcm,
+                format: AudioFormat::PcmS16Le,
+                channels: self.channels,
+                sample_rate: self.sample_rate,
+                channel_layout: ChannelLayout::UNSPECIFIED,
+            };
+            self.output.push(timing, decoded, out).await?;
+        }
+        Ok(())
+    }
+
+    // the segments ahead of the oldest access unit still in the decoder
+    async fn push_held_segments(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        while let Some(&HeldInput::Segment(segment)) = self.held.front() {
+            self.held.pop_front();
+            self.output.forward_segment(segment, out).await?;
+        }
+        Ok(())
     }
 }
 
@@ -280,6 +320,7 @@ impl AsyncElement for MfAacDecode {
                         self.open(&asc)?;
                     }
                     let access_unit = crate::aacparse::strip_adts(slice);
+                    self.held.push_back(HeldInput::AccessUnit(frame.timing));
                     self.feed(access_unit, frame.timing.pts_ns, &mut decoded)?;
                 }
                 PipelinePacket::CapsChanged(c) => match &c {
@@ -302,6 +343,9 @@ impl AsyncElement for MfAacDecode {
                                 .map_err(mf_err)?;
                         }
                     }
+                    self.held
+                        .retain(|held| matches!(held, HeldInput::Segment(_)));
+                    self.push_held_segments(out).await?;
                     self.output.forget_caps();
                     out.push(PipelinePacket::Flush).await?;
                     return Ok(());
@@ -310,33 +354,15 @@ impl AsyncElement for MfAacDecode {
                     self.drain_eos(&mut decoded)?;
                 }
                 PipelinePacket::Segment(seg) => {
-                    self.output.forward_segment(seg, out).await?;
+                    self.held.push_back(HeldInput::Segment(seg));
                 }
                 other => {
                     out.push(other).await?;
                 }
             }
 
-            let frame_bytes = 2 * u64::from(self.channels.max(1));
-            for pcm in decoded {
-                let pts_ns = ticks_to_ns(self.out_frames, self.sample_rate.max(1));
-                self.out_frames += pcm.len() as u64 / frame_bytes;
-                let timing = FrameTiming {
-                    pts_ns,
-                    dts_ns: pts_ns,
-                    capture_ns: pts_ns,
-                    ..FrameTiming::default()
-                };
-                let decoded = DecodedPcm {
-                    pcm,
-                    format: AudioFormat::PcmS16Le,
-                    channels: self.channels,
-                    sample_rate: self.sample_rate,
-                    channel_layout: ChannelLayout::UNSPECIFIED,
-                };
-                self.output.push(timing, decoded, out).await?;
-            }
-            Ok(())
+            self.push_decoded(decoded, out).await?;
+            self.push_held_segments(out).await
         })
     }
 }
