@@ -131,6 +131,47 @@ async fn gops_ahead_of_a_jump_back_in_time_still_leave() {
 }
 
 #[tokio::test]
+async fn a_jump_ahead_under_a_new_segment_adds_no_held_time() {
+    const JUMP_AT: u64 = 16;
+    const JUMP_FRAMES: u64 = 1000;
+    for (minimum_ms, max_ms) in [(1000, 0), (10_000, 500)] {
+        let mut continuous = buffer(minimum_ms, max_ms);
+        let mut jumping = buffer(minimum_ms, max_ms);
+        let mut continuous_received = Received::default();
+        let mut jumping_received = Received::default();
+        for number in 0..2 * JUMP_AT {
+            let jump = if number < JUMP_AT { 0 } else { JUMP_FRAMES };
+            if number == JUMP_AT {
+                let segment = Segment {
+                    start: (number + jump) * FRAME_MS * MS_NS,
+                    base: number * FRAME_MS * MS_NS,
+                    ..Segment::new()
+                };
+                let packet = PipelinePacket::Segment(segment);
+                jumping
+                    .process(packet, &mut jumping_received)
+                    .await
+                    .unwrap();
+            }
+            continuous
+                .process(frame(number), &mut continuous_received)
+                .await
+                .unwrap();
+            jumping
+                .process(frame(number + jump), &mut jumping_received)
+                .await
+                .unwrap();
+            assert_eq!(
+                jumping_received.frames_ms.len(),
+                continuous_received.frames_ms.len(),
+                "sent after frame {number}, minimum {minimum_ms} ms, limit {max_ms} ms"
+            );
+        }
+        assert!(!jumping_received.frames_ms.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn output_starts_on_a_keyframe_and_a_flush_empties_the_buffer() {
     let mut buffer = buffer(200, 0);
     let mut received = Received::default();

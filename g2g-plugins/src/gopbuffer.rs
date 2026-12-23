@@ -89,7 +89,16 @@ impl GopBuffer {
         let end_ns = at_ns.saturating_add(frame.timing.duration_ns);
         if frame.timing.keyframe {
             if let Some(previous) = self.gops.back_mut() {
-                previous.end_ns = previous.end_ns.max(at_ns);
+                // a new segment can start anywhere, so the time up to it is no video
+                let follows_a_segment = previous
+                    .packets
+                    .iter()
+                    .rev()
+                    .take_while(|packet| !matches!(packet, PipelinePacket::DataFrame(_)))
+                    .any(|packet| matches!(packet, PipelinePacket::Segment(_)));
+                if !follows_a_segment {
+                    previous.end_ns = previous.end_ns.max(at_ns);
+                }
             }
             self.gops.push_back(Gop {
                 start_ns: at_ns,
