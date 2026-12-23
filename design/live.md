@@ -1639,7 +1639,10 @@ flush starts the timeline again from the next buffer.
 A frame behind the timeline already emitted is dropped and counted in `drop`,
 unless it is more than `late-threshold` behind, in which case the output timeline
 follows it, so an upstream that restarts its clock recovers instead of being
-dropped forever. Under `single-segment` that frame is stamped at the slot the
+dropped forever. The timeline is running time: a new `Segment` moves the next expected
+PTS by the difference of the two segments, so a loop is not late. `single-segment` sends
+only the first `Segment` and moves the timestamps of the later ones onto it. Under
+`single-segment` a frame past `late-threshold` is stamped at the slot the
 output timeline expects next and every later one is shifted by the same offset,
 so the output PTS never goes backwards. Under `sync` a buffer that arrives before
 its due time is held and goes out on the first tick at or past it. The input is not

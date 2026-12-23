@@ -6,7 +6,7 @@
 
 use g2g_core::element::DynAsyncElement;
 use g2g_core::runtime::Registry;
-use g2g_core::Caps;
+use g2g_core::{Caps, PropValue, PropertySpec};
 use g2g_plugins::registry::default_registry;
 
 #[path = "common/raw_convert.rs"]
@@ -18,7 +18,7 @@ mod stream_events;
 use registered_elements::{needs_a_gpu, needs_a_peer, registered_transforms, takes};
 use stream_events::jobs::{block_on, block_on_caught, on_every_core};
 use stream_events::media::{all_media, Carriage, Media};
-use stream_events::run::{run_transform, Step};
+use stream_events::run::{run_in_graph, run_transform, Step, Subject};
 use stream_events::scenario::{
     check, port_frames, whole, Compare, Scenario, ANY_STREAM, SCENARIOS,
 };
@@ -599,19 +599,31 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
 ];
 
+fn name_of(line: &str) -> &str {
+    line.split(' ').next().expect("an element name")
+}
+
+fn settings_of<'l>(line: &'l str, properties: &[PropertySpec]) -> Vec<(&'l str, PropValue)> {
+    line.split(' ')
+        .skip(1)
+        .map(|word| {
+            let (property, value) = word.split_once('=').expect("name=value");
+            let spec = properties
+                .iter()
+                .find(|spec| spec.name == property)
+                .unwrap_or_else(|| panic!("no property {property} for {line}"));
+            let value = spec
+                .parse_value(value)
+                .expect("a value of the property's kind");
+            (property, value)
+        })
+        .collect()
+}
+
 fn build(registry: &Registry, line: &str) -> Box<dyn DynAsyncElement> {
-    let mut words = line.split(' ');
-    let name = words.next().expect("an element name");
+    let name = name_of(line);
     let mut element = registry.make_element(name).expect(name);
-    for (property, value) in words.map(|word| word.split_once('=').expect("name=value")) {
-        let spec = element
-            .properties()
-            .iter()
-            .find(|spec| spec.name == property)
-            .unwrap_or_else(|| panic!("{name} has no property {property}"));
-        let value = spec
-            .parse_value(value)
-            .expect("a value of the property's kind");
+    for (property, value) in settings_of(line, element.properties()) {
         element.set_property(property, value).expect(line);
     }
     element
@@ -631,7 +643,7 @@ fn undeclared_transforms(registry: &Registry) -> Vec<&'static str> {
 }
 
 fn takes_stream(registry: &Registry, line: &str, media: &Media) -> bool {
-    let name = line.split(' ').next().expect("an element name");
+    let name = name_of(line);
     let listed = TAKES
         .iter()
         .find(|(taker, _)| *taker == name)
@@ -709,4 +721,44 @@ fn transforms_keep_to_the_stream_events() {
     );
     verdicts.assert_only_known_failures(KNOWN);
     assert!(covered.len() > 150, "{} checked", covered.len());
+}
+
+// fan-ins for the tick the runner sends them. `livesync` fills in frames when the machine is slower than its latency
+const ONE_INPUT_FAN_INS: &[(&str, &[&str])] = &[
+    ("livesync latency=600000000000", &["rgba", "s16"]),
+    ("netsim", &["rgba", "mpegts-file"]),
+];
+
+#[test]
+fn fan_ins_with_one_input_keep_to_the_stream_events() {
+    let registry = default_registry();
+    let media = block_on(all_media(&registry));
+    let mut verdicts = Verdicts::default();
+    for (line, streams) in ONE_INPUT_FAN_INS {
+        for name in *streams {
+            let media = media.iter().find(|media| media.name == *name).expect(name);
+            let run = async |caps: &Caps, steps: &[Step]| {
+                let mut element = registry.make_muxer(name_of(line), 1).expect(line);
+                for (property, value) in settings_of(line, element.properties()) {
+                    element.set_property(property, value).expect(line);
+                }
+                let script = steps.iter().map(|step| (0, step.clone())).collect();
+                let caps = std::slice::from_ref(caps);
+                run_in_graph(Subject::FanIn(element), caps, script).await
+            };
+            let plain = block_on(run(&media.caps, &whole(media))).expect(line);
+            for scenario in SCENARIOS {
+                // a graph with a fan-in ends at Eos
+                if scenario == Scenario::PlayAgainAfterEos {
+                    continue;
+                }
+                let outcome = block_on(check(scenario, media, &plain, Compare::Everything, run));
+                if let Some(outcome) = outcome {
+                    verdicts.add(line, scenario, name, outcome);
+                }
+            }
+        }
+    }
+    assert_eq!(verdicts.elements().len(), ONE_INPUT_FAN_INS.len());
+    verdicts.assert_only_known_failures(&[]);
 }

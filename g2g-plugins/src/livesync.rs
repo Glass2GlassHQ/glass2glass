@@ -36,7 +36,8 @@ use alloc::vec;
 use g2g_core::memory::{MemoryDomain, SystemSlice};
 use g2g_core::{
     Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, Frame, G2gError, MultiInputElement,
-    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
+    OpenedSegment, OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
+    Segment,
 };
 
 use crate::audioconvert::{frame_bytes, samples_to_ns, silence_byte};
@@ -104,6 +105,8 @@ pub struct LiveSync {
     /// Nanoseconds added to an input timestamp to land it on the single output
     /// timeline, `0` unless `single-segment` has followed a restarted input.
     segment_offset_ns: i64,
+    input_segment: Option<OpenedSegment>,
+    output_segment: Option<OpenedSegment>,
     /// The caps last pushed downstream, so an unchanged re-announcement is
     /// suppressed.
     emitted_caps: Option<Caps>,
@@ -135,6 +138,8 @@ impl LiveSync {
             next_due_ns: 0,
             held: VecDeque::new(),
             segment_offset_ns: 0,
+            input_segment: None,
+            output_segment: None,
             emitted_caps: None,
             frames_in: 0,
             frames_dropped: 0,
@@ -285,6 +290,32 @@ impl LiveSync {
         } else {
             stamp_ns
         }
+    }
+
+    // returns whether `segment` goes downstream
+    fn follow_segment(&mut self, segment: Segment) -> bool {
+        if self
+            .input_segment
+            .as_mut()
+            .is_some_and(|input| input.take_lowered(segment))
+        {
+            return true;
+        }
+        let opened = OpenedSegment::new(segment);
+        let previous = self.input_segment.replace(opened);
+        let started = self.next_pts_ns.zip(previous).zip(self.output_segment);
+        let Some(((next_pts_ns, previous), output)) = started else {
+            self.output_segment = Some(opened);
+            return true;
+        };
+        if self.single_segment {
+            self.segment_offset_ns = saturating_i64(opened.shift_onto(&output));
+            return false;
+        }
+        let shift_ns = saturating_i64(previous.shift_onto(&opened));
+        self.next_pts_ns = Some(next_pts_ns.saturating_add_signed(shift_ns));
+        self.output_segment = Some(opened);
+        true
     }
 
     /// Emit the buffers `sync` held whose due time `now_ns` has reached.
@@ -443,7 +474,16 @@ impl LiveSync {
                 self.next_pts_ns = None;
                 self.next_due_ns = 0;
                 self.segment_offset_ns = 0;
+                self.input_segment = None;
+                self.output_segment = None;
                 out.push(PipelinePacket::Flush).await?;
+                Ok(())
+            }
+            PipelinePacket::Segment(segment) => {
+                self.flush_held(out).await?;
+                if self.follow_segment(segment) {
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                }
                 Ok(())
             }
             other => {
@@ -567,12 +607,11 @@ impl MultiInputElement for LiveSync {
 /// The offset that lands `input_ns` on `target_ns`, saturating rather than
 /// wrapping on a timestamp outside the range `i64` nanoseconds cover.
 fn offset_onto(target_ns: u64, input_ns: u64) -> i64 {
-    let delta = i128::from(target_ns) - i128::from(input_ns);
-    i64::try_from(delta).unwrap_or(if delta.is_negative() {
-        i64::MIN
-    } else {
-        i64::MAX
-    })
+    saturating_i64(i128::from(target_ns) - i128::from(input_ns))
+}
+
+fn saturating_i64(ns: i128) -> i64 {
+    i64::try_from(ns).unwrap_or(if ns.is_negative() { i64::MIN } else { i64::MAX })
 }
 
 /// `LiveSync`'s properties, named and defaulted as gst's `livesync`.
