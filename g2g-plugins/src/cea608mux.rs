@@ -259,7 +259,10 @@ impl Cea608Mux {
             PipelinePacket::Flush => return self.flush(input, out).await,
             PipelinePacket::Tick => {}
             packet if is_a_pass_ahead => {
-                if matches!(packet, PipelinePacket::DataFrame(_)) {
+                if matches!(
+                    packet,
+                    PipelinePacket::DataFrame(_) | PipelinePacket::Gap { .. }
+                ) {
                     self.restarts.note_frame(input);
                 }
                 self.next_pass.push_back((input, packet));
@@ -276,7 +279,10 @@ impl Cea608Mux {
             PipelinePacket::Gap {
                 pts_ns,
                 duration_ns,
-            } => self.inputs[input].note_gap(pts_ns, duration_ns),
+            } => {
+                self.inputs[input].note_gap(pts_ns, duration_ns);
+                self.restarts.note_frame(input);
+            }
             // the runner sends the merged Eos once every input has ended
             PipelinePacket::Eos => {
                 self.inputs[input].ended = true;

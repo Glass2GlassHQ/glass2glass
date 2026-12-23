@@ -13,7 +13,7 @@ use g2g_core::runtime::{PadKind, PadRequest};
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, Frame, G2gError,
     MemoryDomain, MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, RawVideoFormat,
+    PropertySpec, RawVideoFormat, MOST_PICTURES_AHEAD,
 };
 
 use crate::pixel::{frame_byte_size, RawVideoGeometry};
@@ -171,6 +171,10 @@ impl MultiInputElement for ShapeWipe {
 
     fn output_follows_input(&self) -> Option<usize> {
         Some(VIDEO)
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        input != VIDEO || self.before_first_mask.len() < MOST_PICTURES_AHEAD
     }
 
     // the launch parser gives a pad named `mask_sink` the text kind

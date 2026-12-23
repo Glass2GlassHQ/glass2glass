@@ -93,6 +93,26 @@ fn incomplete_round_emits_nothing() {
     assert_eq!(agg.emitted_count(), 0);
 }
 
+#[cfg(not(feature = "python"))]
+#[tokio::test]
+async fn an_input_that_runs_ahead_waits_for_the_other() {
+    use g2g_core::{Frame, FrameTiming, MOST_PICTURES_AHEAD};
+
+    let mut agg = PyAggregator::new("echo_element", "EchoTransform", 2);
+    for input in 0..2 {
+        agg.configure_pipeline(input, &rgba_2x1()).unwrap();
+    }
+    let mut sink = CollectSink::default();
+    for sequence in 0..MOST_PICTURES_AHEAD as u64 {
+        assert!(agg.may_read_input(0));
+        let frame = Frame::from_system_bytes(vec![1; 8], FrameTiming::default(), sequence);
+        agg.process(0, PipelinePacket::DataFrame(frame), &mut sink)
+            .await
+            .unwrap();
+    }
+    assert!(!agg.may_read_input(0) && agg.may_read_input(1));
+}
+
 #[cfg(feature = "analytics")]
 #[test]
 fn batches_two_inputs_into_one_frame_with_metadata() {

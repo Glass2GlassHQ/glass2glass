@@ -29,7 +29,7 @@ use core::pin::Pin;
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, Frame, G2gError, InputAggregator,
     MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
-    Rate, RawVideoFormat,
+    Rate, RawVideoFormat, MOST_PICTURES_AHEAD,
 };
 
 use crate::props::{fixed_caps, hosted_element_props, HostedClassProperties};
@@ -170,6 +170,10 @@ impl MultiInputElement for PyAggregator {
 
     fn input_count(&self) -> usize {
         self.inputs
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        self.agg.queued(input) < MOST_PICTURES_AHEAD
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {

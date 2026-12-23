@@ -71,7 +71,7 @@ use crate::error::G2gError;
 use crate::fanout::{
     DuplexInbound, DynMultiDuplexSession, DynMultiOutputSource, MultiDuplexSession,
     MultiInputElement, MultiOutputElement, MultiOutputSink, MultiOutputSinkExt, MultiOutputSource,
-    MultiSenderSink, ReverseChannel,
+    MultiSenderSink, ReverseChannel, MOST_PICTURES_AHEAD,
 };
 use crate::format_element::{CapsConstraint, CapsPreferences};
 use crate::frame::{Frame, PipelinePacket};
@@ -2818,6 +2818,7 @@ fn plan_arms<'a>(
         run_end,
     } = inputs;
     let mut planned = Vec::with_capacity(topo.len());
+    let paused_sources = alloc::sync::Arc::new(PausedSources::default());
     for &node in topo {
         if let Some(progress) = progress {
             match vg.element_mut(node) {
@@ -2872,7 +2873,10 @@ fn plan_arms<'a>(
                     muxer,
                     parts: MuxerArmParts {
                         pad_rxs: pads.into_iter().zip(in_rxs).collect(),
-                        readable_inputs: ReadableInputs::new(inputs_by_source(vg, node)),
+                        readable_inputs: ReadableInputs::new(
+                            &paused_sources,
+                            source_groups(vg, node),
+                        ),
                         input_qos,
                         out_tx: out_txs.pop().expect("muxer output edge"),
                         input_count,
@@ -2998,7 +3002,10 @@ fn plan_arms<'a>(
                     session,
                     io: FaninSinkArmIo {
                         pad_rxs,
-                        readable_inputs: ReadableInputs::new(inputs_by_source(vg, node)),
+                        readable_inputs: ReadableInputs::new(
+                            &paused_sources,
+                            source_groups(vg, node),
+                        ),
                         reverse,
                         probe: probes[index].clone(),
                     },
@@ -6282,75 +6289,159 @@ async fn admit_runtime_pad<E: MultiInputElement>(
     Ok(true)
 }
 
-// for each input of `node` the first input fed by the same source, itself when it shares none
-fn inputs_by_source<N>(vg: &ValidatedGraph<N>, node: NodeId) -> Vec<usize> {
-    let upstream_nodes: Vec<Vec<NodeId>> = vg
-        .in_edges(node)
-        .iter()
-        .map(|&edge| {
-            let mut reached = alloc::vec![vg.edge(edge).src.node];
-            let mut next = 0;
-            while let Some(&upstream) = reached.get(next) {
-                next += 1;
-                for &edge in vg.in_edges(upstream) {
-                    let source = vg.edge(edge).src.node;
-                    if !reached.contains(&source) {
-                        reached.push(source);
-                    }
-                }
-            }
-            reached
-        })
-        .collect();
-    let mut groups: Vec<usize> = (0..upstream_nodes.len()).collect();
-    for later in 1..groups.len() {
-        for earlier in 0..later {
-            let shares_a_source = upstream_nodes[later]
-                .iter()
-                .any(|upstream| upstream_nodes[earlier].contains(upstream));
-            if shares_a_source {
-                let (joined, group) = (groups[later], groups[earlier]);
-                for slot in groups.iter_mut().filter(|slot| **slot == joined) {
-                    *slot = group;
+fn source_groups<N>(vg: &ValidatedGraph<N>, node: NodeId) -> Vec<SourceGroup> {
+    let mut groups: Vec<SourceGroup> = Vec::new();
+    for (slot, &edge) in vg.in_edges(node).iter().enumerate() {
+        let mut upstream = alloc::vec![vg.edge(edge).src.node];
+        let mut next = 0;
+        while let Some(&reached) = upstream.get(next) {
+            next += 1;
+            for &edge in vg.in_edges(reached) {
+                let source = vg.edge(edge).src.node;
+                if !upstream.contains(&source) {
+                    upstream.push(source);
                 }
             }
         }
+        let mut joined = SourceGroup {
+            slots: alloc::vec![slot],
+            upstream,
+            is_paused: false,
+            is_awaited: false,
+        };
+        groups.retain_mut(|group| {
+            let shares_a_source = group.contains_any(&joined.upstream);
+            if shares_a_source {
+                joined.slots.append(&mut group.slots);
+                joined.upstream.append(&mut group.upstream);
+            }
+            !shares_a_source
+        });
+        groups.push(joined);
     }
     groups
+}
+
+/// The inputs of one fan-in that a common source feeds. They are paused together, since a
+/// source that waits on one of its branches sends nothing on the others.
+#[derive(Debug)]
+struct SourceGroup {
+    slots: Vec<usize>,
+    upstream: Vec<NodeId>,
+    is_paused: bool,
+    // the element reads one of its inputs on
+    is_awaited: bool,
+}
+
+impl SourceGroup {
+    fn contains_any(&self, nodes: &[NodeId]) -> bool {
+        self.upstream.iter().any(|node| nodes.contains(node))
+    }
+}
+
+/// The source groups of every fan-in of a graph. A paused source can be the one another
+/// fan-in waits for, so a pause that closes a circle of such waits is not made.
+#[derive(Debug, Default)]
+struct PausedSources {
+    by_fan_in: spin::Mutex<Vec<Vec<SourceGroup>>>,
+}
+
+// whether a source of `paused` has to send before the groups `fan_in` waits for go on
+fn waits_for_itself(by_fan_in: &[Vec<SourceGroup>], fan_in: usize, paused: usize) -> bool {
+    let awaited_by = |fan_in: usize| {
+        let groups = by_fan_in[fan_in].iter().filter(|group| group.is_awaited);
+        groups.flat_map(|group| group.upstream.iter().copied())
+    };
+    let mut reached: Vec<NodeId> = awaited_by(fan_in).collect();
+    let mut followed = alloc::vec![false; by_fan_in.len()];
+    followed[fan_in] = true;
+    while let Some(next) = (0..by_fan_in.len()).find(|&other| {
+        let mut paused = by_fan_in[other].iter().filter(|group| group.is_paused);
+        !followed[other] && paused.any(|group| group.contains_any(&reached))
+    }) {
+        followed[next] = true;
+        reached.extend(awaited_by(next));
+    }
+    by_fan_in[fan_in][paused].contains_any(&reached)
 }
 
 /// Which inputs a fan-in arm reads from, by slot.
 #[derive(Debug)]
 pub(crate) struct ReadableInputs {
-    source_groups: Vec<usize>,
+    paused_sources: alloc::sync::Arc<PausedSources>,
+    fan_in: usize,
+    grouped_slots: usize,
+    has_paused: bool,
+    allowed: Vec<bool>,
     readable: Vec<bool>,
 }
 
 impl ReadableInputs {
-    fn new(source_groups: Vec<usize>) -> Self {
+    fn new(paused_sources: &alloc::sync::Arc<PausedSources>, groups: Vec<SourceGroup>) -> Self {
+        let grouped_slots = groups.iter().map(|group| group.slots.len()).sum();
+        let mut by_fan_in = paused_sources.by_fan_in.lock();
+        by_fan_in.push(groups);
         Self {
-            source_groups,
+            paused_sources: paused_sources.clone(),
+            fan_in: by_fan_in.len() - 1,
+            grouped_slots,
+            has_paused: false,
+            allowed: Vec::new(),
             readable: Vec::new(),
         }
     }
 
-    /// The open inputs whose source group has an input `may_read` allows, or
-    /// every open input when none is allowed and no tick can change that.
+    /// The open inputs `may_read` allows and those that share a source with one of them, or
+    /// every open input when none is allowed and no tick can change that. A source that another
+    /// fan-in needs before this one can go on is read too.
     fn select(&mut self, open: &[bool], ticks: bool, may_read: impl Fn(usize) -> bool) -> &[bool] {
-        // an input attached mid-run has a source of its own
-        self.source_groups
-            .extend(self.source_groups.len()..open.len());
+        self.allowed.clear();
+        self.allowed
+            .extend((0..open.len()).map(|slot| open[slot] && may_read(slot)));
+        let all_paused = !self.allowed.contains(&true);
         self.readable.clear();
-        self.readable.resize(open.len(), false);
-        for allowed in (0..open.len()).filter(|&slot| open[slot] && may_read(slot)) {
-            for slot in (0..open.len()).filter(|&slot| open[slot]) {
-                self.readable[slot] |= self.source_groups[slot] == self.source_groups[allowed];
+        self.readable.extend_from_slice(open);
+        if self.allowed == open || (all_paused && !ticks) {
+            self.resume();
+            return &self.readable;
+        }
+        let mut by_fan_in = self.paused_sources.by_fan_in.lock();
+        for group in &mut by_fan_in[self.fan_in] {
+            group.is_paused = false;
+            group.is_awaited = group.slots.iter().any(|&slot| self.allowed[slot]);
+        }
+        self.has_paused = true;
+        for index in 0..by_fan_in[self.fan_in].len() {
+            let group = &by_fan_in[self.fan_in][index];
+            let has_ended = !group.slots.iter().any(|&slot| open[slot]);
+            if has_ended || group.is_awaited || waits_for_itself(&by_fan_in, self.fan_in, index) {
+                continue;
+            }
+            let group = &mut by_fan_in[self.fan_in][index];
+            group.is_paused = true;
+            for &slot in &group.slots {
+                self.readable[slot] = false;
             }
         }
-        if !ticks && !self.readable.contains(&true) {
-            self.readable.copy_from_slice(open);
-        }
+        // an input attached mid-run has a source of its own
+        self.readable[self.grouped_slots..].copy_from_slice(&self.allowed[self.grouped_slots..]);
         &self.readable
+    }
+
+    fn resume(&mut self) {
+        if !core::mem::take(&mut self.has_paused) {
+            return;
+        }
+        let mut by_fan_in = self.paused_sources.by_fan_in.lock();
+        for group in &mut by_fan_in[self.fan_in] {
+            group.is_paused = false;
+        }
+    }
+}
+
+impl Drop for ReadableInputs {
+    fn drop(&mut self) {
+        self.resume();
     }
 }
 
@@ -6727,6 +6818,14 @@ impl MuxBeta {
             self.pads[i].alloc = self.pad_demand(mux, i);
         }
         self.out_alloc = mux.propose_allocation_for_output(out_caps);
+    }
+
+    fn carries_video(&self, slot: usize) -> bool {
+        let caps = self.pads.get(slot).map(|pad| &pad.caps);
+        matches!(
+            caps,
+            Some(Caps::RawVideo { .. } | Caps::CompressedVideo { .. })
+        )
     }
 
     fn pad_demand(
@@ -7328,6 +7427,8 @@ struct InputTimeline {
     segments: VecDeque<Option<OpenedSegment>>,
     // on the timeline of the next frame to arrive
     quiet_until_ns: i128,
+    // a sparse input that sent nothing for `LONGEST_SILENCE_NS`, so the merge goes on without it
+    is_silent: bool,
 }
 
 impl InputTimeline {
@@ -7335,6 +7436,7 @@ impl InputTimeline {
         Self {
             segments: VecDeque::from([None]),
             quiet_until_ns: 0,
+            is_silent: false,
         }
     }
 
@@ -7369,6 +7471,23 @@ impl InputTimeline {
     fn note_gap(&mut self, pts_ns: u64, duration_ns: u64) {
         let end_ns = i128::from(pts_ns) + i128::from(duration_ns);
         self.quiet_until_ns = self.quiet_until_ns.max(end_ns);
+        self.is_silent = false;
+    }
+}
+
+// how long the merge by timestamp waits for a sparse input while another one is paused
+const LONGEST_SILENCE_NS: u64 = 1_000_000_000;
+
+async fn unless_past<T>(
+    deadline: Option<(&dyn DynAsyncClock, u64)>,
+    wake: impl core::future::Future<Output = T>,
+) -> Option<T> {
+    let Some((clock, deadline_ns)) = deadline else {
+        return Some(wake.await);
+    };
+    match select2(wake, clock.sleep_until_ns(deadline_ns)).await {
+        Either::Left(woken) => Some(woken),
+        Either::Right(()) => None,
     }
 }
 
@@ -7384,6 +7503,11 @@ impl InputTimeline {
 /// grid / PTS-synchronized compositor would otherwise hand-roll. `Eos` (per-input
 /// flush + aggregation) and `CapsChanged` (MX-1 / MX-2) are otherwise handled as in
 /// [`muxer_arm`].
+///
+/// A video input with [`MOST_PICTURES_AHEAD`] packets queued is paused, like one the
+/// element pauses with `may_read_input`. While one is paused the arm waits
+/// `LONGEST_SILENCE_NS` for an [`input_is_sparse`](MultiInputElement::input_is_sparse)
+/// input, and then releases frames without it.
 ///
 /// The deadline tick works as in [`muxer_arm`] (busy check per iteration plus the
 /// parked race, via [`ArmTick`]), except that it comes after the merged-`Eos`
@@ -7431,6 +7555,7 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
     let mut next = 0usize;
     let mut control_open = true;
     let mut tick = ArmTick::new(ticker, &mux as &dyn DynMultiInputElement);
+    let mut silence_ends_ns: Option<u64> = None;
     beta.seed(&mux as &dyn DynMultiInputElement, &current_output);
     loop {
         // An input attached mid-run joins before the next release round, as in
@@ -7465,10 +7590,10 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
             let followed = followed_slot.and_then(|slot| timelines[slot].releasing());
             let shift_ns = |slot: usize| timelines[slot].shift_onto(followed);
             let every_empty_input_quiet_until_ns = (0..input_count)
-                .filter(|&slot| open[slot] && agg.queued(slot) == 0)
+                .filter(|&slot| open[slot] && agg.queued(slot) == 0 && !timelines[slot].is_silent)
                 .map(|slot| timelines[slot].quiet_until_ns + shift_ns(slot))
                 .min()
-                .unwrap_or(0);
+                .unwrap_or(i128::MAX);
             let earliest = agg.take_earliest_or_due_by(
                 |(item, slot)| {
                     let pts_ns = item.pts_ns().map(|pts_ns| pts_ns + shift_ns(*slot));
@@ -7589,8 +7714,35 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
         }
         // the merge waits for an input with nothing queued, so that one is always read
         let readable = readable_inputs.select(&open, tick.is_some(), |slot| {
-            agg.queued(slot) == 0 || mux.may_read_input(pad_rxs[slot].0)
+            let is_full = agg.queued(slot) >= MOST_PICTURES_AHEAD && beta.carries_video(slot);
+            // `JointRestart` takes more frames than the limit to settle a lone `Flush`
+            agg.queued(slot) == 0
+                || flushes.is_waiting()
+                || (!is_full && mux.may_read_input(pad_rxs[slot].0))
         });
+        let one_is_paused = (0..input_count).any(|slot| open[slot] && !readable[slot]);
+        let waits_for_sparse = |timelines: &[InputTimeline], slot: usize| {
+            open[slot]
+                && agg.queued(slot) == 0
+                && !timelines[slot].is_silent
+                && mux.input_is_sparse(pad_rxs[slot].0)
+        };
+        let is_held_up =
+            one_is_paused && (0..input_count).any(|slot| waits_for_sparse(&timelines, slot));
+        let silence = ticker.filter(|_| is_held_up).map(|clock| {
+            let end_ns = clock.now_ns().saturating_add(LONGEST_SILENCE_NS);
+            (clock, *silence_ends_ns.get_or_insert(end_ns))
+        });
+        if silence.is_none() {
+            silence_ends_ns = None;
+        }
+        if silence.is_some_and(|(clock, end_ns)| clock.now_ns() >= end_ns) {
+            for slot in 0..input_count {
+                timelines[slot].is_silent |= waits_for_sparse(&timelines, slot);
+            }
+            silence_ends_ns = None;
+            continue;
+        }
         // A packet already waiting is taken without building the park below.
         let (slot, maybe) = if let Some((slot, packet)) = muxer_try_recv(&pad_rxs, readable, next) {
             (slot, Some(packet))
@@ -7606,8 +7758,9 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 next,
                 pad_adds.as_ref(),
             );
-            let Some(parked) = park_or_tick(park, tick.as_mut(), &mut mux, &mut adapter).await?
-            else {
+            let park = unless_past(silence, park);
+            let parked = park_or_tick(park, tick.as_mut(), &mut mux, &mut adapter).await?;
+            let Some(parked) = parked.flatten() else {
                 continue;
             };
             let woken = settle_wake(
@@ -7698,7 +7851,10 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                     PipelinePacket::Gap {
                         pts_ns,
                         duration_ns,
-                    } => timelines[slot].note_gap(*pts_ns, *duration_ns),
+                    } => {
+                        timelines[slot].note_gap(*pts_ns, *duration_ns);
+                        flushes.note_frame(slot);
+                    }
                     _ => {}
                 }
                 agg.push(slot, (MergedItem::Control(packet), slot));

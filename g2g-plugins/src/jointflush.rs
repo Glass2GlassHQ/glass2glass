@@ -43,7 +43,9 @@ impl JointFlush {
                     }
                     self.flushes.note_end(input);
                 }
-                PipelinePacket::DataFrame(_) if self.flushes.awaits(input) => {
+                PipelinePacket::DataFrame(_) | PipelinePacket::Gap { .. }
+                    if self.flushes.awaits(input) =>
+                {
                     self.flushes.note_frame(input);
                 }
                 _ => {}

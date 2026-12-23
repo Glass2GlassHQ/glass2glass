@@ -383,6 +383,10 @@ impl MultiInputElement for CcInsert {
         true
     }
 
+    fn input_is_sparse(&self, input: usize) -> bool {
+        input == Self::CUE
+    }
+
     /// The merged output is the video pad's compressed stream (with SEI inserted),
     /// so the solver derives the output caps from pad 0.
     fn output_follows_input(&self) -> Option<usize> {

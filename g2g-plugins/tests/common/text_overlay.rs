@@ -137,6 +137,14 @@ pub(crate) async fn overlay(
     video: Vec<(usize, PipelinePacket)>,
     text: Vec<(usize, PipelinePacket)>,
 ) -> Vec<bool> {
+    overlay_by(&ZeroClock, video, text).await
+}
+
+pub(crate) async fn overlay_by(
+    clock: &impl PipelineClock,
+    video: Vec<(usize, PipelinePacket)>,
+    text: Vec<(usize, PipelinePacket)>,
+) -> Vec<bool> {
     let shown = Arc::new(Mutex::new(Vec::new()));
     let scripted = |caps: Caps, packets: Vec<(usize, PipelinePacket)>| {
         GraphNodeRef::Source(Box::new(Scripted {
@@ -156,7 +164,7 @@ pub(crate) async fn overlay(
     graph.link(video, overlay.input(0)).unwrap();
     graph.link(text, overlay.input(1)).unwrap();
     graph.link(overlay.output(), screen).unwrap();
-    run_graph(graph, &ZeroClock, LINK_CAPACITY).await.unwrap();
+    run_graph(graph, clock, LINK_CAPACITY).await.unwrap();
     let shown = shown.lock().unwrap();
     shown.clone()
 }

@@ -14,7 +14,7 @@ use g2g_core::memory::{MemoryDomain, SystemSlice};
 use g2g_core::runtime::{run_muxer_sink, DynSourceLoop, SourceLoop};
 use g2g_core::{
     AsyncElement, Caps, ConfigureOutcome, G2gError, MultiInputElement, OutputSink, PipelineClock,
-    TensorDType, TensorLayout, TensorShape,
+    TensorDType, TensorLayout, TensorShape, MOST_PICTURES_AHEAD,
 };
 use g2g_ml::batcher::TensorBatcher;
 
@@ -265,6 +265,20 @@ async fn queued_frames_of_an_ended_input_still_batch() {
         out.caps_changes().is_empty(),
         "every batch stayed full-size"
     );
+}
+
+#[tokio::test]
+async fn an_input_that_runs_ahead_waits_for_the_other() {
+    let mut batcher = TensorBatcher::new(2, slot()).unwrap();
+    let mut out = Collect::default();
+    let frame = |sequence| PipelinePacket::DataFrame(tensor_frame(0, 0, sequence));
+    for sequence in 0..MOST_PICTURES_AHEAD as u64 {
+        assert!(batcher.may_read_input(0));
+        batcher.process(0, frame(sequence), &mut out).await.unwrap();
+    }
+    assert!(!batcher.may_read_input(0) && batcher.may_read_input(1));
+    batcher.process(1, frame(0), &mut out).await.unwrap();
+    assert!(batcher.may_read_input(0));
 }
 
 /// Source emitting `count` 4-byte U8 tensor frames then EOS.

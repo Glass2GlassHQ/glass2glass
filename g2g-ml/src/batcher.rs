@@ -30,7 +30,7 @@ use core::pin::Pin;
 use g2g_core::frame::Frame;
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, G2gError, InputAggregator, MultiInputElement,
-    OutputSink, PipelinePacket,
+    OutputSink, PipelinePacket, MOST_PICTURES_AHEAD,
 };
 
 /// # Example
@@ -178,6 +178,10 @@ impl MultiInputElement for TensorBatcher {
 
     fn input_count(&self) -> usize {
         self.agg.input_count()
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        self.agg.queued(input) < MOST_PICTURES_AHEAD
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {

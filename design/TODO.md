@@ -432,10 +432,6 @@ libraries installed.
 
 ## Transforms and effects
 
-- `concat`: limit the queues of the inputs that wait for their turn, with
-  `may_read_input`.
-- `alphacombine`: go on after a `Flush` on the colour input alone, where it waits
-  forever.
 - **`textoverlay` font backend:** font-variation axes beyond `wght` on the
   shaped horizontal path (cosmic-text exposes only weight); vertical-mode
   shaping if cosmic-text ever grows writing modes.

@@ -13,7 +13,7 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
     BatchMeta, BatchStream, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, Frame,
     FrameTiming, G2gError, InputAggregator, MemoryDomain, MultiInputElement, OutputSink,
-    PipelinePacket, Segment, SystemSlice,
+    PipelinePacket, Segment, SystemSlice, MOST_PICTURES_AHEAD,
 };
 
 use crate::jointflush::{FanInEvent, JointFlush};
@@ -201,7 +201,8 @@ impl MultiInputElement for BatchMux {
     }
 
     fn may_read_input(&self, input: usize) -> bool {
-        self.joint_flush.may_read_input(input).unwrap_or(true)
+        let has_room = self.aggregator.queued(input) < MOST_PICTURES_AHEAD;
+        self.joint_flush.may_read_input(input).unwrap_or(has_room)
     }
 
     fn output_caps(&self) -> Result<Caps, G2gError> {

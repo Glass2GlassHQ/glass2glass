@@ -814,14 +814,22 @@ Two branches of one demuxer or tee can be further apart than an element's limit,
 example when a file has one audio track seconds behind the other. Pausing the branch
 that is ahead would block the demuxer, which then never sends what the other branch
 waits for. So the runner groups the inputs of a node by common upstream node
-(`inputs_by_source`) and pauses a group only when the element pauses all of its open
+(`source_groups`) and pauses a group only when the element pauses all of its open
 inputs. Memory then grows by the distance of the branches in the file, and playback
 does not stop. gst-launch 1.28 with a `queue` per branch stops on such a file once the
-tracks are 2 s apart. A risk remains where the graph
+tracks are 2 s apart.
+
+Two fan-ins can also stop each other. Two files with two tracks each are mixed track by track,
+and in each file another track is ahead: the first mixer pauses file A until B sends, the second
+one pauses B until A sends. So the fan-ins of a graph share `PausedSources`, which has the paused
+groups of each and the groups it waits for. A pause that would close such a circle is not made, and
+that input is read on until the circle is gone (`m3235_mixers_share_sources`). A source that is
+ahead in both mixers is paused as before. A risk remains where the graph
 does not show that two sources depend on each other: one application thread that feeds two
 `appsrc`s with `push_blocking`. If it sends one of them more than the limit, the links and
 the 16 feed slots ahead of the other, the call blocks and the other is never fed. Feed them
-from two threads, or keep them within a second of each other (`m3183_appsrc_feeds`).
+from two threads, or keep them within a second of each other (`m3183_appsrc_feeds`). For
+video beside text a second is `MOST_PICTURES_AHEAD` pictures.
 
 `audiomixer`, `interleave` and `audiointerleave` pause an input more than one second ahead
 of the slowest open one (`at_most_a_second_ahead`). An ended input does not count, and one
@@ -829,21 +837,46 @@ that has sent nothing counts as standing where the output starts. In `audiomixer
 `audiointerleave` a `Gap` moves its input to the end of the gap (`m3183_queued_inputs`).
 `livesync sync=true` pauses its input while it holds a buffer.
 
+Fan-ins that queue pictures take at most `MOST_PICTURES_AHEAD` (32) for one input, about a
+second of them (`m3234_picture_limits`). `smpte`, `streammux`, `shapewipe`, `alphacombine` and the
+batchers count them in `may_read_input`. The PTS-ordered arm counts them itself for every input
+with raw or compressed video caps, so `videocompare`, `textoverlay`, `subpictureoverlay`,
+`ccinsert`, `cccombiner` and `onvifmetadatacombiner` need no code for it. `concat` does not read an
+input before its turn, except after a `Flush` until that input has flushed too.
+
+A subtitle, caption or metadata input can be silent for minutes without a `Gap`.
+`input_is_sparse` is true for such an input. When a video input is paused and a sparse one has sent
+nothing for a second, the arm goes on without the sparse one until its next `Gap` or `Flush`. A cue
+that comes later than that is drawn from the next picture on. The second is measured on the graph's
+clock, so without a clock that can sleep the video waits. Text from the source of the video is
+waited for as long as it takes, since that group is never paused. gst's `textoverlay` waits for ever
+by default (`wait-text=true`).
+
 **A seek flushes the inputs one after another.** `audiomixer`, `interleave`,
 `audiointerleave`, `smpte` and `streammux` pass every packet through `JointFlush`
 (`jointflush.rs`), which counts with `JointRestart` as the PTS-ordered arm does. From the first `Flush` on it holds all packets and pauses the inputs that
 have flushed. Once the other open inputs have flushed too, what they sent before their
 `Flush` is dropped, one `Flush` goes out, and the rest follows. An input that sends more than
-32 frames without a `Flush` has none coming: another source restarted alone. Then nothing
+32 frames or `Gap`s without a `Flush` has none coming: another source restarted alone. Then nothing
 held is lost, a mixer plays on without a `Flush`, and `smpte` and `streammux` send one only
-for the input their output follows. `audiomixer` and `interleave` output the timestamps of
-their inputs, so they also send the first new `Segment`.
+for the input their output follows. `interleave` outputs the timestamps of its inputs, so it
+also sends the first new `Segment`. `audiomixer` places its inputs by running time
+(`padtimeline.rs`, shared with `audiointerleave`) and sends a segment with the start and the
+stream time of the first new one, on which its output starts again (`m3232_audiomixer_running_time`).
 
 The compositors do not hold packets, because one camera that restarts must not stop the
 others. Input 0's `Flush` goes out at once. Its frames then wait for the first new canvas of
 each overlay that has not flushed yet, at most 8 frames as at the start. An overlay that
 flushed before input 0 keeps its canvases until input 0 has flushed, so the first ones are
 shown. An overlay that ended keeps its last canvas (`m3212_fan_in_flushes`).
+
+`funnel` does not hold packets either. It drops what it has queued for an input that flushes, and
+sends the first `Flush` of a seek only. Until the other inputs have flushed it sends no frame, except
+in a live pipeline when one is due (`m3237_funnel_flush`).
+
+`smpte` and `streammux` queue each picture with its caps. New caps go out ahead of the first output
+picture that has them, so a change of size works when it comes on both inputs at the same picture
+(`m3236_smpte_new_caps`).
 
 `cea608mux` treats a new segment the same way: it finishes the pass that is ending with what
 the other field still sends, and only then starts its output timeline over. `ccinsert` sends

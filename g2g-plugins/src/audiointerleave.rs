@@ -17,7 +17,6 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -27,7 +26,6 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError,
     MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
-    Segment,
 };
 
 use crate::audioconvert::{
@@ -36,6 +34,7 @@ use crate::audioconvert::{
 };
 use crate::interleave::ChannelPerInput;
 use crate::jointflush::{FanInEvent, JointFlush};
+use crate::padtimeline::PadTimeline;
 
 const DEFAULT_ALIGNMENT_THRESHOLD_NS: u64 = 40_000_000;
 const DEFAULT_ALIGNMENT_THRESHOLD_TEXT: &str = "40000000";
@@ -44,18 +43,9 @@ const DEFAULT_DISCONT_WAIT_TEXT: &str = "1000000000";
 const DEFAULT_OUTPUT_BUFFER_DURATION_NS: u64 = 10_000_000;
 const DEFAULT_OUTPUT_BUFFER_DURATION_TEXT: &str = "10000000";
 
-#[derive(Debug)]
-struct Run {
-    start: u64,
-    bytes: Vec<u8>,
-}
-
 #[derive(Debug, Default)]
-struct PadTimeline {
-    segment: Option<Segment>,
-    // positions are in samples of the output timeline, and a hole between runs is silence
-    runs: VecDeque<Run>,
-    end: u64,
+struct AlignedPad {
+    timeline: PadTimeline,
     has_started: bool,
     // the pad flushed alone, so its new timestamps are not those of the output
     ignores_timestamps: bool,
@@ -70,52 +60,27 @@ struct AlignmentRule {
     discont_wait_ns: u64,
 }
 
-impl PadTimeline {
-    fn running_time(&self, pts_ns: u64) -> Option<u64> {
-        match &self.segment {
-            Some(segment) => segment.to_running_time(pts_ns),
-            None => Some(pts_ns),
-        }
-    }
-
+impl AlignedPad {
     // where a buffer goes: behind the last one, unless its time is off by the threshold for `discont_wait_ns`
     fn place(&mut self, running_time_ns: u64, sample_rate: u32, rule: AlignmentRule) -> u64 {
         let position = ns_to_samples(running_time_ns, sample_rate);
         if self.ignores_timestamps {
-            return self.end;
+            return self.timeline.end;
         }
         if !self.has_started {
             self.has_started = true;
             return position;
         }
-        if position.abs_diff(self.end) <= ns_to_samples(rule.threshold_ns, sample_rate) {
+        if position.abs_diff(self.timeline.end) <= ns_to_samples(rule.threshold_ns, sample_rate) {
             self.misaligned_since_ns = None;
-            return self.end;
+            return self.timeline.end;
         }
         let since_ns = *self.misaligned_since_ns.get_or_insert(running_time_ns);
         if running_time_ns.abs_diff(since_ns) < rule.discont_wait_ns {
-            return self.end;
+            return self.timeline.end;
         }
         self.misaligned_since_ns = None;
         position
-    }
-
-    // samples before `earliest` are already output or already queued, so they are cut off
-    fn queue(&mut self, start: u64, bytes: &[u8], bytes_per_sample: usize, output_position: u64) {
-        let earliest = self.end.max(output_position);
-        let late_samples = earliest.saturating_sub(start);
-        let late_bytes = usize::try_from(late_samples)
-            .unwrap_or(usize::MAX)
-            .saturating_mul(bytes_per_sample);
-        let Some(bytes) = bytes.get(late_bytes..).filter(|bytes| !bytes.is_empty()) else {
-            return;
-        };
-        let start = start.max(earliest);
-        self.end = start + (bytes.len() / bytes_per_sample) as u64;
-        self.runs.push_back(Run {
-            start,
-            bytes: bytes.to_vec(),
-        });
     }
 }
 
@@ -132,7 +97,7 @@ pub struct AudioInterleave {
     shape: ChannelPerInput,
     alignment: AlignmentRule,
     output_buffer_duration_ns: u64,
-    pads: Vec<PadTimeline>,
+    pads: Vec<AlignedPad>,
     joint_flush: JointFlush,
     output_position: u64,
     sequence: u64,
@@ -148,7 +113,7 @@ impl AudioInterleave {
                 discont_wait_ns: DEFAULT_DISCONT_WAIT_NS,
             },
             output_buffer_duration_ns: DEFAULT_OUTPUT_BUFFER_DURATION_NS,
-            pads: (0..inputs).map(|_| PadTimeline::default()).collect(),
+            pads: (0..inputs).map(|_| AlignedPad::default()).collect(),
             joint_flush: JointFlush::new(inputs),
             output_position: 0,
             sequence: 0,
@@ -165,25 +130,30 @@ impl AudioInterleave {
         }
         let pad = &mut self.pads[input];
         let start = match frame.timing.pts() {
-            None => pad.end.max(self.output_position),
+            None => pad.timeline.end.max(self.output_position),
             Some(pts_ns) => {
                 // a buffer outside the pad's segment is not played
-                let Some(running_time_ns) = pad.running_time(pts_ns) else {
+                let Some(running_time_ns) = pad.timeline.running_time(pts_ns) else {
                     return Ok(());
                 };
                 pad.place(running_time_ns, self.shape.sample_rate, self.alignment)
             }
         };
-        pad.queue(start, bytes, bytes_per_sample, self.output_position);
+        pad.timeline
+            .queue(start, bytes, bytes_per_sample, self.output_position);
         Ok(())
     }
 
     // the samples every open pad has delivered, all that is left once each pad has ended
     fn complete_until(&self) -> u64 {
         let open = self.pads.iter().filter(|pad| !pad.done);
-        open.map(|pad| pad.end)
-            .min()
-            .unwrap_or_else(|| self.pads.iter().map(|pad| pad.end).max().unwrap_or(0))
+        open.map(|pad| pad.timeline.end).min().unwrap_or_else(|| {
+            self.pads
+                .iter()
+                .map(|pad| pad.timeline.end)
+                .max()
+                .unwrap_or(0)
+        })
     }
 
     async fn emit_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
@@ -206,20 +176,10 @@ impl AudioInterleave {
         let silence = silence_byte(self.shape.format);
         let mut block = vec![silence; samples as usize * bytes_per_sample * self.pads.len()];
         for (channel, pad) in self.pads.iter_mut().enumerate() {
-            while let Some(run) = pad.runs.front() {
-                let run_end = run.start + (run.bytes.len() / bytes_per_sample) as u64;
-                let (start, end) = (run.start.max(block_start), run_end.min(block_end));
-                if start < end {
-                    let byte_at = |sample: u64| (sample - run.start) as usize * bytes_per_sample;
-                    let taken = &run.bytes[byte_at(start)..byte_at(end)];
-                    let at = (start - block_start) as usize;
-                    self.shape.write_channel(&mut block, at, channel, taken)?;
-                }
-                if run_end > block_end {
-                    break;
-                }
-                pad.runs.pop_front();
-            }
+            pad.timeline
+                .take_block(block_start..block_end, bytes_per_sample, |at, taken| {
+                    self.shape.write_channel(&mut block, at, channel, taken)
+                })?;
         }
         self.output_position = block_end;
         let pts_ns = samples_to_ns(block_start, self.shape.sample_rate);
@@ -242,9 +202,9 @@ impl AudioInterleave {
         let (input, packet) = match event {
             FanInEvent::AllInputsFlushed => {
                 for pad in &mut self.pads {
-                    *pad = PadTimeline {
+                    *pad = AlignedPad {
                         done: pad.done,
-                        ..PadTimeline::default()
+                        ..AlignedPad::default()
                     };
                 }
                 self.output_position = 0;
@@ -260,14 +220,15 @@ impl AudioInterleave {
             PipelinePacket::DataFrame(frame) => self.receive(input, &frame)?,
             // the runner sends the merged Eos once every pad has ended
             PipelinePacket::Eos => self.pads[input].done = true,
-            PipelinePacket::Segment(segment) => self.pads[input].segment = Some(segment),
+            PipelinePacket::Segment(segment) => self.pads[input].timeline.segment = Some(segment),
             PipelinePacket::Gap {
                 pts_ns,
                 duration_ns,
             } => {
-                let pad = &mut self.pads[input];
-                if let Some(end_ns) = pad.running_time(pts_ns.saturating_add(duration_ns)) {
-                    pad.end = pad.end.max(ns_to_samples(end_ns, self.shape.sample_rate));
+                let timeline = &mut self.pads[input].timeline;
+                if let Some(end_ns) = timeline.gap_end(pts_ns, duration_ns) {
+                    let end = ns_to_samples(end_ns, self.shape.sample_rate);
+                    timeline.end = timeline.end.max(end);
                 }
             }
             PipelinePacket::CapsChanged(caps) => self.shape.accept_input(&caps)?,
@@ -338,7 +299,7 @@ impl MultiInputElement for AudioInterleave {
     }
 
     fn may_read_input(&self, input: usize) -> bool {
-        let position = |pad: &PadTimeline| pad.end.max(self.output_position);
+        let position = |pad: &AlignedPad| pad.timeline.end.max(self.output_position);
         let open = self.pads.iter().filter(|pad| !pad.done);
         self.joint_flush.may_read_input(input).unwrap_or_else(|| {
             at_most_a_second_ahead(

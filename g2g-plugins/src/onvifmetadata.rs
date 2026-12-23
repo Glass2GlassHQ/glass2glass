@@ -1102,6 +1102,10 @@ impl MultiInputElement for OnvifMetadataCombiner {
         true
     }
 
+    fn input_is_sparse(&self, input: usize) -> bool {
+        input == Self::METADATA
+    }
+
     fn output_follows_input(&self) -> Option<usize> {
         Some(Self::VIDEO)
     }

@@ -27,9 +27,9 @@ use alloc::vec::Vec;
 use g2g_core::log::Target;
 use g2g_core::{
     g2g_error, shifted_ns, AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
-    ElementMetadata, Frame, FrameTiming, G2gError, InputAggregator, MultiInputElement,
-    OpenedSegment, OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, Segment,
-    TagNamespace, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    ElementMetadata, Frame, FrameTiming, G2gError, InputAggregator, JointRestart,
+    MultiInputElement, OpenedSegment, OutputSink, PipelinePacket, PropError, PropValue,
+    PropertySpec, Segment, TagNamespace, VideoCodec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
@@ -666,6 +666,8 @@ pub struct InterleaveMux {
     /// every contributor has one queued.
     agg: InputAggregator<Frame>,
     deadline: LiveMuxDeadline,
+    // the inputs of one seek flush one after another
+    flushes: JointRestart,
 }
 
 impl InterleaveMux {
@@ -677,6 +679,7 @@ impl InterleaveMux {
             configured: vec![None; inputs],
             agg: InputAggregator::new(inputs),
             deadline: LiveMuxDeadline::default(),
+            flushes: JointRestart::new(inputs),
         }
     }
 
@@ -769,6 +772,16 @@ impl MultiInputElement for InterleaveMux {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
+            if self.flushes.is_settled() {
+                self.flushes.reset();
+            }
+            let is_frame_or_gap = matches!(
+                packet,
+                PipelinePacket::DataFrame(_) | PipelinePacket::Gap { .. }
+            );
+            if is_frame_or_gap && self.flushes.awaits(input) {
+                self.flushes.note_frame(input);
+            }
             match packet {
                 // M204: buffer the frame; release any now globally-earliest
                 // frames (every contributor has a head) in PTS order.
@@ -781,13 +794,31 @@ impl MultiInputElement for InterleaveMux {
                 // ends and emits the single merged Eos). M204: mark the input
                 // ended so the merge can release frames held waiting on it, and
                 // flush everything once the last input ends.
-                PipelinePacket::Eos => self.agg.mark_ended(input),
-                // Control packets (Segment, Flush, ...) carry no frame to order;
+                PipelinePacket::Eos => {
+                    self.agg.mark_ended(input);
+                    self.flushes.note_end(input);
+                }
+                PipelinePacket::Flush => {
+                    self.agg.clear(input);
+                    let another_input_flushed_first = self.flushes.awaits(input);
+                    self.flushes.note_restart(input);
+                    if another_input_flushed_first {
+                        return Ok(());
+                    }
+                    out.push(PipelinePacket::Flush).await?;
+                    return Ok(());
+                }
+                // Control packets (Segment, ...) carry no frame to order;
                 // forward straight through.
                 other => {
                     out.push(other).await?;
                     return Ok(());
                 }
+            }
+            // what an input sent before a seek does not go out behind the first `Flush`
+            let times_out = self.tick_interval_ns().is_some();
+            if self.flushes.is_waiting() && !times_out {
+                return Ok(());
             }
             while let Some((_, frame)) = self
                 .agg

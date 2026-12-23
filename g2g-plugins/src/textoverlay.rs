@@ -2443,6 +2443,10 @@ impl MultiInputElement for TextOverlayN {
         true
     }
 
+    fn input_is_sparse(&self, input: usize) -> bool {
+        input == Self::TEXT
+    }
+
     /// The merged output is the video pad's stream (identity passthrough with
     /// text painted on), so the solver derives the output caps from pad 0.
     fn output_follows_input(&self) -> Option<usize> {

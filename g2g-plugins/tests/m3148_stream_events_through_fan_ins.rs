@@ -181,12 +181,6 @@ const KNOWN: &[Known<Scenario>] = &[
     ),
     known(
         "funnel",
-        Scenario::FlushingSeek,
-        Every,
-        Deliberate(ForwardsEveryInput),
-    ),
-    known(
-        "funnel",
         Scenario::SegmentBack,
         Every,
         Deliberate(ForwardsEveryInput),
@@ -257,12 +251,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Scenario::FlushingSeek,
         Every,
         Deliberate(WritesOneFile),
-    ),
-    known(
-        "smpte",
-        Scenario::CapsChange,
-        Every,
-        Deliberate(RefusesNewCaps),
     ),
     known("smpte", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known("streammux", Scenario::Gap, Every, Deliberate(OwnTimeline)),

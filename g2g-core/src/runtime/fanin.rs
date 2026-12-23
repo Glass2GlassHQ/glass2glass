@@ -489,6 +489,9 @@ pub trait DynMultiInputElement: ElementBound {
     }
     fn forwards_caps_changes(&self) -> bool;
     fn may_read_input(&self, input: usize) -> bool;
+    fn input_is_sparse(&self, _input: usize) -> bool {
+        false
+    }
     /// Dyn-safe mirror of [`MultiInputElement::output_batches_inputs`].
     fn output_batches_inputs(&self) -> bool {
         false
@@ -646,6 +649,10 @@ impl<T: MultiInputElement> DynMultiInputElement for T {
 
     fn may_read_input(&self, input: usize) -> bool {
         MultiInputElement::may_read_input(self, input)
+    }
+
+    fn input_is_sparse(&self, input: usize) -> bool {
+        MultiInputElement::input_is_sparse(self, input)
     }
 
     fn output_batches_inputs(&self) -> bool {
@@ -900,6 +907,10 @@ impl MultiInputElement for MuxRef<'_> {
         self.0.may_read_input(input)
     }
 
+    fn input_is_sparse(&self, input: usize) -> bool {
+        self.0.input_is_sparse(input)
+    }
+
     fn output_batches_inputs(&self) -> bool {
         self.0.output_batches_inputs()
     }
@@ -1013,6 +1024,10 @@ impl<'b> DynMultiInputElement for &'b mut (dyn DynMultiInputElement + 'b) {
 
     fn may_read_input(&self, input: usize) -> bool {
         (**self).may_read_input(input)
+    }
+
+    fn input_is_sparse(&self, input: usize) -> bool {
+        (**self).input_is_sparse(input)
     }
 
     fn output_batches_inputs(&self) -> bool {
