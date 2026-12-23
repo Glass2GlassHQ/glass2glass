@@ -146,13 +146,15 @@ impl StartCodeCodec for Mpeg4VideoCodec {
 // the `video_object_layer` fields ahead of `fixed_vop_rate`
 struct LayerPrefix {
     pixel_aspect: PixelAspect,
+    may_have_b_vops: bool,
     shape: u32,
     vop_time_increment_resolution: u32,
 }
 
 fn parse_layer_prefix(bits: &mut BitReader) -> Option<LayerPrefix> {
     bits.skip_bits(1)?; // random_accessible_vol
-    bits.skip_bits(8)?; // video_object_type_indication
+    const SIMPLE_OBJECT_TYPE: u32 = 1;
+    let mut may_have_b_vops = bits.read_bits(8)? != SIMPLE_OBJECT_TYPE; // video_object_type_indication
 
     let verid = if bits.read_bit()? == 1 {
         let verid = bits.read_bits(4)?;
@@ -175,7 +177,7 @@ fn parse_layer_prefix(bits: &mut BitReader) -> Option<LayerPrefix> {
     if bits.read_bit()? == 1 {
         // vol_control_parameters
         bits.skip_bits(2)?; // chroma_format
-        bits.skip_bits(1)?; // low_delay
+        may_have_b_vops = bits.read_bit()? == 0; // low_delay
         if bits.read_bit()? == 1 {
             bits.skip_bits(VBV_PARAMETERS_BITS)?;
         }
@@ -190,9 +192,21 @@ fn parse_layer_prefix(bits: &mut BitReader) -> Option<LayerPrefix> {
     bits.skip_bits(1)?; // marker_bit
     Some(LayerPrefix {
         pixel_aspect,
+        may_have_b_vops,
         shape,
         vop_time_increment_resolution,
     })
+}
+
+fn layer_prefix(input: &[u8]) -> Option<LayerPrefix> {
+    start_code_units(input)
+        .filter(|(code, _)| VIDEO_OBJECT_LAYER_START_CODES.contains(code))
+        .find_map(|(_, payload)| parse_layer_prefix(&mut BitReader::new(payload)))
+}
+
+// how many pictures decode ahead of ones shown before them, `None` without a VOL header
+pub(crate) fn reorder_depth(config: &[u8]) -> Option<usize> {
+    layer_prefix(config).map(|layer| usize::from(layer.may_have_b_vops))
 }
 
 /// Parse a `video_object_layer` header payload (the bytes after its start code)
@@ -204,6 +218,7 @@ fn parse_video_object_layer(payload: &[u8]) -> Option<VideoGeometry> {
         pixel_aspect,
         shape,
         vop_time_increment_resolution,
+        ..
     } = parse_layer_prefix(&mut bits)?;
 
     let framerate = if bits.read_bit()? == 1 {
@@ -276,9 +291,7 @@ pub(crate) struct PackedVops {
 
 impl PackedVops {
     pub(crate) fn observe_layer_header(&mut self, input: &[u8]) {
-        if let Some(resolution) = start_code_units(input)
-            .filter(|(code, _)| VIDEO_OBJECT_LAYER_START_CODES.contains(code))
-            .find_map(|(_, payload)| parse_layer_prefix(&mut BitReader::new(payload)))
+        if let Some(resolution) = layer_prefix(input)
             .map(|layer| layer.vop_time_increment_resolution)
             .filter(|resolution| *resolution > 0)
         {

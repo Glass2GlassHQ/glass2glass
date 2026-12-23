@@ -2632,6 +2632,7 @@ fn reorder_depth(codec: MkvCodec, codec_private: &[u8]) -> Option<usize> {
         MkvCodec::H264 => (VideoCodec::H264, crate::annexb::parse_avcc(codec_private)),
         MkvCodec::H265 => (VideoCodec::H265, crate::annexb::parse_hvcc(codec_private)),
         MkvCodec::H266 => (VideoCodec::H266, crate::annexb::parse_vvcc(codec_private)),
+        MkvCodec::Mpeg4Part2 => return crate::mpeg4videoparse::reorder_depth(codec_private),
         _ => return None,
     };
     let record = record.ok()?;

@@ -974,13 +974,14 @@ record's parameter sets prepended on keyframes, ffmpeg's `h264_mp4toannexb`
 discipline. The whole-block length walk is validated exactly, so a nonstandard
 Annex-B block passes through unchanged instead of being mis-framed.
 
-Matroska blocks carry presentation times only, so for an H.264 or H.265 track
-with a `DefaultDuration` the parser derives each frame's decode time the way
-gst's `h264timestamper` does. It holds frames to the track's reorder depth, the
-SPS's declared `max_num_reorder_frames` or `sps_max_num_reorder_pics`, else the
-H.264 level's DPB bound, and stamps each frame it releases with the smallest
-presentation time still pending. Every track's timestamps move later by that
-depth times `DefaultDuration`, so the first decode time is not below zero.
+Matroska blocks carry presentation times only, so for an H.264, H.265, H.266 or MPEG-4 Part 2
+track with a `DefaultDuration` the parser derives each frame's decode time. It holds frames
+to the track's reorder depth, the SPS's declared `max_num_reorder_frames` or
+`sps_max_num_reorder_pics`, else the H.264 level's DPB bound, and one frame for MPEG-4 unless
+the VOL header rules out B-VOPs. Every track's timestamps move later by that depth times
+`DefaultDuration`, so the first decode time is not below zero. A frame decodes when the one that
+many places ahead in presentation order is shown, as ffmpeg has it, which holds at a variable
+frame rate too (`m3314_mkv_decode_times`).
 Stream time and seek targets count from the stream start, so neither moves, and
 the Cues lookup subtracts the shift. The reported duration counts from the stream start
 too: the Segment `Duration` plus the shift, less the first frame's time, so a
