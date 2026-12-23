@@ -774,6 +774,10 @@ impl<B: HardwareDecoder> AsyncElement for HardwareDec<B> {
                     self.input_stamps.add_segment(segment, out).await?;
                     Ok(())
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.input_stamps.add_gap(gap, out).await?;
+                    Ok(())
+                }
                 other => {
                     out.push(other).await?;
                     Ok(())

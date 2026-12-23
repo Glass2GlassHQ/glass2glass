@@ -178,10 +178,6 @@ impl DecoderInputs {
             .await
     }
 
-    #[cfg(all(
-        any(target_os = "linux", target_os = "macos", windows),
-        feature = "ffmpeg"
-    ))]
     pub(crate) async fn add_gap(
         &mut self,
         gap: PipelinePacket,

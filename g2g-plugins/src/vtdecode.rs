@@ -536,6 +536,9 @@ impl AsyncElement for VtDecode {
                 PipelinePacket::Segment(seg) => {
                     self.input_stamps.add_segment(seg, out).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.input_stamps.add_gap(gap, out).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

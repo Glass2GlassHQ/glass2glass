@@ -26,6 +26,7 @@ use openh264::OpenH264API;
 use crate::decoderinputs::DecoderInputs;
 use crate::heldpictures::HeldPictures;
 use crate::inputstamp::InputStamp;
+use crate::ptsmap::PendingByPts;
 
 struct DecodedPicture {
     width: u32,
@@ -109,7 +110,7 @@ pub struct OpenH264Dec {
     // openh264 hands pictures out in presentation order, so each takes the earliest pts still held
     held: HeldPictures,
     input_stamps: DecoderInputs,
-    last_timing: FrameTiming,
+    durations: PendingByPts<u64>,
     sequence: u64,
     configured: bool,
 }
@@ -142,7 +143,7 @@ impl OpenH264Dec {
             last_sps: None,
             held: HeldPictures::default(),
             input_stamps: DecoderInputs::default(),
-            last_timing: FrameTiming::default(),
+            durations: PendingByPts::default(),
             sequence: 0,
             configured: false,
         }
@@ -196,12 +197,12 @@ impl OpenH264Dec {
     async fn emit(
         &mut self,
         pictures: Vec<DecodedPicture>,
-        timing: FrameTiming,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         for picture in pictures {
             let pts_ns = self.held.take_earliest().unwrap_or(FrameTiming::PTS_NONE);
             let input = self.input_stamps.take(pts_ns);
+            let duration_ns = self.durations.take(pts_ns).unwrap_or(0);
             if !input.segment_presents(pts_ns) {
                 continue;
             }
@@ -224,8 +225,11 @@ impl OpenH264Dec {
                 timing: FrameTiming {
                     pts_ns,
                     dts_ns: pts_ns,
+                    duration_ns,
+                    capture_ns: pts_ns,
                     arrival_ns: input.arrival_ns,
-                    ..timing
+                    keyframe: true,
+                    ..FrameTiming::default()
                 },
                 sequence: self.sequence,
                 meta: input.meta,
@@ -326,6 +330,7 @@ impl AsyncElement for OpenH264Dec {
                         self.held
                             .fed_access_unit(VideoCodec::H264, access_unit, pts_ns);
                         self.input_stamps.insert(pts_ns, InputStamp::of(&frame));
+                        self.durations.insert(pts_ns, frame.timing.duration_ns);
                     }
                     let sps = sequence_parameter_set(access_unit);
                     // openh264 drops the picture it holds back when a different SPS starts a new sequence
@@ -341,8 +346,7 @@ impl AsyncElement for OpenH264Dec {
                         self.last_sps = Some(sps.to_vec());
                     }
                     pictures.extend(self.decode(access_unit, pts_ns)?);
-                    self.last_timing = frame.timing;
-                    self.emit(pictures, frame.timing, out).await?;
+                    self.emit(pictures, out).await?;
                 }
                 PipelinePacket::CapsChanged(Caps::CompressedVideo {
                     framerate,
@@ -358,17 +362,20 @@ impl AsyncElement for OpenH264Dec {
                 PipelinePacket::Segment(segment) => {
                     self.input_stamps.add_segment(segment, out).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.input_stamps.add_gap(gap, out).await?;
+                }
                 // a B-frame stream holds its last pictures back until the end
                 PipelinePacket::Eos => {
                     let pictures = self.drain()?;
-                    let timing = self.last_timing;
-                    self.emit(pictures, timing, out).await?;
+                    self.emit(pictures, out).await?;
                     self.input_stamps.send_all_segments(out).await?;
                 }
                 PipelinePacket::Flush => {
                     self.drain_and_reopen()?;
                     self.last_sps = None;
                     self.held.clear();
+                    self.durations = PendingByPts::default();
                     self.input_stamps.flush(out).await?;
                 }
                 other => {

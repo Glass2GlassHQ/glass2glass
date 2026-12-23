@@ -439,6 +439,9 @@ impl AsyncElement for WebCodecsDecode {
                 PipelinePacket::Segment(seg) => {
                     self.inputs.add_segment(seg, out).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.inputs.add_gap(gap, out).await?;
+                }
                 // future PipelinePacket variants: forward unchanged.
                 other => {
                     out.push(other).await?;

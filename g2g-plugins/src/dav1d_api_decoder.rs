@@ -435,6 +435,9 @@ macro_rules! dav1d_api_decoder {
                         PipelinePacket::Segment(segment) => {
                             self.input_stamps.add_segment(segment, out).await?;
                         }
+                        gap @ PipelinePacket::Gap { .. } => {
+                            self.input_stamps.add_gap(gap, out).await?;
+                        }
                         PipelinePacket::Eos => {
                             // A reordering stream holds its tail pictures back
                             // (M1003): drain them before the sentinel, so the

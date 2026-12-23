@@ -693,6 +693,10 @@ impl AsyncElement for MediaCodecDec {
                     self.input_stamps.add_segment(seg, out).await?;
                     return Ok(());
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.input_stamps.add_gap(gap, out).await?;
+                    return Ok(());
+                }
                 other => {
                     out.push(other).await?;
                     return Ok(());

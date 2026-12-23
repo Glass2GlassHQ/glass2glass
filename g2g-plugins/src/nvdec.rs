@@ -1898,6 +1898,9 @@ impl AsyncElement for NvDec {
                 PipelinePacket::Segment(segment) => {
                     self.input_stamps.add_segment(segment, out).await?;
                 }
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.input_stamps.add_gap(gap, out).await?;
+                }
                 PipelinePacket::Flush => {
                     // an end-of-stream packet resets NVDEC's parser, references and display queue included
                     drop(self.parse(&[], 0, true)?);

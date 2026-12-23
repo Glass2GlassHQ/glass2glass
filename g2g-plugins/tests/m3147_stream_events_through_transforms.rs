@@ -576,9 +576,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(KeepsHistory),
     ),
     known("lamemp3enc", Scenario::Gap, Every, NewBug),
-    known("openh264dec", Scenario::CapsChange, Every, NewBug),
-    known("openh264dec", Scenario::SegmentBack, Every, NewBug),
-    known("openh264dec", Scenario::Gap, Every, NewBug),
     known(
         "mfh264dec",
         Scenario::Gap,
