@@ -52,16 +52,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use g2g_core::caps::framerate_q16_period_ns;
+use g2g_core::element::BoxFuture;
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
 use g2g_core::meta::FrameMetaSet;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
     MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Rate, RawVideoFormat, Segment,
+    PropValue, PropertySpec, Rate, RawVideoFormat,
 };
 
-use crate::access_unit::lowers_start;
 use crate::messagemeta::next_output_meta;
 use crate::pixel::{frame_byte_size, planar_planes};
 
@@ -423,7 +423,6 @@ pub struct Deinterlace {
     /// The frame that last left the window, whose buffer the next yadif output
     /// is written into.
     spare: Option<MemoryDomain>,
-    last_segment: Option<Segment>,
 }
 
 impl Default for Deinterlace {
@@ -453,7 +452,6 @@ impl Deinterlace {
             cur: None,
             next: None,
             spare: None,
-            last_segment: None,
         }
     }
 
@@ -562,22 +560,12 @@ impl Deinterlace {
         let active = weaves(self.mode, caps);
         if active {
             let (format, w, h, rate) = weavable.ok_or(G2gError::CapsMismatch)?;
-            // A geometry change invalidates the held window: its frames are the
-            // old size and cannot be combined with the new ones.
-            if self.input.as_ref().map(|(f, w, h, _)| (*f, *w, *h)) != Some((format, w, h)) {
-                self.prev = None;
-                self.cur = None;
-                self.next = None;
-            }
             self.layout = components(format, w as usize, h as usize);
             self.wide_samples = format.bytes_per_sample() == 2;
             self.frame_bytes = frame_byte_size(format, w, h);
             self.field_step_ns = half_frame_period_ns(&rate);
             self.input = Some((format, w, h, rate));
         } else {
-            self.prev = None;
-            self.cur = None;
-            self.next = None;
             self.input = None;
         }
         if active != self.active {
@@ -695,9 +683,7 @@ impl Deinterlace {
         self.cur = self.next.take();
         self.next = self.cur.as_ref().map(Held::share);
         self.emit_yadif_window(out).await?;
-        self.prev = None;
-        self.cur = None;
-        self.next = None;
+        self.reset_timeline();
         Ok(())
     }
 }
@@ -981,21 +967,7 @@ impl AsyncElement for Deinterlace {
                 }
                 PipelinePacket::Flush => {
                     self.last_caps = None;
-                    self.prev = None;
-                    self.cur = None;
-                    self.next = None;
                     out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Segment(seg) => {
-                    let same_timeline = self
-                        .last_segment
-                        .is_some_and(|last| lowers_start(&last, &seg));
-                    // the held frame is timed by the segment before this one
-                    if !same_timeline {
-                        self.finish_yadif_window(out).await?;
-                    }
-                    self.last_segment = Some(seg);
-                    out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 PipelinePacket::Eos => {
                     self.finish_yadif_window(out).await?;
@@ -1006,6 +978,19 @@ impl AsyncElement for Deinterlace {
             }
             Ok(())
         })
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_yadif_window(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        self.prev = None;
+        self.cur = None;
+        self.next = None;
     }
 
     fn properties(&self) -> &'static [PropertySpec] {

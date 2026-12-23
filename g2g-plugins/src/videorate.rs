@@ -88,6 +88,8 @@ pub struct VideoRate {
     emitted: u64,
     drop_only: bool,
     last_segment: Option<Segment>,
+    // the held frame of an input whose size has changed since
+    replaced: Option<(Caps, Frame)>,
 }
 
 impl VideoRate {
@@ -112,6 +114,7 @@ impl VideoRate {
             emitted: 0,
             drop_only: false,
             last_segment: None,
+            replaced: None,
         }
     }
 
@@ -131,6 +134,7 @@ impl VideoRate {
             emitted: 0,
             drop_only: false,
             last_segment: None,
+            replaced: None,
         }
     }
 
@@ -147,9 +151,8 @@ impl VideoRate {
             .as_ref()
             .is_some_and(|input| frame_geometry(input) != Some(geometry));
         if resized {
-            self.prev = None;
+            self.replaced = self.take_held();
             self.next_pts = None;
-            self.last_caps = None;
         }
         self.input = Some(caps.clone());
         Ok(())
@@ -163,17 +166,18 @@ impl VideoRate {
         output
     }
 
-    /// Return the output caps to push if they differ from the last emitted,
-    /// recording them. Synchronous so it doesn't hold a borrow across an
-    /// await.
-    fn caps_to_emit(&mut self, input_caps: &Caps) -> Option<Caps> {
-        let caps = self.output_caps(input_caps);
+    async fn send(
+        &mut self,
+        caps: Caps,
+        frame: Frame,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
         if self.last_caps.as_ref() != Some(&caps) {
-            self.last_caps = Some(caps.clone());
-            Some(caps)
-        } else {
-            None
+            out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
+            self.last_caps = Some(caps);
         }
+        out.push(PipelinePacket::DataFrame(frame)).await?;
+        Ok(())
     }
 
     // false for a slot the first frame of `segment` fills
@@ -185,23 +189,20 @@ impl VideoRate {
     }
 
     // the held frame once, since only a later frame says how many slots it fills
-    async fn finish_held(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let Some(mut held) = self.prev.take() else {
-            return Ok(());
-        };
+    fn take_held(&mut self) -> Option<(Caps, Frame)> {
+        let mut held = self.prev.take()?;
         let slot = self.next_pts.unwrap_or(held.pts_ns);
-        self.emit_held(&mut held, slot, out).await
+        Some(self.repeat(&mut held, slot))
     }
 
-    async fn emit_held(
-        &mut self,
-        held: &mut HeldFrame,
-        slot_pts: u64,
-        out: &mut dyn OutputSink,
-    ) -> Result<(), G2gError> {
-        if let Some(caps) = self.caps_to_emit(&held.input_caps) {
-            out.push(PipelinePacket::CapsChanged(caps)).await?;
+    async fn finish_held(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        match self.take_held() {
+            Some((caps, frame)) => self.send(caps, frame, out).await,
+            None => Ok(()),
         }
+    }
+
+    fn repeat(&mut self, held: &mut HeldFrame, slot_pts: u64) -> (Caps, Frame) {
         let frame = Frame {
             domain: held.domain.share(),
             timing: FrameTiming {
@@ -217,8 +218,7 @@ impl VideoRate {
             meta: next_output_meta(&mut held.meta),
         };
         self.emitted += 1;
-        out.push(PipelinePacket::DataFrame(frame)).await?;
-        Ok(())
+        (self.output_caps(&held.input_caps), frame)
     }
 }
 
@@ -328,8 +328,6 @@ impl AsyncElement for VideoRate {
         if !self.auto && self.rate_q16 == 0 {
             return Err(G2gError::CapsMismatch);
         }
-        // g2g's runner reconfigures before it delivers the mid-stream CapsChanged,
-        // so a held frame of the old geometry must be dropped here.
         self.accept_input(absolute_caps)?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -365,6 +363,9 @@ impl AsyncElement for VideoRate {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            if let Some((caps, frame)) = self.replaced.take() {
+                self.send(caps, frame, out).await?;
+            }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     // An auto instance with no downstream framerate pin never
@@ -381,14 +382,10 @@ impl AsyncElement for VideoRate {
                             return Ok(());
                         };
                         self.next_pts = Some(after);
-                        if let Some(caps) = self.caps_to_emit(&input_caps) {
-                            out.push(PipelinePacket::CapsChanged(caps)).await?;
-                        }
                         let sequence = self.emitted;
                         self.emitted += 1;
-                        out.push(PipelinePacket::DataFrame(Frame { sequence, ..frame }))
-                            .await?;
-                        return Ok(());
+                        let caps = self.output_caps(&input_caps);
+                        return self.send(caps, Frame { sequence, ..frame }, out).await;
                     }
                     let mut cur_domain = frame.domain;
                     cur_domain.make_shareable();
@@ -406,7 +403,8 @@ impl AsyncElement for VideoRate {
                     };
                     if let Some(mut held) = self.prev.take() {
                         for slot in slots {
-                            self.emit_held(&mut held, slot, out).await?;
+                            let (caps, frame) = self.repeat(&mut held, slot);
+                            self.send(caps, frame, out).await?;
                         }
                     }
                     self.next_pts = Some(new_next);
