@@ -16,7 +16,7 @@ use g2g_core::{
     g2g_error, g2g_warn, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ColorRange,
     Colorimetry, ConfigureOutcome, Dim, ElementMetadata, Frame, FrameTiming, G2gError,
     MultiInputElement, OutputSink, PipelineClock, PipelinePacket, PixelAspect, ProResVariant,
-    PropError, PropValue, PropertySpec, Rate, VideoCodec,
+    PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec,
 };
 
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
@@ -25,14 +25,14 @@ use crate::h264parse::{parse_h264_sps_head, H264_NAL_SPS};
 use crate::jpeg2000::{
     codestream_of, image_size_fields, jpeg2000_frame_length, ImageSize, Jp2Header,
 };
-use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
+use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY};
 use crate::matroska::{has_prores_frame_header, prores_frame_with_header, PRORES_FRAME_HEADER_LEN};
 use crate::mpeg2video::{parse_sequence_header, sequence_profile};
 use crate::mux::{push_muxed_bytes, push_muxed_overwrite, refused_input, refused_input_because};
 use crate::mxf::{Rational, PRORES_CODING};
 use crate::mxfwrite::{
     edit_rate, AvcProfile, ChromaSubsampling, CodingLabel, ContentPackage, FileIdentity, MxfWriter,
-    PictureCoding, PictureComponents, PictureEssence, PictureScan, SoundEssence,
+    PictureCoding, PictureComponents, PictureEssence, PictureScan, SoundEssence, SoundMapping,
 };
 
 // sound alone is cut at ffmpeg's and gst's default picture rate
@@ -185,6 +185,7 @@ impl SoundTrack {
     // silence stands in for samples that never came
     fn take(&mut self, samples: u64) -> Vec<u8> {
         let block = self.essence.block_bytes();
+        let silence = self.essence.mapping.silence();
         let wanted_bytes = samples as usize * block;
         let mut bytes = Vec::with_capacity(wanted_bytes);
         while bytes.len() < wanted_bytes {
@@ -193,10 +194,10 @@ impl SoundTrack {
             match self.runs.front_mut() {
                 Some(SoundRun::Silence(run)) if *run > left => {
                     *run -= left;
-                    bytes.resize(wanted_bytes, 0);
+                    bytes.resize(wanted_bytes, silence);
                 }
                 Some(SoundRun::Silence(run)) => {
-                    bytes.resize(bytes.len() + *run as usize * block, 0);
+                    bytes.resize(bytes.len() + *run as usize * block, silence);
                     self.runs.pop_front();
                 }
                 Some(SoundRun::Samples(run)) => {
@@ -208,7 +209,7 @@ impl SoundTrack {
                 None => {
                     self.placed_samples += left;
                     self.pending_samples += left;
-                    bytes.resize(wanted_bytes, 0);
+                    bytes.resize(wanted_bytes, silence);
                 }
             }
         }
@@ -241,6 +242,7 @@ enum Route {
 #[derive(Debug)]
 pub struct MxfMux {
     formats: Vec<Option<InputFormat>>,
+    pcm_mapping: SoundMapping,
     // set by the first packet, once every input has its format
     routes: Vec<Route>,
     picture: Option<PictureTrack>,
@@ -257,6 +259,7 @@ impl MxfMux {
         assert!(inputs > 0, "MxfMux needs at least one input");
         Self {
             formats: alloc::vec![None; inputs],
+            pcm_mapping: SoundMapping::Wave,
             routes: Vec::new(),
             picture: None,
             sounds: Vec::new(),
@@ -823,6 +826,20 @@ fn random_number() -> u64 {
         .finish()
 }
 
+const AES3_SAMPLE_BYTES: usize = 3;
+const SOUND_MAPPINGS: [(&str, SoundMapping); 2] =
+    [("wave", SoundMapping::Wave), ("aes3", SoundMapping::Aes3)];
+
+static MXFMUX_PROPS: &[PropertySpec] = &[
+    PropertySpec::new(
+        "sound-mapping",
+        PropKind::Str,
+        "how PCM sound is stored, SMPTE ST 382: wave (Broadcast Wave), or aes3 for samples of 16 or 24 bits",
+    )
+    .with_default("wave"),
+    LIVE_MUX_LATENCY_PROPERTY,
+];
+
 impl MultiInputElement for MxfMux {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -868,7 +885,7 @@ impl MultiInputElement for MxfMux {
         absolute_caps: &Caps,
     ) -> Result<ConfigureOutcome, G2gError> {
         let muxer = short_type_name::<Self>();
-        let format =
+        let mut format =
             InputFormat::of(absolute_caps).ok_or_else(|| refused_input(muxer, absolute_caps))?;
         let refused = |reason| Err(refused_input_because(muxer, absolute_caps, reason));
         if self.writer.is_some() && self.formats[input] != Some(format) {
@@ -883,6 +900,14 @@ impl MultiInputElement for MxfMux {
         if is_picture(&format) && other_picture {
             return refused("the file has one picture track");
         }
+        if let InputFormat::Sound(sound) = &mut format {
+            if self.pcm_mapping == SoundMapping::Aes3 && sound.sample_bytes > AES3_SAMPLE_BYTES {
+                return refused("an AES3 sample has at most 24 bits");
+            }
+            if sound.mapping == SoundMapping::Wave {
+                sound.mapping = self.pcm_mapping;
+            }
+        }
         self.formats[input] = Some(format);
         Ok(ConfigureOutcome::Accepted)
     }
@@ -895,7 +920,7 @@ impl MultiInputElement for MxfMux {
         ElementMetadata::new(
             "MXF muxer",
             "Codec/Muxer",
-            "Muxes H.264, MPEG-2, JPEG 2000 or ProRes video and PCM audio into an OP1a MXF file",
+            "Muxes H.264, MPEG-2, JPEG 2000 or ProRes video and PCM or A-law audio into an OP1a MXF file",
             crate::AARON_BOXER,
         )
     }
@@ -909,15 +934,31 @@ impl MultiInputElement for MxfMux {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        LIVE_MUX_PROPS
+        MXFMUX_PROPS
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        self.deadline.set_property(name, value)
+        match name {
+            // an input's format has it from the moment its caps are known
+            "sound-mapping" if self.formats.iter().any(Option::is_some) => Err(PropError::ReadOnly),
+            "sound-mapping" => {
+                let name = value.as_str().ok_or(PropError::Type)?;
+                let known = SOUND_MAPPINGS.iter().find(|(known, _)| *known == name);
+                self.pcm_mapping = known.ok_or(PropError::Value)?.1;
+                Ok(())
+            }
+            _ => self.deadline.set_property(name, value),
+        }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        self.deadline.get_property(name)
+        match name {
+            "sound-mapping" => SOUND_MAPPINGS
+                .iter()
+                .find(|(_, mapping)| *mapping == self.pcm_mapping)
+                .map(|(name, _)| PropValue::Str((*name).into())),
+            _ => self.deadline.get_property(name),
+        }
     }
 
     fn process<'a>(
@@ -992,6 +1033,14 @@ mod tests {
         place(&mut early, &ten_ms_of(3), START_NS + 5 * MS_NS);
         assert_eq!(early.take(240), alloc::vec![2; 480]);
         assert_eq!(early.take(480), ten_ms_of(3));
+    }
+
+    #[test]
+    fn the_silence_of_alaw_decodes_to_zero() {
+        let mut sound = SoundTrack::new(SoundEssence::new(AudioFormat::Alaw, 1, 8_000).unwrap());
+        place(&mut sound, &[1; 80], START_NS + 5 * MS_NS);
+        assert_eq!(sound.take(40), [0xd5; 40]);
+        assert_eq!(sound.take(120)[80..], [0xd5; 40]);
     }
 
     #[test]

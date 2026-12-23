@@ -364,7 +364,7 @@ libraries installed.
 - **`atscmux`:** E-AC-3 streams with associated services in independent
   substreams 1 to 3, which needs their `bsmod`, the event tables
   (EIT, ETT), and a rating table (RRT).
-- **`mxfmux`:** VC-3 and D-10 pictures, A-law and AES3 sound,
+- **`mxfmux`:** VC-3 and D-10 pictures,
   VANC, OP-Atom, the picture's colorimetry labels, start timecode from the
   frames, one edit unit for the two fields of an H.264 field picture pair, and
   the AVC-Intra picture coding labels.

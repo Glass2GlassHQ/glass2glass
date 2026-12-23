@@ -53,6 +53,7 @@ const PRODUCT_UID_TAG: u16 = 0x3c05;
 const MODIFICATION_DATE_TAG: u16 = 0x3c06;
 const THIS_GENERATION_UID_TAG: u16 = 0x3c09;
 const LOCKED_TAG: u16 = 0x3d02;
+const SOUND_CODING_TAG: u16 = 0x3d06;
 const AVERAGE_BYTES_PER_SECOND_TAG: u16 = 0x3d09;
 const BLOCK_ALIGN_TAG: u16 = 0x3d0a;
 const INDEX_SID_TAG: u16 = 0x3f06;
@@ -74,7 +75,7 @@ const JPEG2000_COMPONENT_COUNT_TAG: u16 = 0x840a;
 const JPEG2000_COMPONENTS_TAG: u16 = 0x840b;
 
 // the registry version and designator that end each local tag's label
-const PRIMER_ENTRIES: [(u16, u8, u64); 88] = [
+const PRIMER_ENTRIES: [(u16, u8, u64); 89] = [
     (DATA_DEFINITION_TAG, 0x02, 0x0407_0100_0000_0000),
     (COMPONENT_DURATION_TAG, 0x02, 0x0702_0201_0103_0000),
     (STRUCTURAL_COMPONENTS_TAG, 0x02, 0x0601_0104_0609_0000),
@@ -120,6 +121,7 @@ const PRIMER_ENTRIES: [(u16, u8, u64); 88] = [
     (INSTANCE_UID_TAG, 0x01, 0x0101_1502_0000_0000),
     (QUANTIZATION_BITS_TAG, 0x04, 0x0402_0303_0400_0000),
     (LOCKED_TAG, 0x04, 0x0402_0301_0400_0000),
+    (SOUND_CODING_TAG, 0x02, 0x0402_0402_0000_0000),
     (AUDIO_SAMPLING_RATE_TAG, 0x05, 0x0402_0301_0101_0000),
     (CHANNEL_COUNT_TAG, 0x05, 0x0402_0101_0400_0000),
     (AVERAGE_BYTES_PER_SECOND_TAG, 0x05, 0x0402_0303_0500_0000),
@@ -165,6 +167,9 @@ const PRIMER_ENTRIES: [(u16, u8, u64); 88] = [
     (JPEG2000_COMPONENTS_TAG, 0x0a, 0x0401_0603_0b00_0000),
 ];
 
+const ALAW_CODING: Label = [
+    0x06, 0x0e, 0x2b, 0x34, 0x04, 0x01, 0x01, 0x03, 0x04, 0x02, 0x02, 0x02, 0x03, 0x01, 0x01, 0x00,
+];
 const LABEL_START: [u8; 7] = [0x06, 0x0e, 0x2b, 0x34, 0x01, 0x01, 0x01];
 const TIMECODE_DATA: [u8; 2] = [1, 1];
 const PICTURE_DATA: [u8; 2] = [2, 1];
@@ -174,7 +179,7 @@ const MULTIPLE_WRAPPINGS_MAPPING: u8 = 0x7f;
 const MPEG_PICTURE_ELEMENT: u32 = 0x1501_0501;
 const JPEG2000_PICTURE_ELEMENT: u32 = 0x1501_0801;
 const PRORES_PICTURE_ELEMENT: u32 = 0x1501_1701;
-const SOUND_ELEMENT: u32 = 0x1600_0100;
+const SOUND_ELEMENT: u32 = 0x1600_0000;
 
 const BODY_SID: u32 = 1;
 const INDEX_SID: u32 = 2;
@@ -299,7 +304,52 @@ pub(crate) struct AvcProfile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SoundMapping {
+    // smpte st 382
+    Wave,
+    Aes3,
+    // smpte st 388
+    Alaw,
+}
+
+impl SoundMapping {
+    // byte 15 of the essence element key, frame-wrapped
+    fn element_type(self) -> u8 {
+        match self {
+            Self::Wave => 0x01,
+            Self::Aes3 => 0x03,
+            Self::Alaw => 0x08,
+        }
+    }
+
+    fn container(self) -> Label {
+        match self {
+            Self::Wave => container_label(0x01, PCM_MAPPING, 0x01, 0x00),
+            Self::Aes3 => container_label(0x01, PCM_MAPPING, 0x03, 0x00),
+            Self::Alaw => container_label(0x03, ALAW_MAPPING, 0x01, 0x00),
+        }
+    }
+
+    fn descriptor(self) -> u8 {
+        match self {
+            Self::Wave => WAVE_DESCRIPTOR,
+            Self::Aes3 => AES3_DESCRIPTOR,
+            Self::Alaw => GENERIC_SOUND_DESCRIPTOR,
+        }
+    }
+
+    pub(crate) fn silence(self) -> u8 {
+        const ALAW_ZERO: u8 = 0xd5;
+        match self {
+            Self::Wave | Self::Aes3 => 0,
+            Self::Alaw => ALAW_ZERO,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SoundEssence {
+    pub(crate) mapping: SoundMapping,
     pub(crate) sample_bytes: usize,
     pub(crate) channels: u8,
     pub(crate) sample_rate: u32,
@@ -307,10 +357,16 @@ pub(crate) struct SoundEssence {
 
 impl SoundEssence {
     pub(crate) fn new(format: AudioFormat, channels: u8, sample_rate: u32) -> Option<Self> {
-        let writable = QUANTIZATION_FORMATS
+        let is_pcm = QUANTIZATION_FORMATS
             .iter()
             .any(|(_, known)| *known == format);
-        (writable && channels > 0 && sample_rate > 0).then_some(Self {
+        let mapping = match format {
+            AudioFormat::Alaw => SoundMapping::Alaw,
+            _ if is_pcm => SoundMapping::Wave,
+            _ => return None,
+        };
+        (channels > 0 && sample_rate > 0).then_some(Self {
+            mapping,
             sample_bytes: format.bytes_per_sample()?,
             channels,
             sample_rate,
@@ -570,8 +626,11 @@ impl MxfWriter {
                 .as_ref()
                 .map(|picture| picture.coding.mapping().container),
         );
-        if !self.sounds.is_empty() {
-            labels.push(sound_container());
+        for sound in &self.sounds {
+            let label = sound.mapping.container();
+            if !labels.contains(&label) {
+                labels.push(label);
+            }
         }
         if labels.len() > 1 {
             labels.push(multiple_wrappings());
@@ -580,7 +639,8 @@ impl MxfWriter {
     }
 
     fn sound_track_number(&self, sound: usize) -> u32 {
-        SOUND_ELEMENT | (self.sounds.len() as u32) << 16 | (sound as u32 + 1)
+        let element_type = u32::from(self.sounds[sound].mapping.element_type());
+        SOUND_ELEMENT | (self.sounds.len() as u32) << 16 | element_type << 8 | (sound as u32 + 1)
     }
 
     fn uid(&self, set: u16) -> InstanceUid {
@@ -775,25 +835,28 @@ impl MxfWriter {
         let first_sound = u16::from(self.picture.is_some());
         for (essence, sound) in (first_sound..).zip(&self.sounds) {
             let block_bytes = sound.block_bytes() as u32;
-            out.extend(
-                self.set(WAVE_DESCRIPTOR, SET_FIRST_DESCRIPTOR + essence)
-                    .u32(
-                        LINKED_TRACK_ID_TAG,
-                        FIRST_ESSENCE_TRACK_ID + u32::from(essence),
-                    )
-                    .rational(SAMPLE_RATE_TAG, whole(sound.sample_rate))
-                    .item(ESSENCE_CONTAINER_TAG, &sound_container())
-                    .rational(AUDIO_SAMPLING_RATE_TAG, whole(sound.sample_rate))
-                    .u8(LOCKED_TAG, 1)
-                    .u32(CHANNEL_COUNT_TAG, u32::from(sound.channels))
-                    .u32(QUANTIZATION_BITS_TAG, sound.sample_bytes as u32 * 8)
-                    .u16(BLOCK_ALIGN_TAG, block_bytes as u16)
-                    .u32(
+            let descriptor = self
+                .set(sound.mapping.descriptor(), SET_FIRST_DESCRIPTOR + essence)
+                .u32(
+                    LINKED_TRACK_ID_TAG,
+                    FIRST_ESSENCE_TRACK_ID + u32::from(essence),
+                )
+                .rational(SAMPLE_RATE_TAG, whole(sound.sample_rate))
+                .item(ESSENCE_CONTAINER_TAG, &sound.mapping.container())
+                .rational(AUDIO_SAMPLING_RATE_TAG, whole(sound.sample_rate))
+                .u8(LOCKED_TAG, 1)
+                .u32(CHANNEL_COUNT_TAG, u32::from(sound.channels))
+                .u32(QUANTIZATION_BITS_TAG, sound.sample_bytes as u32 * 8);
+            let descriptor = match sound.mapping {
+                SoundMapping::Wave | SoundMapping::Aes3 => {
+                    descriptor.u16(BLOCK_ALIGN_TAG, block_bytes as u16).u32(
                         AVERAGE_BYTES_PER_SECOND_TAG,
                         block_bytes.saturating_mul(sound.sample_rate),
                     )
-                    .finish(),
-            );
+                }
+                SoundMapping::Alaw => descriptor.item(SOUND_CODING_TAG, &ALAW_CODING),
+            };
+            out.extend(descriptor.finish());
         }
     }
 
@@ -1199,11 +1262,6 @@ fn container_label(version: u8, mapping: u8, stream: u8, wrapping: u8) -> Label 
 
 fn multiple_wrappings() -> Label {
     container_label(0x03, MULTIPLE_WRAPPINGS_MAPPING, 0x01, 0x00)
-}
-
-fn sound_container() -> Label {
-    const FRAME_WRAPPED_WAVE: u8 = 0x01;
-    container_label(0x01, PCM_MAPPING, FRAME_WRAPPED_WAVE, 0x00)
 }
 
 // the black and white level and the number of chroma levels

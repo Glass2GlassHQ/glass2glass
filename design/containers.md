@@ -2492,8 +2492,10 @@ the target's sample. Encrypted essence fails the read.
 ### mxfmux
 
 `mxfmux` (`g2g-plugins::mxfmux::MxfMux`) writes an OP1a file: one H.264, MPEG-2,
-JPEG 2000 or ProRes picture track and any number of 16, 24 or 32-bit little-endian PCM sound
-tracks. `mxfwrite.rs` builds the partitions, header sets and index with the keys
+JPEG 2000 or ProRes picture track and any number of A-law or 16, 24 or 32-bit little-endian
+PCM sound tracks. PCM is stored as Broadcast Wave sound, and `sound-mapping=aes3` stores it
+as the AES3 sound of SMPTE ST 382 with an AES3 descriptor, for players that take only that,
+without channel status data. `mxfwrite.rs` builds the partitions, header sets and index with the keys
 and tags `mxf.rs` reads.
 
 Essence is frame-wrapped. An edit unit is one picture and each track's samples
