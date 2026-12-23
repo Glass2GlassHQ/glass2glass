@@ -855,6 +855,26 @@ pub fn default_registry() -> Registry {
         },
         || Box::new(crate::inter::InterSrc::new()),
     ));
+    reg.register_source(
+        SourceFactory::new(
+            "intervideosrc",
+            crate::intermedia::default_video_caps(),
+            || Box::new(crate::intermedia::InterVideoSrc::new()),
+        )
+        .with_template_outputs::<crate::intermedia::InterVideoSrc>(),
+    );
+    reg.register_source(SourceFactory::new(
+        "interaudiosrc",
+        crate::intermedia::DEFAULT_AUDIO_CAPS,
+        || Box::new(crate::intermedia::InterAudioSrc::new()),
+    ));
+    reg.register_source(SourceFactory::new(
+        "intersubsrc",
+        Caps::Text {
+            format: g2g_core::TextFormat::Utf8,
+        },
+        || Box::new(crate::intermedia::InterSubSrc::new()),
+    ));
 
     // Video transforms.
     reg.register_launch(LaunchFactory::of::<VideoConvert>("videoconvert", || {
@@ -2199,6 +2219,18 @@ pub fn default_registry() -> Registry {
     reg.register_launch(LaunchFactory::of::<crate::inter::InterSink>(
         "intersink",
         || Box::new(crate::inter::InterSink::new()),
+    ));
+    reg.register_launch(LaunchFactory::of::<crate::intermedia::InterVideoSink>(
+        "intervideosink",
+        || Box::new(crate::intermedia::InterVideoSink::new()),
+    ));
+    reg.register_launch(LaunchFactory::of::<crate::intermedia::InterAudioSink>(
+        "interaudiosink",
+        || Box::new(crate::intermedia::InterAudioSink::new()),
+    ));
+    reg.register_launch(LaunchFactory::of::<crate::intermedia::InterSubSink>(
+        "intersubsink",
+        || Box::new(crate::intermedia::InterSubSink::new()),
     ));
     reg.register_launch(LaunchFactory::of::<FileSink>("filesink", || {
         Box::new(FileSink::new(""))

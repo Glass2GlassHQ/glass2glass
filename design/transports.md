@@ -1490,6 +1490,29 @@ drops frames until the first keyframe. Both elements carry System memory only,
 because a sink is not told the memory domain its input negotiated and a source
 has to declare its domains at negotiation.
 
+`intervideosink` / `intervideosrc`, `interaudiosink` / `interaudiosrc` and
+`intersubsink` / `intersubsrc` (the `intermedia` module) are gst's elements of those
+names, over the same table: one `InterMediaSink` and one `InterMediaSrc`, generic over
+the media kind. A `channel` can carry one link of each kind. The sink presents each
+frame on its clock (`sync=false` turns that off). The source is live and never waits
+for a sink: a `LivePacer` ticks it on its own graph's clock, and each tick drains the
+consumer queue and sends (`m3065_inter_media`):
+
+- video: the newest picture, or the last one again until `timeout` (1 s) passes without
+  a new one, then black. The source keeps the framerate it negotiated and takes
+  everything else from the sink's caps with a `CapsChanged`. With no sink and no caps
+  filter it starts as gst does, at I420 320x240 30 fps. The table keeps the last picture
+  of a video link, so a source that starts later shows it at once.
+- audio: `period-time` (25 ms) of samples, with silence ahead of them when fewer have
+  arrived. Past `buffer-time` (1 s) the oldest periods are dropped. Each source has its
+  own queue, where two `interaudiosrc` on a gst channel each get part of the samples.
+- text: the cues that arrived since the last 20 ms tick, at the source's time and with
+  their own duration, or a `Gap`.
+
+A sink that ends leaves its sources running, and another sink can then take the channel.
+A caps filter behind a source has to accept the sink's caps, or the source fails when
+they arrive.
+
 ## Process isolation
 
 `ipcpipelinesink` and `ipcpipelinesrc` (feature `ipcpipeline`, unix) run part of

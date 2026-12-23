@@ -56,7 +56,7 @@ pub(crate) fn raw_video_caps() -> CapsSet {
 }
 
 /// Every raw audio shape, for the sink's declared constraint and pad template.
-fn raw_audio_caps() -> CapsSet {
+pub(crate) fn raw_audio_caps() -> CapsSet {
     CapsSet::from_alternatives(
         RAW_AUDIO_FORMATS
             .iter()

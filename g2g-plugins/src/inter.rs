@@ -31,7 +31,22 @@ const DEFAULT_PRODUCER_NAME: &str = "default";
 const DEFAULT_MAX_BUFFERS: usize = 16;
 const DEFAULT_MAX_BUFFERS_TEXT: &str = "16";
 // a sink is never told the memory domain its input negotiated
-const CARRIED_DOMAIN: MemoryDomainKind = MemoryDomainKind::System;
+pub(crate) const CARRIED_DOMAIN: MemoryDomainKind = MemoryDomainKind::System;
+
+// one name can carry one link of each kind, as a gst `inter*` channel does
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum LinkKind {
+    AnyMedia,
+    Video,
+    Audio,
+    Text,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct LinkName {
+    pub(crate) kind: LinkKind,
+    pub(crate) name: String,
+}
 
 #[derive(Debug)]
 struct Consumer {
@@ -43,12 +58,15 @@ struct Consumer {
 struct ProducerSlot {
     caps: Option<Caps>,
     streaming: bool,
+    // of a video link, for a consumer that joins after a still picture
+    last_picture: Option<Frame>,
     consumers: Vec<Consumer>,
 }
 
 impl ProducerSlot {
     fn announce_caps(&mut self, caps: &Caps) {
         self.caps = Some(caps.clone());
+        self.last_picture = None;
         self.consumers.retain(|consumer| {
             deliver_dropping_oldest(
                 &consumer.sender,
@@ -59,7 +77,7 @@ impl ProducerSlot {
     }
 }
 
-static PRODUCERS: Mutex<BTreeMap<String, ProducerSlot>> = Mutex::new(BTreeMap::new());
+static PRODUCERS: Mutex<BTreeMap<LinkName, ProducerSlot>> = Mutex::new(BTreeMap::new());
 static NEXT_CONSUMER_ID: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn deliver_dropping_oldest<T>(
@@ -80,78 +98,105 @@ fn is_data_frame(packet: &PipelinePacket) -> bool {
     matches!(packet, PipelinePacket::DataFrame(_))
 }
 
-fn claim(name: &str, caps: &Caps) -> Result<(), G2gError> {
-    let mut producers = PRODUCERS.lock();
-    let slot = producers.entry(name.to_string()).or_default();
-    if slot.caps.is_some() {
-        return Err(G2gError::NotConfigured);
-    }
-    slot.announce_caps(caps);
-    Ok(())
+// the one producer of a link, from its first caps until `end` or drop
+#[derive(Debug, Default)]
+pub(crate) struct Producer {
+    claimed: Option<LinkName>,
 }
 
-fn change_caps(name: &str, caps: &Caps) {
-    let mut producers = PRODUCERS.lock();
-    let Some(slot) = producers.get_mut(name) else {
-        return;
-    };
-    if slot.caps.as_ref() == Some(caps) {
-        return;
-    }
-    slot.announce_caps(caps);
-}
-
-fn publish_frame(name: &str, frame: Frame) {
-    let mut consumers = match PRODUCERS.lock().get_mut(name) {
-        Some(slot) => {
-            slot.streaming = true;
-            core::mem::take(&mut slot.consumers)
+impl Producer {
+    pub(crate) fn announce(&mut self, link: &LinkName, caps: &Caps) -> Result<(), G2gError> {
+        let mut producers = PRODUCERS.lock();
+        if let Some(claimed) = &self.claimed {
+            let slot = producers.get_mut(claimed);
+            if let Some(slot) = slot.filter(|slot| slot.caps.as_ref() != Some(caps)) {
+                slot.announce_caps(caps);
+            }
+            return Ok(());
         }
-        None => return,
-    };
-    // frame copies happen outside the lock every graph shares
-    let mut frame = Some(frame);
-    let mut remaining = consumers.len();
-    consumers.retain(|consumer| {
-        remaining -= 1;
-        let copy = if remaining == 0 {
-            frame.take()
-        } else {
-            frame.as_ref().map(Frame::share)
+        let slot = producers.entry(link.clone()).or_default();
+        if slot.caps.is_some() {
+            return Err(G2gError::NotConfigured);
+        }
+        slot.announce_caps(caps);
+        self.claimed = Some(link.clone());
+        Ok(())
+    }
+
+    pub(crate) fn publish(&self, mut frame: Frame) -> Result<(), G2gError> {
+        let link = self.claimed.as_ref().ok_or(G2gError::NotConfigured)?;
+        if frame.domain.kind() != CARRIED_DOMAIN {
+            return Err(G2gError::UnsupportedDomain);
+        }
+        let mut consumers = match PRODUCERS.lock().get_mut(link) {
+            Some(slot) => {
+                slot.streaming = true;
+                if link.kind == LinkKind::Video {
+                    frame.domain.make_shareable();
+                    slot.last_picture = Some(frame.share());
+                }
+                core::mem::take(&mut slot.consumers)
+            }
+            None => return Ok(()),
         };
-        copy.is_some_and(|copy| {
-            deliver_dropping_oldest(
-                &consumer.sender,
-                PipelinePacket::DataFrame(copy),
-                is_data_frame,
-            )
-        })
-    });
-    if let Some(slot) = PRODUCERS.lock().get_mut(name) {
-        consumers.append(&mut slot.consumers);
-        slot.consumers = consumers;
+        // frame copies happen outside the lock every graph shares
+        let mut frame = Some(frame);
+        let mut remaining = consumers.len();
+        consumers.retain(|consumer| {
+            remaining -= 1;
+            let copy = if remaining == 0 {
+                frame.take()
+            } else {
+                frame.as_ref().map(Frame::share)
+            };
+            copy.is_some_and(|copy| {
+                deliver_dropping_oldest(
+                    &consumer.sender,
+                    PipelinePacket::DataFrame(copy),
+                    is_data_frame,
+                )
+            })
+        });
+        if let Some(slot) = PRODUCERS.lock().get_mut(link) {
+            consumers.append(&mut slot.consumers);
+            slot.consumers = consumers;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn end(&mut self) {
+        if let Some(link) = self.claimed.take() {
+            PRODUCERS.lock().remove(&link);
+        }
     }
 }
 
-fn release(name: &str) {
-    PRODUCERS.lock().remove(name);
+impl Drop for Producer {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
-fn subscribe(name: &str, max_buffers: usize) -> Subscription {
+pub(crate) fn producer_caps(link: &LinkName) -> Option<Caps> {
+    PRODUCERS.lock().get(link)?.caps.clone()
+}
+
+pub(crate) fn subscribe(link: &LinkName, max_buffers: usize) -> Subscription {
     let (sender, receiver) = bounded(max_buffers);
     let id = NEXT_CONSUMER_ID.fetch_add(1, Ordering::Relaxed);
     let mut producers = PRODUCERS.lock();
-    let slot = producers.entry(name.to_string()).or_default();
-    if let Some(caps) = &slot.caps {
-        deliver_dropping_oldest(
-            &sender,
-            PipelinePacket::CapsChanged(caps.clone()),
-            is_data_frame,
-        );
+    let slot = producers.entry(link.clone()).or_default();
+    let caps = slot.caps.clone().map(PipelinePacket::CapsChanged);
+    let picture = slot.last_picture.as_ref().map(Frame::share);
+    for packet in caps
+        .into_iter()
+        .chain(picture.map(PipelinePacket::DataFrame))
+    {
+        deliver_dropping_oldest(&sender, packet, is_data_frame);
     }
     slot.consumers.push(Consumer { id, sender });
     Subscription {
-        name: name.to_string(),
+        link: link.clone(),
         id,
         receiver,
         joined_mid_stream: slot.streaming,
@@ -159,23 +204,30 @@ fn subscribe(name: &str, max_buffers: usize) -> Subscription {
 }
 
 #[derive(Debug)]
-struct Subscription {
-    name: String,
+pub(crate) struct Subscription {
+    link: LinkName,
     id: usize,
-    receiver: Receiver<PipelinePacket>,
+    pub(crate) receiver: Receiver<PipelinePacket>,
     joined_mid_stream: bool,
 }
 
 impl Drop for Subscription {
     fn drop(&mut self) {
         let mut producers = PRODUCERS.lock();
-        let Some(slot) = producers.get_mut(&self.name) else {
+        let Some(slot) = producers.get_mut(&self.link) else {
             return;
         };
         slot.consumers.retain(|consumer| consumer.id != self.id);
         if slot.caps.is_none() && slot.consumers.is_empty() {
-            producers.remove(&self.name);
+            producers.remove(&self.link);
         }
+    }
+}
+
+fn any_media_link(producer_name: &str) -> LinkName {
+    LinkName {
+        kind: LinkKind::AnyMedia,
+        name: producer_name.to_string(),
     }
 }
 
@@ -184,14 +236,14 @@ impl Drop for Subscription {
 #[derive(Debug)]
 pub struct InterSink {
     producer_name: String,
-    claimed_name: Option<String>,
+    producer: Producer,
 }
 
 impl Default for InterSink {
     fn default() -> Self {
         Self {
             producer_name: DEFAULT_PRODUCER_NAME.to_string(),
-            claimed_name: None,
+            producer: Producer::default(),
         }
     }
 }
@@ -199,14 +251,6 @@ impl Default for InterSink {
 impl InterSink {
     pub fn new() -> Self {
         Self::default()
-    }
-}
-
-impl Drop for InterSink {
-    fn drop(&mut self) {
-        if let Some(name) = self.claimed_name.take() {
-            release(&name);
-        }
     }
 }
 
@@ -229,13 +273,8 @@ impl AsyncElement for InterSink {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        match &self.claimed_name {
-            Some(name) => change_caps(name, absolute_caps),
-            None => {
-                claim(&self.producer_name, absolute_caps)?;
-                self.claimed_name = Some(self.producer_name.clone());
-            }
-        }
+        let link = any_media_link(&self.producer_name);
+        self.producer.announce(&link, absolute_caps)?;
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -253,22 +292,17 @@ impl AsyncElement for InterSink {
         packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        let Some(name) = &self.claimed_name else {
-            return core::future::ready(Err(G2gError::NotConfigured));
-        };
-        match packet {
-            PipelinePacket::DataFrame(frame) if frame.domain.kind() != CARRIED_DOMAIN => {
-                return core::future::ready(Err(G2gError::UnsupportedDomain));
-            }
-            PipelinePacket::DataFrame(frame) => publish_frame(name, frame),
-            PipelinePacket::CapsChanged(caps) => change_caps(name, &caps),
+        core::future::ready(match packet {
+            PipelinePacket::DataFrame(frame) => self.producer.publish(frame),
+            PipelinePacket::CapsChanged(caps) => self
+                .producer
+                .announce(&any_media_link(&self.producer_name), &caps),
             PipelinePacket::Eos => {
-                release(name);
-                self.claimed_name = None;
+                self.producer.end();
+                Ok(())
             }
-            _ => {}
-        }
-        core::future::ready(Ok(()))
+            _ => Ok(()),
+        })
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -336,9 +370,9 @@ impl InterSrc {
         if let Some(caps) = &self.caps {
             return Ok(caps.clone());
         }
-        let subscription = self
-            .subscription
-            .get_or_insert_with(|| subscribe(&self.producer_name, self.max_buffers));
+        let subscription = self.subscription.get_or_insert_with(|| {
+            subscribe(&any_media_link(&self.producer_name), self.max_buffers)
+        });
         let Some(PipelinePacket::CapsChanged(caps)) = subscription.receiver.recv().await else {
             return Err(G2gError::CapsMismatch);
         };

@@ -328,6 +328,7 @@ pub mod imagefreeze;
 pub mod inputselector;
 pub mod inter;
 pub mod interleave;
+pub mod intermedia;
 pub mod level;
 // the live deadline shared by the muxers that merge their inputs by time
 mod livemux;

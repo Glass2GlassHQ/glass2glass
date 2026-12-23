@@ -237,7 +237,12 @@ pub(crate) const DRAWN_CAPS: Caps = raw_caps(
     REQUESTED_FRAMERATE,
 );
 
-const fn raw_caps(format: RawVideoFormat, width: Dim, height: Dim, framerate: Rate) -> Caps {
+pub(crate) const fn raw_caps(
+    format: RawVideoFormat,
+    width: Dim,
+    height: Dim,
+    framerate: Rate,
+) -> Caps {
     Caps::RawVideo {
         format,
         width,

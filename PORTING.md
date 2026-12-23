@@ -262,8 +262,10 @@ channel=<name>`, the application registers the matching feed/sink before launch,
 and `output-domains=dmabuf` / `input-domains=dmabuf` declare dma-buf frames),
 as programmatic graph nodes, or via the Python host (`pysrc`/`pyelement`).
 `intersink producer-name=<name>` / `intersrc producer-name=<name>` link two
-graphs in one process like gst-plugins-rs's `intersink`/`intersrc`, and replace
-the C `intervideosink`/`interaudiosink`/`intersubsink` families.
+graphs in one process like gst-plugins-rs's `intersink`/`intersrc`.
+`intervideosink`/`intervideosrc`, `interaudiosink`/`interaudiosrc` and
+`intersubsink`/`intersubsrc` take gst's `channel`, `timeout`, `buffer-time`,
+`latency-time` and `period-time`, and their sources send black or silence without a sink.
 `unixfdsink` / `unixfdsrc` (the `unixfd` feature, Linux) speak gst's `unixfd`
 wire, so a g2g process and a gst process can share frames as memfd or dma-buf
 descriptors in either direction, with the same `socket-path`, `socket-type`,

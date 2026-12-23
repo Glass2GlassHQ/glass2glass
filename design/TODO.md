@@ -516,8 +516,7 @@ unless it says otherwise.
 - **Flow / bins:** encoder presets (a named quality / speed set an encoding profile's
   stream part selects, which needs a `preset` property on the encoders first),
   `switchbin`, `insertbin`, `msesrc`.
-- **IPC:** `proxysink` / `proxysrc`, `intervideosink` / `intervideosrc` /
-  `interaudiosink` / `interaudiosrc` / `intersubsink` / `intersubsrc`.
+- **IPC:** `proxysink` / `proxysrc`.
 - **gst-plugins-rs:** `textwrap`, `jsongstenc` / `jsongstparse`,
   `gstregex`, `ndisrc` / `ndisink`, `originalbuffersave` / `originalbufferrestore`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, HTTP Digest
