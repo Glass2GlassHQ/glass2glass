@@ -76,8 +76,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(SendsHeldFrameEarly),
     ),
-    known("adpcmenc", Scenario::CapsChange, Every, NewBug),
-    known("adpcmenc", Scenario::SegmentBack, Every, NewBug),
     known("adpcmenc", Scenario::Gap, Every, NewBug),
     known(
         "aiffmux",
@@ -134,7 +132,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("audiofirfilter", Scenario::SegmentBack, Every, NewBug),
     known("audiofirfilter", Scenario::Gap, Every, NewBug),
     known(
         "audiokaraoke",
@@ -143,19 +140,7 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(KeepsHistory),
     ),
     known("audiorate", Scenario::Gap, Every, Deliberate(FillsTheGap)),
-    known(
-        "audioresample samplerate=32000",
-        Scenario::SegmentBack,
-        Every,
-        NewBug,
-    ),
-    known("audioreverse", Scenario::CapsChange, Every, NewBug),
-    known("audioreverse", Scenario::SegmentBack, Every, NewBug),
-    known("audiowsincband", Scenario::CapsChange, Every, NewBug),
-    known("audiowsincband", Scenario::SegmentBack, Every, NewBug),
     known("audiowsincband", Scenario::Gap, Every, NewBug),
-    known("audiowsinclimit", Scenario::CapsChange, Every, NewBug),
-    known("audiowsinclimit", Scenario::SegmentBack, Every, NewBug),
     known("audiowsinclimit", Scenario::Gap, Every, NewBug),
     known(
         "avenc_aac",
@@ -164,7 +149,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(RefusesNewCaps),
     ),
     known("avenc_aac", Scenario::Gap, Every, NewBug),
-    known("avenc_aac", Scenario::LoweredSegment, Every, NewBug),
     known(
         "avimux",
         Scenario::CapsChange,
@@ -279,15 +263,7 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("deinterlace", Scenario::CapsChange, Every, NewBug),
     known("deinterlace", Scenario::Gap, Every, NewBug),
-    known(
-        "flacenc",
-        Scenario::FlushingSeek,
-        Every,
-        Deliberate(WritesOneFile),
-    ),
-    known("flacenc", Scenario::SegmentBack, Every, NewBug),
     known("flacenc", Scenario::Gap, Every, NewBug),
     known(
         "flacparse",
@@ -420,7 +396,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(KeepsHistory),
     ),
     known("opusenc", Scenario::Gap, Every, NewBug),
-    known("opusenc", Scenario::LoweredSegment, Every, NewBug),
     known(
         "rndbuffersize",
         Scenario::FlushingSeek,
@@ -512,14 +487,7 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("videorate", Scenario::CapsChange, Every, NewBug),
     known("videorate", Scenario::Gap, Every, Deliberate(FillsTheGap)),
-    known(
-        "videorate framerate=10/1",
-        Scenario::CapsChange,
-        Every,
-        NewBug,
-    ),
     known(
         "videorate framerate=10/1",
         Scenario::Gap,
@@ -605,7 +573,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(KeepsHistory),
     ),
     known("lamemp3enc", Scenario::Gap, Every, NewBug),
-    known("lamemp3enc", Scenario::LoweredSegment, Every, NewBug),
     known("openh264dec", Scenario::CapsChange, Every, NewBug),
     known("openh264dec", Scenario::SegmentBack, Every, NewBug),
     known("openh264dec", Scenario::Gap, Every, NewBug),
