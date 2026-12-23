@@ -156,3 +156,37 @@ fn abi_mismatch_is_refused() {
         "a refused plugin must not have registered anything"
     );
 }
+
+#[test]
+fn inspect_lists_an_element_of_a_plugin_given_on_the_command_line() {
+    let so = build_fixture();
+    let output = Command::new(env!("CARGO_BIN_EXE_g2g-inspect"))
+        .args([
+            "--plugin".as_ref(),
+            so.as_os_str(),
+            "examplefilter".as_ref(),
+        ])
+        .output()
+        .expect("run g2g-inspect");
+    assert!(output.status.success(), "{output:?}");
+    let dump = String::from_utf8(output.stdout).unwrap();
+    assert!(dump.contains("examplefilter"), "{dump}");
+}
+
+#[test]
+fn a_tool_ends_on_a_plugin_that_cannot_be_loaded() {
+    const MISSING_PLUGIN: &str = "/nonexistent/path/to/plugin.so";
+    for (tool, path) in [
+        ("g2g-inspect", env!("CARGO_BIN_EXE_g2g-inspect")),
+        ("g2g-discover", env!("CARGO_BIN_EXE_g2g-discover")),
+    ] {
+        let output = Command::new(path)
+            .args([&format!("--plugin={MISSING_PLUGIN}"), "videotestsrc"])
+            .output()
+            .expect("run the tool");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.starts_with(&format!("{tool}: ")), "{message}");
+        assert!(message.contains(MISSING_PLUGIN), "{message}");
+    }
+}
