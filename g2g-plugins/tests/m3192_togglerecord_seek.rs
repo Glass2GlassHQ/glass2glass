@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{
-    AsyncElement, AudioFormat, BitstreamAlignment, Caps, ChannelLayout, Colorimetry, Dim,
+    AsyncElement, AudioFormat, BitstreamAlignment, Caps, ChannelLayout, Colorimetry, Dim, G2gError,
     PixelAspect, Rate, Segment, VideoCodec,
 };
 use g2g_plugins::togglerecord::{RecordGroup, ToggleRecord};
@@ -152,7 +152,9 @@ impl Pair {
     }
 
     async fn play(&mut self, main: Vec<PipelinePacket>, secondary: Vec<PipelinePacket>) {
-        let both = async { tokio::join!(self.secondary.play(secondary), self.main.play(main)) };
+        // biased: the secondary asks for a decision before the main stream has made it
+        let both =
+            async { tokio::join!(biased; self.secondary.play(secondary), self.main.play(main)) };
         tokio::time::timeout(Duration::from_secs(5), both)
             .await
             .expect("neither stream waits for good");
@@ -200,7 +202,13 @@ async fn a_flush_of_the_main_stream_alone_stalls_neither() {
 #[tokio::test]
 async fn a_flush_of_the_secondary_alone_stalls_neither() {
     let mut pair = Pair::after_eight_recorded_frames().await;
-    pair.play(frames(16..100), seek_to(16..100)).await;
+    let continued = PipelinePacket::Segment(Segment {
+        base: 16 * FRAME_NS,
+        start: 16 * FRAME_NS,
+        ..Segment::new()
+    });
+    let secondary = joined(vec![PipelinePacket::Flush, continued], frames(16..100));
+    pair.play(frames(16..100), secondary).await;
     assert_eq!(pair.main.take_pts(), Vec::from_iter(8..92));
     assert_eq!(pair.secondary.take_pts(), Vec::from_iter(8..92));
 }
@@ -264,4 +272,85 @@ async fn is_live_keeps_timestamps_and_segments_across_a_seek() {
     let expected = [(4, Some(0)), (5, Some(1)), (6, Some(2)), (7, Some(3))];
     assert_eq!(pair.main.take_timeline(), expected);
     assert_eq!(pair.secondary.take_timeline(), expected);
+}
+
+// `frame_range` once more, with the running time `base` frames on
+fn one_loop(base: u64, segment_start: u64, frame_range: Range<u64>) -> Vec<PipelinePacket> {
+    let segment = PipelinePacket::Segment(Segment {
+        base: base * FRAME_NS,
+        start: segment_start * FRAME_NS,
+        stop: Some(frame_range.end * FRAME_NS),
+        ..Segment::new()
+    });
+    joined(vec![segment], frames(frame_range))
+}
+
+#[tokio::test]
+async fn two_loops_of_a_segment_are_recorded_one_after_the_other() {
+    let mut pair = Pair::recording(false);
+    let loops = || joined(one_loop(0, 20, 20..24), one_loop(4, 20, 20..24));
+    pair.play(loops(), loops()).await;
+    let expected = Vec::from_iter((0..8).map(|frame| (frame, Some(frame))));
+    assert_eq!(pair.main.take_timeline(), expected);
+    assert_eq!(pair.secondary.take_timeline(), expected);
+}
+
+#[tokio::test]
+async fn recording_can_start_in_the_second_loop() {
+    let mut pair = Pair::recording(false);
+    let group = pair.main.element.group().clone();
+    group.set_record(false);
+    pair.play(one_loop(0, 20, 20..24), one_loop(0, 20, 20..24))
+        .await;
+    group.set_record(true);
+    pair.play(one_loop(4, 20, 20..24), one_loop(4, 20, 20..24))
+        .await;
+    let expected = [(0, Some(0)), (1, Some(1)), (2, Some(2)), (3, Some(3))];
+    assert_eq!(pair.main.take_timeline(), expected);
+    assert_eq!(pair.secondary.take_timeline(), expected);
+}
+
+#[tokio::test]
+async fn frames_ahead_of_each_loop_stay_outside() {
+    let mut pair = Pair::recording(false);
+    let loops = || joined(one_loop(0, 22, 20..24), one_loop(2, 22, 20..24));
+    pair.play(loops(), loops()).await;
+    let expected = [
+        (0, None),
+        (1, None),
+        (2, Some(0)),
+        (3, Some(1)),
+        (2, None),
+        (3, None),
+        (4, Some(2)),
+        (5, Some(3)),
+    ];
+    assert_eq!(pair.main.take_timeline(), expected);
+    assert_eq!(pair.secondary.take_timeline(), expected);
+}
+
+#[tokio::test]
+async fn is_live_keeps_timestamps_and_segments_across_a_loop() {
+    let mut pair = Pair::recording(true);
+    let loops = || joined(one_loop(0, 20, 20..24), one_loop(4, 20, 20..24));
+    pair.play(loops(), loops()).await;
+    let expected = Vec::from_iter((0..8).map(|frame| (20 + frame % 4, Some(frame))));
+    assert_eq!(pair.main.take_timeline(), expected);
+    assert_eq!(pair.secondary.take_timeline(), expected);
+}
+
+// gst's `togglerecord` posts an error for such a segment too
+#[tokio::test]
+async fn a_segment_with_another_rate_is_refused() {
+    for rate in [2.0, -1.0] {
+        for is_live in [false, true] {
+            let mut stream = Pair::recording(is_live).main;
+            let segment = PipelinePacket::Segment(Segment {
+                rate,
+                ..Segment::new()
+            });
+            let refused = stream.element.process(segment, &mut stream.out).await;
+            assert_eq!(refused, Err(G2gError::CapsMismatch), "rate {rate}");
+        }
+    }
 }

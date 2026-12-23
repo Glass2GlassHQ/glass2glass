@@ -12,7 +12,7 @@ use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::{
     AsyncElement, AudioFormat, Bus, BusMessage, Caps, ChannelLayout, Dim, G2gError, Interlace,
-    PipelineClock, PixelAspect, PropValue, Rate, RawVideoFormat, TimecodeMeta,
+    PipelineClock, PixelAspect, PropValue, Rate, RawVideoFormat, Segment, TimecodeMeta,
 };
 use g2g_plugins::avwait::{AvWait, WaitGroup};
 use g2g_plugins::registry::default_registry;
@@ -426,6 +426,55 @@ async fn a_flush_later_than_the_frame_limit_is_not_a_second_seek() {
         let every_buffer: Vec<u64> = (0..12).map(|index| index * 100).collect();
         assert_eq!(passed, every_buffer, "{mode}, video late");
     }
+}
+
+#[tokio::test]
+async fn a_target_in_the_second_loop_of_a_segment_starts_both_streams_there() {
+    const LOOP_NS: u64 = 400 * MILLISECOND;
+    let looped = |packets: fn(std::ops::Range<u64>) -> Vec<PipelinePacket>, count: u64| {
+        let segment = |base| {
+            PipelinePacket::Segment(Segment {
+                base,
+                stop: Some(LOOP_NS),
+                ..Segment::new()
+            })
+        };
+        [0, LOOP_NS]
+            .into_iter()
+            .flat_map(|base| core::iter::once(segment(base)).chain(packets(0..count)))
+            .collect::<Vec<PipelinePacket>>()
+    };
+    let group = WaitGroup::new();
+    let mut video = AvWait::new(group.clone());
+    let mut audio = AvWait::new(group);
+    for (name, value) in running_time(600, 760) {
+        video.set_property(name, value).unwrap();
+    }
+    video.configure_pipeline(&video_caps()).unwrap();
+    audio.configure_pipeline(&audio_caps()).unwrap();
+    let (mut video_out, mut audio_out) = (CollectSink::default(), CollectSink::default());
+    let audio_arm = async {
+        for packet in looped(buffers, 4) {
+            audio.process(packet, &mut audio_out).await.unwrap();
+        }
+    };
+    let video_arm = async {
+        for packet in looped(pictures, 10) {
+            video.process(packet, &mut video_out).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    };
+    let both = async { tokio::join!(audio_arm, video_arm) };
+    tokio::time::timeout(std::time::Duration::from_secs(5), both)
+        .await
+        .expect("neither stream waits for good");
+    let pts_ms = |sink: &CollectSink| -> Vec<u64> {
+        frames(sink)
+            .map(|frame| frame.timing.pts_ns / MILLISECOND)
+            .collect()
+    };
+    assert_eq!(pts_ms(&video_out), [200, 240, 280, 320]);
+    assert_eq!(pts_ms(&audio_out), [200, 300]);
 }
 
 #[test]

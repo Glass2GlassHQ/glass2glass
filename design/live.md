@@ -1684,7 +1684,10 @@ pipeline once the run owns its elements.
 
 The group holds the `record` flag, the `Stopped` / `Starting` / `Recording` /
 `Stopping` state, the main stream's last frame end, and the keyframe-aligned
-`[start, stop)` spans the main stream decided. Exactly one member declares
+spans of running time the main stream decided. Each stream's own segment turns its
+timestamps into running time, so a segment that loops goes on in the same span, and a
+frame outside the segment counts as being at its nearest edge. A segment with a rate
+other than 1 is an error, as in GStreamer. Exactly one member declares
 `main=true`. Its next keyframe opens a span when `record` goes true and closes
 one when `record` goes false, so a recording is a whole number of GOPs. A
 secondary looks its frame up in the spans, and parks on the group's notify until
@@ -1702,8 +1705,9 @@ main stream's with the `FlushPair` that `avwait` uses, so a secondary frame from
 before a seek is dropped and one from after it waits for the main stream's flush.
 
 Rewritten timestamps get their own segment, sent ahead of the first recorded frame.
-It starts at the recorded time so far with base 0, plus the part of the first span
-that lies before the input segment, and it has the input segment's stop. With
+After a flush it starts at the recorded time so far with base 0. Each later input
+segment moves its start and base to the recorded time that segment begins at. Frames
+from before the input segment stay outside, and the input segment's stop is kept. With
 `is-live=true` the input's segments pass unchanged.
 
 Two departures from GStreamer. GStreamer blocks a non-live upstream while paused
