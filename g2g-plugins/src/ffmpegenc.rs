@@ -1136,6 +1136,7 @@ impl AsyncElement for FfmpegVideoEnc {
         self.framerate = framerate.clone();
         self.colorimetry = *colorimetry;
         self.pixel_aspect = *pixel_aspect;
+        self.caps_sent = false;
         self.open_encoder()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)

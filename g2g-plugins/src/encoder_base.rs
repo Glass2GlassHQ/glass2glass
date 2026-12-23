@@ -20,8 +20,8 @@ use crate::ptsmap::PendingByPts;
 
 /// Push a batch of encoded packets downstream.
 ///
-/// `caps` is announced via `CapsChanged` once, before the first frame is ever
-/// emitted; `caps_sent` tracks that across calls so it fires at most once.
+/// `caps` is announced via `CapsChanged` before the first frame emitted while
+/// `caps_sent` is false. An encoder clears it when its input caps change.
 /// Each payload becomes a `DataFrame` with a monotonic sequence number drawn
 /// from `emitted`. An empty batch is a no-op,
 /// so the caps stay unannounced until real data arrives.

@@ -596,6 +596,10 @@ render-and-stream path fed by the wgpu-to-CUDA hand-off.
   GPU-render domain reached via `WgpuToCuda`, is a single packed plane at
   `luma_ptr` with `luma_pitch = width * 4`, registered as NVENC `ABGR` for wgpu
   `Rgba8` byte order or `ARGB`, NVENC converting to H.264 colour internally.
+- A change of input format, size, rate, colorimetry or pixel aspect closes the
+  session, and the next frame opens a new one on an IDR with new output caps. The
+  first frame after a `Flush` is an IDR in the same session. `ffmpegenc`, `vpxenc`
+  and `av1enc` open a new encoder for both and announce the new caps too.
 - Bindings are hand-rolled FFI. As in the `cuda` module
   (`g2g-plugins/src/cuda.rs`), `cudarc` is not used: the element loads
   `libnvidia-encode` and `libcuda` with `dlopen` on first use, so a binary

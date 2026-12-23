@@ -636,6 +636,7 @@ impl AsyncElement for Av1Enc {
         self.framerate = framerate.clone();
         self.colorimetry = *colorimetry;
         self.pixel_aspect = *pixel_aspect;
+        self.caps_sent = false;
         self.build_context()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -765,6 +766,11 @@ impl AsyncElement for Av1Enc {
                     self.emit(packets, out).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
+                PipelinePacket::Flush => {
+                    self.build_context()?;
+                    self.pending.clear();
+                    out.push(PipelinePacket::Flush).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

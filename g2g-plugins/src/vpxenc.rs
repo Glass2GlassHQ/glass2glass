@@ -488,6 +488,7 @@ impl AsyncElement for VpxEnc {
         self.height = *h;
         self.framerate = framerate.clone();
         self.pixel_aspect = *pixel_aspect;
+        self.caps_sent = false;
         self.build_encoder()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -575,6 +576,10 @@ impl AsyncElement for VpxEnc {
                     self.emit(packets, out).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
+                PipelinePacket::Flush => {
+                    self.build_encoder()?;
+                    out.push(PipelinePacket::Flush).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }

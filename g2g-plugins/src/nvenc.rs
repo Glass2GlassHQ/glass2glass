@@ -1072,26 +1072,24 @@ impl Session {
     }
 }
 
-impl Drop for NvEnc {
+impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(s) = self.session.take() {
-            // Destroy on the session's context, best-effort.
-            if let Ok(_ctx) = s.device.make_current() {
-                for registration in &s.registrations {
-                    // SAFETY: a live registration of this session, unmapped.
-                    unsafe { s.unregister(registration.handle) };
+        // Destroy on the session's context, best-effort.
+        if let Ok(_ctx) = self.device.make_current() {
+            for registration in &self.registrations {
+                // SAFETY: a live registration of this session, unmapped.
+                unsafe { self.unregister(registration.handle) };
+            }
+            // The pooled output buffer must be destroyed before the encoder.
+            if !self.output.is_null() {
+                if let Some(destroy_bs) = self.funcs.nv_enc_destroy_bitstream_buffer {
+                    // SAFETY: `self.output` is the live pooled bitstream buffer.
+                    let _ = unsafe { destroy_bs(self.encoder, self.output) };
                 }
-                // The pooled output buffer must be destroyed before the encoder.
-                if !s.output.is_null() {
-                    if let Some(destroy_bs) = s.funcs.nv_enc_destroy_bitstream_buffer {
-                        // SAFETY: `s.output` is the live pooled bitstream buffer.
-                        let _ = unsafe { destroy_bs(s.encoder, s.output) };
-                    }
-                }
-                if let Some(destroy) = s.funcs.nv_enc_destroy_encoder {
-                    // SAFETY: `s.encoder` was opened and not yet destroyed.
-                    let _ = unsafe { destroy(s.encoder) };
-                }
+            }
+            if let Some(destroy) = self.funcs.nv_enc_destroy_encoder {
+                // SAFETY: `self.encoder` was opened and not yet destroyed.
+                let _ = unsafe { destroy(self.encoder) };
             }
         }
     }
@@ -1308,12 +1306,18 @@ impl AsyncElement for NvEnc {
         let (Dim::Fixed(w), Dim::Fixed(h)) = (width, height) else {
             return Err(G2gError::CapsMismatch);
         };
+        let previous = (self.input_format, self.output_caps());
         self.width = *w;
         self.height = *h;
         self.input_format = *format;
         self.framerate = framerate.clone();
         self.colorimetry = coded_colorimetry(*format, *colorimetry);
         self.pixel_aspect = *pixel_aspect;
+        if previous != (self.input_format, self.output_caps()) {
+            self.session = None;
+            self.force_keyframe = true;
+            self.caps_sent = false;
+        }
         // The NVENC session opens lazily on the first frame (it needs the frame's
         // CUDA context), so configure only records geometry.
         self.configured = true;
@@ -1421,6 +1425,10 @@ impl AsyncElement for NvEnc {
                     // there is nothing buffered to flush; the runner forwards EOS.
                 }
                 PipelinePacket::CapsChanged(_) => {}
+                PipelinePacket::Flush => {
+                    self.force_keyframe = true;
+                    out.push(PipelinePacket::Flush).await?;
+                }
                 other => {
                     out.push(other).await?;
                 }
@@ -2567,6 +2575,94 @@ pub(crate) mod tests {
             }
         }
         assert_eq!(enc.applied_bitrate_bps(), TARGET_BPS);
+    }
+
+    // encodes four pictures of `size` numbered from `first_seq`, false without an NVENC to test on
+    async fn encode_pictures(
+        enc: &mut NvEnc,
+        sink: &mut CaptureSink,
+        context: u64,
+        (width, height): (u32, u32),
+        first_seq: u64,
+    ) -> bool {
+        for seq in first_seq..first_seq + 4 {
+            let pixels = nv12_pattern(width, height, seq);
+            let Some(frame) = upload_frame(context, &pixels, width, height, width, seq) else {
+                std::eprintln!("skipping: CUDA alloc/upload failed");
+                return false;
+            };
+            let encoded = enc.process(PipelinePacket::DataFrame(frame), sink).await;
+            if first_seq == 0 && seq == 0 && encoded.is_err() {
+                std::eprintln!("skipping: NVENC unavailable on this host");
+                return false;
+            }
+            encoded.expect("encode");
+        }
+        true
+    }
+
+    #[tokio::test]
+    async fn a_new_input_size_opens_a_new_session_and_is_announced() {
+        use crate::nalparse::NalCodec;
+        const SMALL: (u32, u32) = (320, 240);
+        const LARGE: (u32, u32) = (640, 480);
+        let _lock = encode_session_lock().await;
+        let Some(ctx_guard) = test_context() else {
+            return;
+        };
+        let mut enc = NvEnc::new();
+        let mut sink = CaptureSink::default();
+        for (size, first_seq) in [(SMALL, 0), (LARGE, 4)] {
+            enc.configure_pipeline(&nv12(size.0, size.1)).unwrap();
+            if !encode_pictures(&mut enc, &mut sink, ctx_guard.0, size, first_seq).await {
+                return;
+            }
+        }
+        let announced: Vec<Dim> = sink
+            .caps
+            .iter()
+            .map(|caps| match caps {
+                Caps::CompressedVideo { width, .. } => width.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(announced, [Dim::Fixed(SMALL.0), Dim::Fixed(LARGE.0)]);
+        let coded: Vec<(usize, u32, u32)> = sink
+            .frames
+            .iter()
+            .enumerate()
+            .filter_map(|(index, unit)| {
+                let sps = crate::h264parse::H264Codec::extract_sps_info(unit)?;
+                Some((index, sps.width, sps.height))
+            })
+            .collect();
+        assert_eq!(coded, [(0, SMALL.0, SMALL.1), (4, LARGE.0, LARGE.1)]);
+    }
+
+    #[tokio::test]
+    async fn the_first_picture_after_a_flush_is_an_idr() {
+        const SIZE: (u32, u32) = (320, 240);
+        let _lock = encode_session_lock().await;
+        let Some(ctx_guard) = test_context() else {
+            return;
+        };
+        let mut enc = NvEnc::new();
+        enc.configure_pipeline(&nv12(SIZE.0, SIZE.1)).unwrap();
+        let mut sink = CaptureSink::default();
+        if !encode_pictures(&mut enc, &mut sink, ctx_guard.0, SIZE, 0).await {
+            return;
+        }
+        enc.process(PipelinePacket::Flush, &mut sink).await.unwrap();
+        encode_pictures(&mut enc, &mut sink, ctx_guard.0, SIZE, 0).await;
+        let keyframes: Vec<bool> = sink
+            .frames
+            .iter()
+            .map(|unit| crate::annexb::au_is_keyframe(VideoCodec::H264, unit))
+            .collect();
+        assert_eq!(
+            keyframes,
+            [true, false, false, false, true, false, false, false]
+        );
     }
 
     // low-amplitude noise defeats prediction but still compresses, so rate control sets the IDR size
