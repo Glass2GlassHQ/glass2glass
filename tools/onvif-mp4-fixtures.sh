@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Regenerate g2g-plugins/tests/fixtures/onvif_metx_gpac*.mp4: GPAC muxes an H.264 track and a `metx` track of
 # ONVIF XML, then the `_cstb` files get the ONVIF export format's `cstb` box behind their moov, where
 # gst-plugins-rs's ONVIF muxers write it. gst's qtdemux reads both. GPAC=<prefix of a GPAC 26 install>.

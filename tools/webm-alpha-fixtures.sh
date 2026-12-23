@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Regenerate the g2g-plugins/tests/fixtures/vp{8,9}_alpha_ffmpeg.webm files, gst's split of each into
 # colour and alpha streams, and three frames of the VP9 one as libvpx decodes them.
 set -euo pipefail

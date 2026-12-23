@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Regenerate g2g-plugins/tests/fixtures/avc_intra_50_720p.mov, one frame of x264's AVC-Intra class 50 under
 # the `ai5q` sample entry ffmpeg gives it. gst's qtdemux sends its sample on unchanged as a byte stream.
 set -euo pipefail

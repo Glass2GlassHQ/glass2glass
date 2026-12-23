@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Copyright (C) 2026 Aaron Boxer <boxerab@protonmail.com>
+#
+# SPDX-License-Identifier: MPL-2.0
+
 # Regenerate g2g-plugins/tests/fixtures/two_programs_ffmpeg.ts, a transport stream with programs 1 and 7.
 set -euo pipefail
 cd "$(dirname "$0")/../g2g-plugins/tests/fixtures"
