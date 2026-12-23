@@ -25,7 +25,7 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
-use crate::random::{next_random, XORSHIFT_BASE_STATE};
+use crate::random::{next_random, seeded_state, XORSHIFT_BASE_STATE};
 use crate::rechunk::Rechunker;
 
 /// gst `rndbuffersize`'s `min` default.
@@ -130,7 +130,7 @@ impl AsyncElement for RndBufferSize {
         if self.min > self.max {
             return Err(G2gError::CapsMismatch);
         }
-        self.state = XORSHIFT_BASE_STATE ^ self.seed;
+        self.state = seeded_state(self.seed);
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }

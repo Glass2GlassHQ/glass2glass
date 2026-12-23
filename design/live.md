@@ -1637,6 +1637,19 @@ its due time is held and goes out on the first tick at or past it. It defaults t
 false here, unlike gst, because the arm's tick period is fixed, so a held buffer
 leaves up to one period late.
 
+## netsim
+
+`netsim` drops, duplicates, delays and rate-limits packets, with the properties of
+gst's `netsim`. Like `livesync` it is a fan-in with one input, for the tick: a
+delayed packet goes out on the first tick past its time, one a millisecond, so
+the clock must be one that ticks. The end of the stream and a caps change send
+everything still delayed, and a flush drops it.
+
+With `allow-reordering=false` a packet that is not delayed waits behind the
+delayed ones, where gst's passes them. gst draws from an unseeded generator. Here
+`seed` sets the choices, and two `netsim` on one line need different seeds to
+lose different packets.
+
 ## gopbuffer
 
 `gopbuffer` holds encoded video so a recorder behind it starts in the past. It

@@ -523,7 +523,7 @@ unless it says otherwise.
 - **gst-plugins-rs:** `textwrap`, `jsongstenc` / `jsongstparse`,
   `gstregex`, `ndisrc` / `ndisink`, `originalbuffersave` / `originalbufferrestore`.
 - **Network:** `curlhttpsrc` and the `curl*sink` uploaders, `sctpenc` / `sctpdec`
-  outside WebRTC, `netsim`, `avtp*` (IEEE 1722).
+  outside WebRTC, `avtp*` (IEEE 1722).
 - **Devices:** `dvbsrc` / `dvbbasebin`, `rfbsrc`, `uvcsink`, `v4l2sink`,
   `vapostproc` / `vacompositor` / `vadeinterlace`.
 

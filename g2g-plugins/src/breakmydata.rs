@@ -27,7 +27,7 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
-use crate::random::{next_random, next_unit, XORSHIFT_BASE_STATE};
+use crate::random::{next_random, next_unit, seeded_state, XORSHIFT_BASE_STATE};
 
 /// `set-to = -1` draws a random replacement byte instead of a fixed one.
 const SET_TO_RANDOM: i64 = -1;
@@ -135,7 +135,7 @@ impl AsyncElement for BreakMyData {
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.state = XORSHIFT_BASE_STATE ^ self.seed;
+        self.state = seeded_state(self.seed);
         self.skipped = 0;
         self.corrupted = 0;
         self.configured = true;

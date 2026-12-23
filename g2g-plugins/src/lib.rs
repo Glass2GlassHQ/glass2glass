@@ -1256,6 +1256,9 @@ pub mod togglerecord;
 // against the process monotonic clock.
 #[cfg(feature = "std")]
 pub mod livesync;
+// packet loss, duplication, delay and rate limit. std: the delays run on the process monotonic clock
+#[cfg(feature = "std")]
+pub mod netsim;
 // Stall detector: fails the run when no data crosses it within `timeout`. std
 // because the deadline is wall time and the timer is a tokio task.
 #[cfg(feature = "std")]

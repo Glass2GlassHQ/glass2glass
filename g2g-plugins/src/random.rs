@@ -10,6 +10,13 @@
 /// this rather than used directly.
 pub(crate) const XORSHIFT_BASE_STATE: u32 = 0x2545_f491;
 
+pub(crate) const fn seeded_state(seed: u32) -> u32 {
+    match XORSHIFT_BASE_STATE ^ seed {
+        0 => XORSHIFT_BASE_STATE,
+        state => state,
+    }
+}
+
 /// Marsaglia xorshift32. Deterministic and dependency-free, which is all a fill
 /// pattern or a buffer-size sequence needs; it is not a source of randomness
 /// for anything else.

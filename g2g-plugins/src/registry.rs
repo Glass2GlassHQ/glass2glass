@@ -1943,6 +1943,9 @@ pub fn default_registry() -> Registry {
     reg.register_muxer(MuxerFactory::new("livesync", |_inputs| {
         Box::new(crate::livesync::LiveSync::new())
     }));
+    reg.register_muxer(MuxerFactory::new("netsim", |_inputs| {
+        Box::new(crate::netsim::NetSim::new())
+    }));
     // Live output switch: 1-in / N-out, built by the demux link degree.
     reg.register_demux(g2g_core::runtime::DemuxFactory::new(
         "output-selector",

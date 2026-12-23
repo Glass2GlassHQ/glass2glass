@@ -180,6 +180,7 @@ switch device while playing and take `continue-on-error`.
 | `hlssink` | HLS packaging, segment files plus an `.m3u8` playlist, fed by `mpegtsmux` or `mp4mux`. `single-media-file` writes one file addressed by byte range. With the `http-server` feature, `http-port` also serves them over HTTP |
 | `fallbackswitch` | forwards the highest-priority input still delivering, input 0 being primary |
 | `fallbacksrc uri=X` | wraps `fallbackswitch` around a URI's decode chain, rebuilds the source when it dies, and reports each restart on the bus. On its own it carries every stream kind in the container through a switch and a sink of its own |
+| `netsim` | drops, duplicates, delays and rate-limits packets to imitate a bad network |
 | `livesync` | keeps a stalling live input's output going by repeating the last video frame or filling audio silence |
 
 ## System dependencies
