@@ -565,6 +565,7 @@ pub mod gdp;
 pub mod colorspace;
 pub mod combdetect;
 pub mod deinterlace;
+pub mod fieldanalysis;
 pub mod gamma;
 pub mod gaussianblur;
 pub mod interlace;

@@ -1101,6 +1101,10 @@ pub fn default_registry() -> Registry {
         "combdetect",
         || Box::new(crate::combdetect::CombDetect::new()),
     ));
+    reg.register_launch(LaunchFactory::of::<crate::fieldanalysis::FieldAnalysis>(
+        "fieldanalysis",
+        || Box::new(crate::fieldanalysis::FieldAnalysis::new()),
+    ));
     reg.register_launch(LaunchFactory::of::<crate::ivtc::InverseTelecine>(
         "ivtc",
         || Box::new(crate::ivtc::InverseTelecine::new()),

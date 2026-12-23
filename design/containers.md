@@ -2840,6 +2840,25 @@ the caps, top first when they declare none.
 `combdetect` paints moving stripes over the areas `ivtc` would count as combed.
 Its output is equal to gst's byte for byte. Both take I420, Y42B, Y444 and NV12.
 
+## fieldanalysis
+
+`fieldanalysis` declares from the pixels whether a video is progressive or
+interlaced, for a stream whose caps do not say, so `fieldanalysis ! deinterlace
+mode=auto` works. The output caps are progressive until the first combed frame and
+interlaced from there to the next flush or input caps, because each change of
+caps reconfigures everything downstream. Once a frame was combed the later ones
+are not measured. A stream declared bottom field first keeps that order.
+
+`frame-metric=windowed-comb` counts combed samples per block and is the default.
+gst's default, `5-tap`, averages a vertical filter over the picture. At its
+threshold of 0.002 it calls sharp progressive pictures interlaced: 158 of the 160
+frames measured from `testsrc2` and three progressive clips. gst's `windowed-comb`
+corrupts its heap, because it frees the block scores after each row of blocks. A
+block is combed above `block-threshold`, where gst's calls a frame interlaced from
+half of that.
+gst's marks on each frame, one field, repeated field and top field first, and the
+same-parity `field-metric` behind them, have no place on a g2g frame.
+
 ## SMPTE wipes
 
 `smpte` wipes from `sink1` to `sink2` over `duration`, frame by frame in I420, and
