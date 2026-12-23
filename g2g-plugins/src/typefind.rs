@@ -39,6 +39,7 @@ use g2g_core::{
 };
 
 use crate::aacparse::adts_header;
+use crate::ac4::Ac4Header;
 use crate::audioframe::{
     ac3_header, eac3_header, mpa_header, MpaHeader, MpaLayer, SyncFrameHeader, AC3_MAX_FRAME_LEN,
 };
@@ -188,8 +189,11 @@ pub fn sniff_caps(header: &[u8]) -> Option<Caps> {
     if sniff_eac3(header) {
         return Some(elementary_audio_caps(AudioFormat::Eac3));
     }
-    if sniff_dts(header) {
+    if sniff_long_frames::<DcaHeader>(header) {
         return Some(elementary_audio_caps(AudioFormat::Dts));
+    }
+    if sniff_long_frames::<Ac4Header>(header) {
+        return Some(elementary_audio_caps(AudioFormat::Ac4));
     }
     if let Some(format) = sniff_mpeg_audio(header) {
         return Some(elementary_audio_caps(format));
@@ -245,6 +249,16 @@ fn sniff_resumed_stream(data: &[u8]) -> Option<Caps> {
     .is_some()
     {
         return Some(elementary_audio_caps(AudioFormat::Dts));
+    }
+    if chained_frames(
+        data,
+        Ac4Header::parse,
+        Ac4Header::coded_bytes,
+        Ac4Header::confirms_sync,
+    )
+    .is_some()
+    {
+        return Some(elementary_audio_caps(AudioFormat::Ac4));
     }
     chained_frames(data, mpa_header, |h| h.frame_len, |a, b| a.same_stream(b))
         .and_then(|first| mpeg_audio_format(&first))
@@ -343,14 +357,13 @@ fn sniff_eac3(header: &[u8]) -> bool {
         .is_some_and(|second| first.sample_rate == second.sample_rate)
 }
 
-// a DTS-HD frame can be longer than the window, so one header is enough when the next frame is outside it
-fn sniff_dts(header: &[u8]) -> bool {
-    let Some(first) = DcaHeader::parse(header) else {
+// a DTS-HD or AC-4 frame can be longer than the window, so one header is enough when the next frame is outside it
+fn sniff_long_frames<H: SyncFrameHeader>(header: &[u8]) -> bool {
+    let Some(first) = H::parse(header) else {
         return false;
     };
     let next = header.get(first.coded_bytes()..).unwrap_or_default();
-    next.len() < DcaHeader::HEADER_LEN
-        || DcaHeader::parse(next).is_some_and(|second| first.confirms_sync(&second))
+    next.len() < H::HEADER_LEN || H::parse(next).is_some_and(|second| first.confirms_sync(&second))
 }
 
 /// Sniff an MPEG audio elementary stream (`.mp3` / `.mp2`), or `None` when the

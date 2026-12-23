@@ -16,6 +16,9 @@ use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
 
 pub(crate) trait AudioFrameHeader: SyncFrameHeader {
+    // false when each frame decodes behind the one before it
+    const DECODES_FROM_KEYFRAME: bool = false;
+
     // the error text is the reason the stream is refused
     fn caps(&self) -> Result<Caps, &'static str>;
     fn sample_rate(&self) -> u32;
@@ -24,6 +27,10 @@ pub(crate) trait AudioFrameHeader: SyncFrameHeader {
     // the number of the frame's first sample, in a format that numbers them
     fn first_sample(&self) -> Option<u64> {
         None
+    }
+
+    fn is_keyframe(&self) -> bool {
+        true
     }
 }
 
@@ -178,17 +185,18 @@ impl<H: AudioFrameHeader> SyncFrameParser<H> {
                 pts_ns,
                 dts_ns: pts_ns,
                 duration_ns: ticks_to_ns(samples, sample_rate),
-                keyframe: true,
+                keyframe: header.is_keyframe(),
                 ..FrameTiming::default()
             },
             self.sequence,
         );
         self.sequence += 1;
-        push_admitted(
+        let admitted = if H::DECODES_FROM_KEYFRAME {
+            self.seek.admit(0, pts_ns, header.is_keyframe(), frame)
+        } else {
             self.seek
-                .admit_with_preroll(pts_ns, OVERLAP_PREROLL_FRAMES, frame),
-            out,
-        )
-        .await
+                .admit_with_preroll(pts_ns, OVERLAP_PREROLL_FRAMES, frame)
+        };
+        push_admitted(admitted, out).await
     }
 }

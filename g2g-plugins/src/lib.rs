@@ -73,6 +73,8 @@ pub(crate) fn fuzz_process<E: g2g_core::AsyncElement>(
 pub mod aacparse;
 // IMA ADPCM codec elements (M1073), wrapping the heap-free `g2g-mcu` block math.
 pub mod ac3parse;
+pub mod ac4;
+pub mod ac4parse;
 pub mod dcaparse;
 mod syncframeparser;
 pub mod vorbisparse;
