@@ -886,6 +886,10 @@ pub mod st2110pacing;
 // reference clock) a receiver configures from. no_std+alloc.
 pub mod st2110sdp;
 
+// the UDP sockets and shared properties of the four ST 2110 elements below
+#[cfg(feature = "st2110")]
+mod st2110net;
+
 // ST 2110-30 audio network elements (M597): a sink (AsyncElement) and source
 // (SourceLoop) wrapping the sans-IO -30 core over UDP, RTP timestamps off the
 // PTP media clock. std (UdpSocket), behind the `st2110` feature.

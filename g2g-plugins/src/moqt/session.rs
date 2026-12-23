@@ -39,7 +39,9 @@ use super::data::SubgroupHeader;
 use super::datagram::DatagramObject;
 use super::fetch::{FetchItem, FetchStreamDecoder, FetchWriter, FETCH_HEADER_TYPE};
 use super::message::ControlMessage;
-use super::reassembly::{ReceivedObject, StreamItem, SubgroupStreamDecoder, DATA_READ_CHUNK};
+use super::reassembly::{
+    ReceivedObject, SubgroupDecoder, SubgroupItem, SubgroupStreamHeader, DATA_READ_CHUNK,
+};
 use super::{coding_err, read_stream_type, MoqtVersion};
 
 /// The WebTransport subprotocol that names draft-16
@@ -246,28 +248,19 @@ impl MoqtSession {
                         max_object_bytes,
                     ));
                 } else {
-                    tokio::spawn(read_subgroup(stream, prefix, tx, max_object_bytes));
+                    tokio::spawn(read_subgroup::<SubgroupHeader>(
+                        stream,
+                        prefix,
+                        tx,
+                        max_object_bytes,
+                    ));
                 }
             }
         });
-        let datagrams = self.session.clone();
-        tokio::spawn(async move {
-            while let Ok(bytes) = datagrams.read_datagram().await {
-                // A datagram that does not decode is one lost object on a
-                // carriage that already loses them: dropping it keeps the rest
-                // of the session, where killing it would lose everything.
-                let Ok(object) = DatagramObject::decode(&bytes, max_object_bytes) else {
-                    continue;
-                };
-                let event = DataEvent::Object {
-                    track_alias: object.track_alias,
-                    object: object.into_received(),
-                };
-                if tx.send(event).is_err() {
-                    return;
-                }
-            }
-        });
+        tokio::spawn(read_datagrams(self.session.clone(), tx, move |bytes| {
+            let object = DatagramObject::decode(bytes, max_object_bytes).ok()?;
+            Some((object.track_alias, object.into_received()))
+        }));
         rx
     }
 
@@ -366,15 +359,15 @@ async fn read_control(mut stream: RecvStream, out: mpsc::UnboundedSender<Control
 
 /// Read one subgroup stream to its end, reporting the header, each whole
 /// object, and the close. A malformed stream ends here with a `StreamClosed`
-/// rather than failing the session: draft-16 lets a publisher reset an
+/// rather than failing the session: both drafts let a publisher reset an
 /// individual data stream, so the subscription survives losing one.
-async fn read_subgroup(
+pub(crate) async fn read_subgroup<H: SubgroupStreamHeader>(
     mut stream: RecvStream,
     prefix: Vec<u8>,
     out: mpsc::UnboundedSender<DataEvent>,
     max_object_bytes: usize,
 ) {
-    let mut decoder = SubgroupStreamDecoder::new(max_object_bytes);
+    let mut decoder = SubgroupDecoder::<H>::new(max_object_bytes);
     if decoder.push(&prefix).is_err() {
         return;
     }
@@ -383,19 +376,20 @@ async fn read_subgroup(
     'read: loop {
         loop {
             match decoder.next_item() {
-                Ok(Some(StreamItem::Header(header))) => {
-                    route = Some((header.track_alias, header.group_id));
+                Ok(Some(SubgroupItem::Header(header))) => {
+                    let (track_alias, group_id) = (header.track_alias(), header.group_id());
+                    route = Some((track_alias, group_id));
                     if out
                         .send(DataEvent::StreamOpened {
-                            track_alias: header.track_alias,
-                            group_id: header.group_id,
+                            track_alias,
+                            group_id,
                         })
                         .is_err()
                     {
                         return;
                     }
                 }
-                Ok(Some(StreamItem::Object(object))) => {
+                Ok(Some(SubgroupItem::Object(object))) => {
                     let Some((track_alias, _)) = route else {
                         break 'read; // an object before the header is impossible
                     };
@@ -428,6 +422,31 @@ async fn read_subgroup(
             track_alias,
             group_id,
         });
+    }
+}
+
+/// Read datagram objects onto the data channel, so both carriages reorder
+/// together. `decode` returns the track alias and the object, or `None` for a
+/// datagram to skip.
+pub(crate) async fn read_datagrams(
+    session: Session,
+    out: mpsc::UnboundedSender<DataEvent>,
+    decode: impl Fn(&[u8]) -> Option<(u64, ReceivedObject)>,
+) {
+    while let Ok(bytes) = session.read_datagram().await {
+        // A datagram that does not decode is one lost object on a carriage that
+        // already loses them: dropping it keeps the rest of the session, where
+        // killing it would lose everything.
+        let Some((track_alias, object)) = decode(&bytes) else {
+            continue;
+        };
+        let event = DataEvent::Object {
+            track_alias,
+            object,
+        };
+        if out.send(event).is_err() {
+            return;
+        }
     }
 }
 

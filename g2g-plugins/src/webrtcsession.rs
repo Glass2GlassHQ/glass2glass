@@ -68,7 +68,7 @@ use crate::webrtc_simulcast::{
 use crate::webrtc_util::{
     add_host_candidate, drain_pacer, estimate_bps, feed_datagram, ice_restart, negotiate_over_http,
     select_host_ip, send_payload_type, send_transmit, trickle_candidates, wait_rtc_timeout,
-    ResourceHandle, TricklePatch, TurnConfig, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP,
+    ResourceHandle, TricklePatch, WhipEndpoint, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP,
     TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
 use crate::webrtcdata::{stage_outgoing, DataChannelLane};
@@ -100,12 +100,7 @@ struct MediaUnit {
 /// assert_eq!(sink.frames_sent(), 0);
 /// ```
 pub struct WebRtcSessionSink {
-    whip_url: String,
-    bearer: Option<String>,
-    stun_server: Option<String>,
-    turn_server: Option<String>,
-    turn_user: String,
-    turn_pass: String,
+    endpoint: WhipEndpoint,
     queue_depth: usize,
     /// Aggregate send-bitrate cap (bits/second, 0 = uncapped) for the simulcast
     /// layer allocator, as on `LiveKitSink`.
@@ -129,7 +124,7 @@ pub struct WebRtcSessionSink {
 impl core::fmt::Debug for WebRtcSessionSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WebRtcSessionSink")
-            .field("whip_url", &self.whip_url)
+            .field("whip_url", &self.endpoint.url)
             .field("tracks", &self.pads.tracks)
             .field("frames_sent", &self.frames_sent)
             .finish()
@@ -146,12 +141,7 @@ impl WebRtcSessionSink {
         pads.set_audio(true);
         let n = pads.input_count();
         Self {
-            whip_url: whip_url.into(),
-            bearer: None,
-            stun_server: None,
-            turn_server: None,
-            turn_user: String::new(),
-            turn_pass: String::new(),
+            endpoint: WhipEndpoint::new(whip_url),
             queue_depth: DEFAULT_QUEUE_DEPTH,
             max_send_bitrate: 0,
             pads,
@@ -198,13 +188,13 @@ impl WebRtcSessionSink {
 
     /// Attach a bearer token for the WHIP POST.
     pub fn with_bearer(mut self, token: impl Into<String>) -> Self {
-        self.bearer = Some(token.into());
+        self.endpoint.bearer = Some(token.into());
         self
     }
 
     /// Set a STUN server (`host:port`) for ICE NAT traversal (see `WebRtcSink`).
     pub fn with_stun_server(mut self, server: impl Into<String>) -> Self {
-        self.stun_server = Some(server.into());
+        self.endpoint.ice.stun_server = Some(server.into());
         self
     }
 
@@ -215,9 +205,9 @@ impl WebRtcSessionSink {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        self.turn_server = Some(server.into());
-        self.turn_user = username.into();
-        self.turn_pass = password.into();
+        self.endpoint.ice.turn_server = Some(server.into());
+        self.endpoint.ice.turn_user = username.into();
+        self.endpoint.ice.turn_pass = password.into();
         self
     }
 
@@ -296,30 +286,11 @@ impl WebRtcSessionSink {
             (offer.to_sdp_string(), pending, video_mid, audio_mid)
         };
 
-        let session = negotiate_over_http(
-            &mut rtc,
-            pending,
-            &self.whip_url,
-            self.bearer.as_deref(),
-            &offer_sdp,
-        )
-        .await?;
+        let session = negotiate_over_http(&mut rtc, pending, &self.endpoint, &offer_sdp).await?;
 
         // Gather reflexive / relay candidates and trickle them to the resource.
-        let turn: TurnSet = trickle_candidates(
-            &mut rtc,
-            &socket,
-            &offer_sdp,
-            &session,
-            self.bearer.as_deref(),
-            self.stun_server.as_deref(),
-            TurnConfig {
-                server: self.turn_server.as_deref(),
-                user: &self.turn_user,
-                pass: &self.turn_pass,
-            },
-        )
-        .await;
+        let turn: TurnSet =
+            trickle_candidates(&mut rtc, &socket, &offer_sdp, &session, &self.endpoint).await;
 
         // Per-(mid,rid) keyframe routes + per-layer reverse channels, so a
         // remote PLI or the allocator's per-layer target reaches exactly the
@@ -358,7 +329,7 @@ impl WebRtcSessionSink {
             turn,
             resource: self.resource.clone(),
             etag: session.etag,
-            bearer: self.bearer.clone(),
+            bearer: self.endpoint.bearer.clone(),
             rx,
             data_channel: self.data_channel.take(),
         }));
@@ -498,7 +469,9 @@ impl MultiInputElement for WebRtcSessionSink {
                 // the element so it completes before the runtime tears the session
                 // task down (as for `WebRtcSink`).
                 PipelinePacket::Eos => {
-                    self.resource.delete_once(self.bearer.as_deref()).await;
+                    self.resource
+                        .delete_once(self.endpoint.bearer.as_deref())
+                        .await;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 PipelinePacket::Flush => {}
@@ -516,51 +489,20 @@ impl MultiInputElement for WebRtcSessionSink {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "location" | "whip-url" => {
-                self.whip_url = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "auth-token" => {
-                let t = value.as_str().ok_or(PropError::Type)?;
-                self.bearer = if t.is_empty() { None } else { Some(t.into()) };
-                Ok(())
-            }
-            "stun-server" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.stun_server = if s.is_empty() { None } else { Some(s.into()) };
-                Ok(())
-            }
-            "turn-server" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.turn_server = if s.is_empty() { None } else { Some(s.into()) };
-                Ok(())
-            }
-            "turn-user" => {
-                self.turn_user = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "turn-pass" => {
-                self.turn_pass = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
+            "whip-url" => self.endpoint.set_property("location", &value),
             "max-send-bitrate" => {
                 self.max_send_bitrate = value.as_uint().ok_or(PropError::Type)?;
                 Ok(())
             }
-            _ => Err(PropError::Unknown),
+            _ => self.endpoint.set_property(name, &value),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
-            "location" | "whip-url" => Some(PropValue::Str(self.whip_url.clone())),
-            "auth-token" => Some(PropValue::Str(self.bearer.clone().unwrap_or_default())),
-            "stun-server" => Some(PropValue::Str(self.stun_server.clone().unwrap_or_default())),
-            "turn-server" => Some(PropValue::Str(self.turn_server.clone().unwrap_or_default())),
-            "turn-user" => Some(PropValue::Str(self.turn_user.clone())),
-            "turn-pass" => Some(PropValue::Str(self.turn_pass.clone())),
+            "whip-url" => self.endpoint.get_property("location"),
             "max-send-bitrate" => Some(PropValue::Uint(self.max_send_bitrate)),
-            _ => None,
+            _ => self.endpoint.get_property(name),
         }
     }
 }
@@ -913,8 +855,8 @@ mod tests {
         let mut s = WebRtcSessionSink::new("http://h/whip")
             .with_bearer("tok")
             .with_turn_server("relay:3478", "u", "p");
-        assert_eq!(s.bearer.as_deref(), Some("tok"));
-        assert_eq!(s.turn_server.as_deref(), Some("relay:3478"));
+        assert_eq!(s.endpoint.bearer.as_deref(), Some("tok"));
+        assert_eq!(s.endpoint.ice.turn_server.as_deref(), Some("relay:3478"));
         s.set_property("location", PropValue::Str("http://srv/whip".into()))
             .unwrap();
         assert_eq!(
@@ -923,7 +865,7 @@ mod tests {
         );
         s.set_property("stun-server", PropValue::Str("stun:3478".into()))
             .unwrap();
-        assert_eq!(s.stun_server.as_deref(), Some("stun:3478"));
+        assert_eq!(s.endpoint.ice.stun_server.as_deref(), Some("stun:3478"));
         assert_eq!(
             s.set_property("nope", PropValue::Str("x".into())),
             Err(PropError::Unknown)

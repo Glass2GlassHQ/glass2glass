@@ -27,7 +27,6 @@ use core::future::{ready, Future, Ready};
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use std::net::UdpSocket;
@@ -46,6 +45,9 @@ use crate::cea::{build_cdp, extract_cc_data, parse_cdp, CaptionDecoder, CcSource
 use crate::filesink::io_err;
 use crate::st2110anc::{AncField, St2110AncDepacketizer, St2110AncPacketizer};
 use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
+use crate::st2110net::{
+    payload_type_property, port_property, RtpBinding, RtpDestination, HOST_PROPERTY, SSRC_PROPERTY,
+};
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 use crate::st291::{AncPacket, CAPTION_DID, CEA708_CDP_SDID};
 
@@ -93,10 +95,7 @@ fn video_codec(caps: &Caps) -> Result<VideoCodec, G2gError> {
 /// let _sdp = sink.sdp();
 /// ```
 pub struct St2110AncSink {
-    host: String,
-    port: u16,
-    payload_type: u8,
-    ssrc: u32,
+    destination: RtpDestination,
     frame_rate_code: u8,
     cdp_seq: u16,
     codec: Option<VideoCodec>,
@@ -108,8 +107,8 @@ pub struct St2110AncSink {
 impl core::fmt::Debug for St2110AncSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("St2110AncSink")
-            .field("host", &self.host)
-            .field("port", &self.port)
+            .field("host", &self.destination.host)
+            .field("port", &self.destination.port)
             .field("codec", &self.codec)
             .finish()
     }
@@ -126,10 +125,7 @@ impl St2110AncSink {
     /// (29.97).
     pub fn new() -> Self {
         Self {
-            host: String::from("127.0.0.1"),
-            port: 5006,
-            payload_type: 100,
-            ssrc: 0x3273_3234, // "s2 4"
+            destination: RtpDestination::new(5006, 100, 0x3273_3234), // "s2 4"
             frame_rate_code: 4,
             cdp_seq: 0,
             codec: None,
@@ -143,13 +139,7 @@ impl St2110AncSink {
     /// A publisher hands it to receivers, whose [`St2110AncSrc::apply_sdp`]
     /// auto-configures from it.
     pub fn sdp(&self) -> St2110Sdp {
-        St2110Sdp {
-            essence: St2110Essence::Ancillary,
-            payload_type: self.payload_type,
-            address: self.host.clone(),
-            port: self.port,
-            ptp: None,
-        }
+        self.destination.sdp(St2110Essence::Ancillary)
     }
 }
 
@@ -180,11 +170,11 @@ impl AsyncElement for St2110AncSink {
         if self.packetizer.is_some() {
             return Ok(ConfigureOutcome::Accepted);
         }
-        self.packetizer = Some(St2110AncPacketizer::new(self.payload_type, self.ssrc));
-        let sock = UdpSocket::bind(("0.0.0.0", 0)).map_err(io_err)?;
-        sock.connect((self.host.as_str(), self.port))
-            .map_err(io_err)?;
-        self.socket = Some(sock);
+        self.packetizer = Some(St2110AncPacketizer::new(
+            self.destination.payload_type,
+            self.destination.ssrc,
+        ));
+        self.socket = Some(self.destination.connect()?);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -203,12 +193,10 @@ impl AsyncElement for St2110AncSink {
 
     fn properties(&self) -> &'static [PropertySpec] {
         const PROPS: &[PropertySpec] = &[
-            PropertySpec::new("host", PropKind::Str, "Destination host / multicast group")
-                .with_default("127.0.0.1"),
-            PropertySpec::new("port", PropKind::Uint, "Destination UDP port").with_default("5006"),
-            PropertySpec::new("payload-type", PropKind::Uint, "Dynamic RTP payload type")
-                .with_default("100"),
-            PropertySpec::new("ssrc", PropKind::Uint, "RTP SSRC"),
+            HOST_PROPERTY,
+            port_property("5006"),
+            payload_type_property("100"),
+            SSRC_PROPERTY,
             PropertySpec::new(
                 "cdp-frame-rate",
                 PropKind::Uint,
@@ -221,39 +209,18 @@ impl AsyncElement for St2110AncSink {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "host" => {
-                self.host = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "port" => {
-                self.port = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
-                Ok(())
-            }
-            "payload-type" => {
-                self.payload_type = (value.as_uint().ok_or(PropError::Type)? as u8) & 0x7f;
-                Ok(())
-            }
-            "ssrc" => {
-                self.ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
             "cdp-frame-rate" => {
                 self.frame_rate_code = (value.as_uint().ok_or(PropError::Type)? as u8) & 0x0F;
                 Ok(())
             }
-            _ => Err(PropError::Unknown),
+            _ => self.destination.set_property(name, &value),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
-            "host" => Some(PropValue::Str(self.host.clone())),
-            "port" => Some(PropValue::Uint(u64::from(self.port))),
-            "payload-type" => Some(PropValue::Uint(u64::from(self.payload_type))),
-            "ssrc" => Some(PropValue::Uint(u64::from(self.ssrc))),
             "cdp-frame-rate" => Some(PropValue::Uint(u64::from(self.frame_rate_code))),
-            _ => None,
+            _ => self.destination.get_property(name),
         }
     }
 
@@ -321,20 +288,18 @@ impl PadTemplates for St2110AncSink {
 /// let source = St2110AncSrc::for_source(CcSource::Cea708(1));
 /// ```
 pub struct St2110AncSrc {
-    address: String,
-    port: u16,
+    binding: RtpBinding,
     source: CcSource,
     open_ended: bool,
     idle_timeout_ns: u64,
-    socket: Option<UdpSocket>,
     clock_sync: Option<ClockSync>,
 }
 
 impl core::fmt::Debug for St2110AncSrc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("St2110AncSrc")
-            .field("address", &self.address)
-            .field("port", &self.port)
+            .field("address", &self.binding.address)
+            .field("port", &self.binding.port)
             .field("source", &self.source)
             .finish()
     }
@@ -355,12 +320,10 @@ impl St2110AncSrc {
     /// A source rendering `source` (a CEA-608 channel or a CEA-708 service).
     pub fn for_source(source: CcSource) -> Self {
         Self {
-            address: String::from("0.0.0.0"),
-            port: 5006,
+            binding: RtpBinding::new(5006),
             source,
             open_ended: false,
             idle_timeout_ns: 0,
-            socket: None,
             clock_sync: None,
         }
     }
@@ -368,10 +331,7 @@ impl St2110AncSrc {
     /// The bound local UDP port after `configure_pipeline` (for tests binding an
     /// ephemeral port with `port = 0`).
     pub fn local_port(&self) -> Option<u16> {
-        self.socket
-            .as_ref()
-            .and_then(|s| s.local_addr().ok())
-            .map(|a| a.port())
+        self.binding.local_port()
     }
 
     /// Auto-configure this source from a parsed ancillary [`St2110Sdp`] (the
@@ -383,7 +343,7 @@ impl St2110AncSrc {
         if !matches!(sdp.essence, St2110Essence::Ancillary) {
             return false;
         }
-        self.port = sdp.port;
+        self.binding.port = sdp.port;
         true
     }
 }
@@ -439,14 +399,13 @@ impl SourceLoop for St2110AncSrc {
     }
 
     fn configure_pipeline(&mut self, _caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let sock = UdpSocket::bind((self.address.as_str(), self.port)).map_err(io_err)?;
-        self.socket = Some(sock);
+        self.binding.bind()?;
         Ok(ConfigureOutcome::Accepted)
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
         Box::pin(async move {
-            let sock = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
+            let paths = alloc::vec![self.binding.socket()?];
             let depack = St2110AncDepacketizer::new();
             let mut decoder = CaptionDecoder::new(self.source).with_open_ended(self.open_ended);
             let clock = MediaClock::video();
@@ -454,7 +413,6 @@ impl SourceLoop for St2110AncSrc {
             let mut last_pts = 0u64;
             let mut caps_emitted = false;
             let mut sequence = 0u64;
-            let paths = alloc::vec![sock.try_clone().map_err(io_err)?];
             let mut units = spawn_rtp_receiver(paths, self.idle_timeout_ns, move |datagram| {
                 depack.depacketize(datagram)
             })
@@ -497,6 +455,7 @@ impl PadTemplates for St2110AncSrc {
 mod tests {
     use super::*;
     use crate::cea::CcTriple;
+    use alloc::string::String;
     use g2g_core::frame::Frame;
 
     use g2g_core::runtime::block_on;
@@ -580,8 +539,8 @@ mod tests {
     fn a_mid_stream_caps_change_keeps_the_rtp_sequence_going() {
         let receiver = crate::testutil::rtp_receiver();
         let mut sink = St2110AncSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = receiver.local_addr().unwrap().port();
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = receiver.local_addr().unwrap().port();
         let clock: Arc<dyn g2g_core::PipelineClock + Send + Sync> = Arc::new(MonotonicClock);
         sink.set_clock_sync(ClockSync::new(clock, 1_700_000_000_000_000_000));
         let caption = CcTriple {
@@ -613,15 +572,15 @@ mod tests {
         let caps = h264_caps();
 
         let mut src = St2110AncSrc::new();
-        src.address = String::from("127.0.0.1");
-        src.port = 0;
+        src.binding.address = String::from("127.0.0.1");
+        src.binding.port = 0;
         src.idle_timeout_ns = 300_000_000;
         src.configure_pipeline(&caps).expect("src binds");
         let port = src.local_port().expect("bound port");
 
         let mut sink = St2110AncSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = port;
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = port;
         sink.configure_pipeline(&caps).expect("sink configures");
         let clock: Arc<dyn g2g_core::PipelineClock + Send + Sync> = Arc::new(MonotonicClock);
         sink.set_clock_sync(ClockSync::new(clock, 1_700_000_000_000_000_000));
@@ -718,15 +677,15 @@ mod tests {
     fn sdp_generated_by_sink_configures_a_src() {
         // The -40 SDP loop: sink advertises smpte291, a src picks up the port.
         let mut sink = St2110AncSink::new();
-        sink.host = String::from("239.40.1.1");
-        sink.port = 5006;
+        sink.destination.host = String::from("239.40.1.1");
+        sink.destination.port = 5006;
         let text = sink.sdp().to_sdp();
         let parsed = St2110Sdp::parse(&text).expect("parses");
         assert!(matches!(parsed.essence, St2110Essence::Ancillary));
 
         let mut src = St2110AncSrc::for_source(CcSource::parse("cc1").unwrap());
         assert!(src.apply_sdp(&parsed), "ancillary SDP configures the src");
-        assert_eq!(src.port, 5006);
+        assert_eq!(src.binding.port, 5006);
         // A non-ancillary SDP is rejected.
         let audio = St2110Sdp {
             essence: St2110Essence::Audio {
@@ -741,6 +700,6 @@ mod tests {
             ptp: None,
         };
         assert!(!src.apply_sdp(&audio));
-        assert_eq!(src.port, 5006, "unchanged");
+        assert_eq!(src.binding.port, 5006, "unchanged");
     }
 }

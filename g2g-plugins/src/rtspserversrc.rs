@@ -62,21 +62,13 @@ use g2g_core::{
 use crate::filesink::io_err;
 use crate::oneport::OnePortSink;
 use crate::padforward::{forward_pads, PadSink, PAD_QUEUE};
-use crate::rtpdepay::{RtpEncoding, ADTS_AAC_CAPS};
+use crate::rtpdepay::ADTS_AAC_CAPS;
 use crate::rtpjitter::JitterConfig;
-use crate::rtprecv::RtpRecvConfig;
 use crate::rtspingest::{
-    end_session, handshake, inactive_for, ingest_codec, receive_session, refuse_one, IngestFormat,
-    IngestPad, SessionEnd, SessionTap,
+    end_session, finish_pads, handshake, inactive_for, ingest_pads, ingest_property_table,
+    pad_outcomes, receive_session, refuse_one, IngestFormat, IngestServer, SessionEnd,
 };
-use crate::rtspserver::{sdp_h264, RtspResponder, DEFAULT_SESSION_TIMEOUT_SECS};
 
-/// Default dynamic RTP payload type for H.264.
-const DEFAULT_PAYLOAD_TYPE: u8 = 96;
-/// Declared geometry hint (SPS is authoritative; a downstream decoder corrects).
-const DEFAULT_WIDTH: u32 = 1280;
-const DEFAULT_HEIGHT: u32 = 720;
-const DEFAULT_FPS: u32 = 30;
 const VIDEO_PORT: usize = 0;
 const AUDIO_PORT: usize = 1;
 
@@ -91,30 +83,10 @@ const AUDIO_PORT: usize = 1;
 /// ```
 #[derive(Debug)]
 pub struct RtspServerSrc {
-    rtsp_addr: SocketAddr,
-    payload_type: u8,
-    ssrc: u32,
-    width: u32,
-    height: u32,
-    fps: u32,
-    /// `u64::MAX` means run until the connection drops / downstream shuts down;
-    /// otherwise stop after this many access units and emit EOS (the test /
-    /// bounded path).
-    frame_limit: u64,
-    /// Receive-path tuning (jitter reorder + optional RTCP/NACK), shared with
-    /// [`UdpSrc`](crate::udpsrc) via [`crate::rtprecv`]. RTCP defaults off: a
-    /// classic RTSP publisher puts RTCP on a separate port (not muxed onto the
-    /// RTP socket), so receiver-report / NACK feedback needs `with_rtcp` plus a
-    /// negotiated `rtcp-mux` (a follow-up) to actually reach the sender.
-    recv: RtpRecvConfig,
+    server: IngestServer,
     /// Publishers to serve (sequentially) before emitting EOS and stopping.
     /// 0 keeps listening for the next publisher forever.
     max_sessions: u64,
-    /// Per-session inactivity budget: a publisher that sends neither media nor a
-    /// control request within it is torn down and the element goes back to
-    /// listening. `u64::MAX` disables reaping.
-    session_timeout_ns: u64,
-    listener: Option<StdTcpListener>,
     configured: bool,
     audio_pad: bool,
     /// Publishers that reached RECORD, and connections refused (503) because one
@@ -127,30 +99,8 @@ impl RtspServerSrc {
     /// Listen for an RTSP publisher on `rtsp_addr` (e.g. `0.0.0.0:8554`).
     pub fn new(rtsp_addr: SocketAddr) -> Self {
         Self {
-            rtsp_addr,
-            payload_type: DEFAULT_PAYLOAD_TYPE,
-            ssrc: 0,
-            width: DEFAULT_WIDTH,
-            height: DEFAULT_HEIGHT,
-            fps: DEFAULT_FPS,
-            frame_limit: u64::MAX,
-            recv: RtpRecvConfig {
-                jitter: JitterConfig::default(),
-                // Off until a separate RTCP port / rtcp-mux is negotiated.
-                rtcp_rr_interval_ms: 0,
-                nack_enabled: false,
-                rtx: None,
-                fec_pt: None,
-                flexfec_pt: None,
-                declared_caps: None,
-                capture_time_ids: Default::default(),
-                encoding: RtpEncoding::H264,
-                parameter_sets: Vec::new(),
-                ..RtpRecvConfig::default()
-            },
+            server: IngestServer::new(rtsp_addr),
             max_sessions: 0,
-            session_timeout_ns: DEFAULT_SESSION_TIMEOUT_SECS as u64 * 1_000_000_000,
-            listener: None,
             configured: false,
             audio_pad: false,
             sessions_served: 0,
@@ -161,30 +111,28 @@ impl RtspServerSrc {
     /// Use an already-bound listener (so a test can pick an ephemeral port).
     pub fn from_listener(listener: StdTcpListener) -> Result<Self, G2gError> {
         let addr = listener.local_addr().map_err(io_err)?;
-        Ok(Self {
-            listener: Some(listener),
-            configured: true,
-            ..Self::new(addr)
-        })
+        let mut source = Self::new(addr);
+        source.server.listener = Some(listener);
+        source.configured = true;
+        Ok(source)
     }
 
     /// Set the RTP payload type and SSRC negotiated in SETUP.
     pub fn with_rtp(mut self, payload_type: u8, ssrc: u32) -> Self {
-        self.payload_type = payload_type & 0x7F;
-        self.ssrc = ssrc;
+        self.server.set_rtp(payload_type, ssrc);
         self
     }
 
     /// Declared output geometry (a negotiation hint; SPS is authoritative).
     pub fn with_video_size(mut self, width: u32, height: u32) -> Self {
-        self.width = width;
-        self.height = height;
+        self.server.width = width;
+        self.server.height = height;
         self
     }
 
     /// Declared output frame rate (a negotiation hint).
     pub fn with_framerate(mut self, fps: u32) -> Self {
-        self.fps = fps;
+        self.server.fps = fps;
         self
     }
 
@@ -192,7 +140,7 @@ impl RtspServerSrc {
     /// listening). Without this the source runs until the publisher disconnects
     /// (RTP has no in-band end marker).
     pub fn with_frame_limit(mut self, n: u64) -> Self {
-        self.frame_limit = n;
+        self.server.frame_limit = n;
         self
     }
 
@@ -202,7 +150,7 @@ impl RtspServerSrc {
     /// [`JitterConfig::default`] (50 ms / 64 packets), so a lossy / reordering
     /// link is tolerated even without RTCP retransmission.
     pub fn with_jitter(mut self, max_hold_ms: u64, max_depth: usize) -> Self {
-        self.recv.jitter = JitterConfig::new(max_hold_ms, max_depth);
+        self.server.recv.jitter = JitterConfig::new(max_hold_ms, max_depth);
         self
     }
 
@@ -211,8 +159,8 @@ impl RtspServerSrc {
     /// useful once the publisher muxes RTCP onto the RTP port (RFC 5761), which
     /// a classic RTSP publisher does not do without a negotiated `rtcp-mux`.
     pub fn with_rtcp(mut self, rr_interval_ms: u64, nack: bool) -> Self {
-        self.recv.rtcp_rr_interval_ms = rr_interval_ms;
-        self.recv.nack_enabled = nack;
+        self.server.recv.rtcp_rr_interval_ms = rr_interval_ms;
+        self.server.recv.nack_enabled = nack;
         self
     }
 
@@ -237,20 +185,14 @@ impl RtspServerSrc {
     /// listening, so a peer that vanishes without closing its TCP connection
     /// cannot stall the graph. A zero duration disables reaping.
     pub fn with_session_timeout(mut self, timeout: Duration) -> Self {
-        self.session_timeout_ns = match timeout.as_nanos() as u64 {
-            0 => u64::MAX,
-            ns => ns,
-        };
+        self.server.set_session_timeout(timeout);
         self
     }
 
     /// The TCP control port actually bound, once a listener exists (ephemeral
     /// lookup for tests).
     pub fn local_port(&self) -> Option<u16> {
-        self.listener
-            .as_ref()
-            .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
+        self.server.local_port()
     }
 
     /// Publishers that reached RECORD during the last `run`.
@@ -263,33 +205,6 @@ impl RtspServerSrc {
         self.sessions_refused
     }
 
-    /// The timeout to advertise in `Session: id;timeout=N`, in whole seconds.
-    /// With reaping disabled the RFC default is advertised, so a publisher keeps
-    /// a standard keepalive cadence.
-    fn session_timeout_secs(&self) -> u32 {
-        if self.session_timeout_ns == u64::MAX {
-            return DEFAULT_SESSION_TIMEOUT_SECS;
-        }
-        self.session_timeout_ns.div_ceil(1_000_000_000).max(1) as u32
-    }
-
-    fn caps(&self) -> Caps {
-        crate::rtspingest::ingest_caps(&self.recv, self.width, self.height, self.fps)
-    }
-
-    fn responder(&self) -> RtspResponder {
-        // An ingest server: the publisher describes the stream, not this end, so
-        // there are no parameter sets of its own to offer.
-        RtspResponder::new(
-            sdp_h264(self.payload_type, None, None),
-            // the handshake binds and advertises a port pair per announced track
-            0,
-            self.ssrc,
-        )
-        .accepting_codec(ingest_codec(&self.recv))
-        .with_session_timeout_secs(self.session_timeout_secs())
-    }
-
     /// Serve publishers one at a time onto the ports of `out` (video, then AAC)
     /// until `max-sessions` of them have recorded (0 = forever) or `num-buffers`
     /// access units have been emitted on every recorded track. Each session owns
@@ -297,24 +212,18 @@ impl RtspServerSrc {
     /// mid-session is refused with a 503.
     async fn serve(&mut self, out: &mut dyn MultiOutputSink) -> Result<u64, G2gError> {
         let ports = out.port_count();
-        if crate::numbuffers::finished_at_zero_limit_multi(self.frame_limit, ports, out).await? {
+        if crate::numbuffers::finished_at_zero_limit_multi(self.server.frame_limit, ports, out)
+            .await?
+        {
             return Ok(0);
         }
-        let std_listener = match self.listener.take() {
-            Some(listener) => listener,
-            None => StdTcpListener::bind(self.rtsp_addr).map_err(io_err)?,
-        };
-        std_listener.set_nonblocking(true).map_err(io_err)?;
-        let listener = tokio::net::TcpListener::from_std(std_listener).map_err(io_err)?;
+        let listener = self.server.take_listener()?;
 
-        let this = &*self;
-        let frame_limit = this.frame_limit;
-        let timeout_ns = this.session_timeout_ns;
-        let frame_period_ns = g2g_core::caps::fps_period_ns(this.fps);
-        let formats = [
-            IngestFormat::Video(ingest_codec(&this.recv)),
-            IngestFormat::Aac,
-        ];
+        let server = &self.server;
+        let max_sessions = self.max_sessions;
+        let frame_limit = server.frame_limit;
+        let timeout_ns = server.session_timeout_ns;
+        let formats = [IngestFormat::Video(server.video_codec()), IngestFormat::Aac];
 
         let activity = Cell::new(g2g_core::metrics::monotonic_ns());
         let refused = Cell::new(0u64);
@@ -328,23 +237,14 @@ impl RtspServerSrc {
         let sessions = async {
             // Moved in, so the channel closes once the sessions end.
             let mut sinks = sinks;
-            // One tap per pad for the whole run: a re-publish continues the
-            // sequence numbering and the timeline of the previous publisher.
-            let mut pads: Vec<IngestPad<'_>> = sinks
-                .iter_mut()
-                .zip(formats)
-                .map(|(sink, format)| IngestPad {
-                    format,
-                    tap: SessionTap::new(sink, &activity, frame_period_ns),
-                })
-                .collect();
+            let mut pads = ingest_pads(&mut sinks, &formats, &activity, server.frame_period_ns());
             loop {
                 let (control, _peer) = listener.accept().await.map_err(io_err)?;
                 activity.set(g2g_core::metrics::monotonic_ns());
                 // Anyone connecting during the handshake is refused too, so a
                 // second publisher never waits in the backlog.
                 let session = tokio::select! {
-                    r = handshake(control, this.responder(), &activity) => r?,
+                    r = handshake(control, server.responder(VIDEO_PORT), &activity) => r?,
                     _ = inactive_for(&activity, timeout_ns) => None,
                     _ = refuse_extras(&listener, &refused) => unreachable!("refusal never ends"),
                 };
@@ -352,7 +252,7 @@ impl RtspServerSrc {
                     continue; // gone before RECORD: listen for the next one
                 };
                 let end = tokio::select! {
-                    r = receive_session(session, &mut pads, &this.recv, frame_limit, &activity) => r?,
+                    r = receive_session(session, &mut pads, &server.recv, frame_limit, &activity) => r?,
                     _ = inactive_for(&activity, timeout_ns) => SessionEnd::PeerGone,
                     _ = refuse_extras(&listener, &refused) => unreachable!("refusal never ends"),
                 };
@@ -361,30 +261,18 @@ impl RtspServerSrc {
                     SessionEnd::Limit => break,
                     SessionEnd::PeerGone => {
                         end_session(&mut pads);
-                        if this.max_sessions != 0 && served.get() >= this.max_sessions {
+                        if max_sessions != 0 && served.get() >= max_sessions {
                             break;
                         }
                     }
                 }
             }
-            Ok::<_, G2gError>(
-                pads.iter()
-                    .map(|pad| (pad.tap.frames(), pad.finished(frame_limit)))
-                    .collect::<Vec<_>>(),
-            )
+            Ok::<_, G2gError>(pad_outcomes(&pads, frame_limit))
         };
 
         let result: Result<u64, G2gError> = async {
-            let pads = forward_pads(sessions, &rx, out).await??;
-            let mut frames = 0u64;
-            for (port, (pad_frames, eos_sent)) in pads.into_iter().enumerate() {
-                frames = frames.saturating_add(pad_frames);
-                // `AccessUnitEmitter::push` already emitted the EOS of a pad at `num-buffers`.
-                if !eos_sent {
-                    out.push_to(port, PipelinePacket::Eos).await?;
-                }
-            }
-            Ok(frames)
+            let outcomes = forward_pads(sessions, &rx, out).await??;
+            finish_pads(outcomes, out).await
         }
         .await;
 
@@ -413,110 +301,19 @@ async fn refuse_extras(listener: &tokio::net::TcpListener, refused: &Cell<u64>) 
     }
 }
 
-static SRC_PROPS: &[PropertySpec] = &[
-    PropertySpec::new(
-        "address",
-        PropKind::Str,
-        "IP to listen for an RTSP publisher on",
-    )
-    .with_default("0.0.0.0"),
-    PropertySpec::new("port", PropKind::Uint, "RTSP TCP port to listen on")
-        .with_default("8554")
-        .with_range("0", "65535"),
-    PropertySpec::new(
-        "payload-type",
-        PropKind::Uint,
-        "RTP payload type advertised in the SDP (96..=127)",
-    )
-    .with_default("96")
-    .with_range("0", "127"),
-    PropertySpec::new("ssrc", PropKind::Uint, "RTP synchronization source id"),
-    PropertySpec::new(
-        "width",
-        PropKind::Uint,
-        "declared frame width hint (the in-band SPS corrects it)",
-    )
-    .with_default("1280"),
-    PropertySpec::new(
-        "height",
-        PropKind::Uint,
-        "declared frame height hint (the in-band SPS corrects it)",
-    )
-    .with_default("720"),
-    PropertySpec::new("framerate", PropKind::Uint, "declared frame rate hint, fps")
-        .with_default("30"),
-    crate::rtspingest::ENCODING_NAME_PROPERTY,
-    crate::numbuffers::num_buffers_property(
-        "access units to emit then EOS (-1 = until the publisher disconnects)",
-    ),
-    PropertySpec::new(
-        "max-sessions",
-        PropKind::Uint,
-        "publishers to serve in sequence then EOS (0 = keep listening)",
-    )
-    .with_default("0"),
-    PropertySpec::new(
-        "timeout",
-        PropKind::Uint,
-        "session timeout in seconds (a silent publisher is torn down; 0 = never)",
-    )
-    .with_default("60")
-    .with_range("0", "604800"),
-    PropertySpec::new(
-        "jitter-latency",
-        PropKind::Uint,
-        "max time to hold a sequence gap before declaring it lost, milliseconds",
-    )
-    .with_default("50"),
-    PropertySpec::new(
-        "jitter-depth",
-        PropKind::Uint,
-        "max packets buffered for reorder (0 = in-order passthrough)",
-    )
-    .with_default("64"),
-    PropertySpec::new(
-        "rtcp-rr-interval",
-        PropKind::Uint,
-        "RTCP receiver-report interval in milliseconds (0 = off; needs rtcp-mux)",
-    )
-    .with_default("0"),
-    PropertySpec::new(
-        "nack",
-        PropKind::Bool,
-        "request retransmission of detected gaps via RTPFB Generic NACK",
-    )
-    .with_default("false"),
-    PropertySpec::new(
-        "rtx-payload-type",
-        PropKind::Uint,
-        "RFC 4588 RTX stream payload type (0 = off; set rtx-apt too)",
-    )
-    .with_default("0")
-    .with_range("0", "127"),
-    PropertySpec::new(
-        "rtx-apt",
-        PropKind::Uint,
-        "original (associated) payload type RTX packets rebuild to",
-    )
-    .with_default("0")
-    .with_range("0", "127"),
-    PropertySpec::new(
-        "fec-payload-type",
-        PropKind::Uint,
-        "RFC 5109 ULPFEC repair-stream payload type (0 = off)",
-    )
-    .with_default("0")
-    .with_range("0", "127"),
-    PropertySpec::new(
-        "flexfec-payload-type",
-        PropKind::Uint,
-        "RFC 8627 FlexFEC repair-stream payload type (0 = off)",
-    )
-    .with_default("0")
-    .with_range("0", "127"),
-    crate::rtprecv::WAIT_FOR_KEYFRAME_PROPERTY,
-    crate::rtprecv::REQUEST_KEYFRAME_PROPERTY,
-];
+static SRC_PROPS: &[PropertySpec] = ingest_property_table!(
+    address: "IP to listen for an RTSP publisher on",
+    ssrc: "RTP synchronization source id",
+    num_buffers: "access units to emit then EOS (-1 = until the publisher disconnects)",
+    own: [
+        PropertySpec::new(
+            "max-sessions",
+            PropKind::Uint,
+            "publishers to serve in sequence then EOS (0 = keep listening)",
+        )
+        .with_default("0"),
+    ],
+);
 
 impl SourceLoop for RtspServerSrc {
     type RunFuture<'a>
@@ -530,7 +327,7 @@ impl SourceLoop for RtspServerSrc {
         Self: 'a;
 
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
-        core::future::ready(Ok(self.caps()))
+        core::future::ready(Ok(self.server.caps()))
     }
 
     /// Produces the declared H.264 hint caps (no I/O at negotiation; the TCP
@@ -539,12 +336,14 @@ impl SourceLoop for RtspServerSrc {
     fn caps_constraint<'a>(
         &'a mut self,
     ) -> impl Future<Output = Result<CapsConstraint<'a>, G2gError>> + 'a {
-        core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(self.caps()))))
+        core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(
+            self.server.caps(),
+        ))))
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        if self.listener.is_none() {
-            self.listener = Some(StdTcpListener::bind(self.rtsp_addr).map_err(io_err)?);
+        if self.server.listener.is_none() {
+            self.server.listener = Some(self.server.bind()?);
         }
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -564,87 +363,26 @@ impl SourceLoop for RtspServerSrc {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if let Some(r) = crate::netprop::set_addr_prop(&mut self.rtsp_addr, "address", name, &value)
-        {
-            return r;
-        }
-        if let Some(r) = crate::rtprecv::set_recv_prop(&mut self.recv, name, &value) {
-            return r;
-        }
         match name {
-            "payload-type" => {
-                let pt = value.as_uint().ok_or(PropError::Type)?;
-                if pt > 127 {
-                    return Err(PropError::Value);
-                }
-                self.payload_type = pt as u8;
-                Ok(())
-            }
-            "ssrc" => {
-                self.ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
-            "width" => {
-                self.width = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
-            "height" => {
-                self.height = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
-            "framerate" => {
-                self.fps = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
-            "encoding-name" => crate::rtspingest::set_encoding_name(&mut self.recv, &value),
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.frame_limit, &value),
             "max-sessions" => {
                 self.max_sessions = value.as_uint().ok_or(PropError::Type)?;
                 Ok(())
             }
-            "timeout" => {
-                let secs = value.as_uint().ok_or(PropError::Type)?;
-                if secs > 604_800 {
-                    return Err(PropError::Value);
-                }
-                self.session_timeout_ns = match secs {
-                    0 => u64::MAX, // never reap
-                    s => s * 1_000_000_000,
-                };
-                Ok(())
-            }
-            _ => Err(PropError::Unknown),
+            _ => self.server.set_property(name, value),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if let Some(v) = crate::netprop::get_addr_prop(&self.rtsp_addr, "address", name) {
-            return Some(v);
-        }
-        if let Some(v) = crate::rtprecv::get_recv_prop(&self.recv, name) {
-            return Some(v);
-        }
         match name {
-            "payload-type" => Some(PropValue::Uint(self.payload_type as u64)),
-            "ssrc" => Some(PropValue::Uint(self.ssrc as u64)),
-            "width" => Some(PropValue::Uint(self.width as u64)),
-            "height" => Some(PropValue::Uint(self.height as u64)),
-            "framerate" => Some(PropValue::Uint(self.fps as u64)),
-            "encoding-name" => Some(PropValue::Str(self.recv.encoding.name().into())),
-            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.frame_limit)),
             "max-sessions" => Some(PropValue::Uint(self.max_sessions)),
-            "timeout" => Some(PropValue::Uint(match self.session_timeout_ns {
-                u64::MAX => 0,
-                _ => self.session_timeout_secs() as u64,
-            })),
-            _ => None,
+            _ => self.server.get_property(name),
         }
     }
 
     /// Live source: contributes one frame period so the sink keeps a frame in
     /// hand and never runs dry waiting on the network.
     fn latency(&self) -> LatencyReport {
-        LatencyReport::live(g2g_core::caps::fps_period_ns(self.fps), None)
+        LatencyReport::live(self.server.frame_period_ns(), None)
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
@@ -669,7 +407,7 @@ impl MultiOutputSource for RtspServerSrc {
 
     fn output_caps(&self, output: usize) -> Result<Caps, G2gError> {
         match output {
-            VIDEO_PORT => Ok(self.caps()),
+            VIDEO_PORT => Ok(self.server.caps()),
             AUDIO_PORT if self.audio_pad => Ok(ADTS_AAC_CAPS),
             _ => Err(G2gError::CapsMismatch),
         }

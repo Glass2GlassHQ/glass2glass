@@ -56,8 +56,9 @@ use crate::webrtc_receive::{capture_time_meta, media_capture_unix_ns, UDP_RECV_B
 use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
     add_host_candidate, delete_resource, feed_datagram, ice_restart, negotiate_over_http,
-    select_host_ip, send_transmit, trickle_candidates, wait_rtc_timeout, TricklePatch, TurnConfig,
-    ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
+    select_host_ip, send_transmit, trickle_candidates, wait_rtc_timeout, TricklePatch,
+    WhipEndpoint, ICE_RESTART_TIMEOUT, STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP,
+    TURN_USER_PROP,
 };
 use crate::webrtcdata::{stage_outgoing, DataChannelLane};
 
@@ -78,12 +79,7 @@ const AUDIO_PORT: usize = 1;
 ///     .with_stun_server("stun.example.com:3478");
 /// ```
 pub struct WebRtcWhepSessionSrc {
-    whep_url: String,
-    bearer: Option<String>,
-    stun_server: Option<String>,
-    turn_server: Option<String>,
-    turn_user: String,
-    turn_pass: String,
+    endpoint: WhipEndpoint,
     /// The video codec offered and emitted on output 0.
     video_codec: WebRtcVideoCodec,
     /// Stop after this many access units across both tracks and emit EOS
@@ -97,7 +93,7 @@ pub struct WebRtcWhepSessionSrc {
 impl core::fmt::Debug for WebRtcWhepSessionSrc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WebRtcWhepSessionSrc")
-            .field("whep_url", &self.whep_url)
+            .field("whep_url", &self.endpoint.url)
             .finish()
     }
 }
@@ -107,12 +103,7 @@ impl WebRtcWhepSessionSrc {
     /// on output 1.
     pub fn new(whep_url: impl Into<String>) -> Self {
         Self {
-            whep_url: whep_url.into(),
-            bearer: None,
-            stun_server: None,
-            turn_server: None,
-            turn_user: String::new(),
-            turn_pass: String::new(),
+            endpoint: WhipEndpoint::new(whep_url),
             video_codec: WebRtcVideoCodec::default(),
             frame_limit: u64::MAX,
             stats: WebRtcStatsHandle::default(),
@@ -140,13 +131,13 @@ impl WebRtcWhepSessionSrc {
 
     /// Attach a bearer token for the WHEP POST.
     pub fn with_bearer(mut self, token: impl Into<String>) -> Self {
-        self.bearer = Some(token.into());
+        self.endpoint.bearer = Some(token.into());
         self
     }
 
     /// Set a STUN server (`host:port`) for ICE NAT traversal.
     pub fn with_stun_server(mut self, server: impl Into<String>) -> Self {
-        self.stun_server = Some(server.into());
+        self.endpoint.ice.stun_server = Some(server.into());
         self
     }
 
@@ -157,9 +148,9 @@ impl WebRtcWhepSessionSrc {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        self.turn_server = Some(server.into());
-        self.turn_user = username.into();
-        self.turn_pass = password.into();
+        self.endpoint.ice.turn_server = Some(server.into());
+        self.endpoint.ice.turn_user = username.into();
+        self.endpoint.ice.turn_pass = password.into();
         self
     }
 
@@ -221,33 +212,14 @@ impl MultiOutputSource for WebRtcWhepSessionSrc {
         if name == "video-codec" {
             return set_video_codec_property(&mut self.video_codec, &value);
         }
-        let v = value.as_str().ok_or(PropError::Type)?;
-        // The optional fields take an empty string as "unset", so a launch line
-        // can clear one without a separate property.
-        let opt = || (!v.is_empty()).then(|| v.into());
-        match name {
-            "location" => self.whep_url = v.into(),
-            "auth-token" => self.bearer = opt(),
-            "stun-server" => self.stun_server = opt(),
-            "turn-server" => self.turn_server = opt(),
-            "turn-user" => self.turn_user = v.into(),
-            "turn-pass" => self.turn_pass = v.into(),
-            _ => return Err(PropError::Unknown),
-        }
-        Ok(())
+        self.endpoint.set_property(name, &value)
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
-            "location" => Some(PropValue::Str(self.whep_url.clone())),
-            "auth-token" => Some(PropValue::Str(self.bearer.clone().unwrap_or_default())),
-            "stun-server" => Some(PropValue::Str(self.stun_server.clone().unwrap_or_default())),
-            "turn-server" => Some(PropValue::Str(self.turn_server.clone().unwrap_or_default())),
-            "turn-user" => Some(PropValue::Str(self.turn_user.clone())),
-            "turn-pass" => Some(PropValue::Str(self.turn_pass.clone())),
             "video-codec" => Some(get_video_codec_property(self.video_codec)),
             "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.frame_limit)),
-            _ => None,
+            _ => self.endpoint.get_property(name),
         }
     }
 
@@ -311,33 +283,15 @@ impl MultiOutputSource for WebRtcWhepSessionSrc {
                     .ok_or(G2gError::Hardware(HardwareError::Other))?;
                 (offer.to_sdp_string(), pending, video_mid, audio_mid)
             };
-            let session = negotiate_over_http(
-                &mut rtc,
-                pending,
-                &self.whep_url,
-                self.bearer.as_deref(),
-                &offer_sdp,
-            )
-            .await?;
+            let session =
+                negotiate_over_http(&mut rtc, pending, &self.endpoint, &offer_sdp).await?;
 
             // Gather reflexive / relay candidates and trickle them to the resource.
-            let mut turn: TurnSet = trickle_candidates(
-                &mut rtc,
-                &socket,
-                &offer_sdp,
-                &session,
-                self.bearer.as_deref(),
-                self.stun_server.as_deref(),
-                TurnConfig {
-                    server: self.turn_server.as_deref(),
-                    user: &self.turn_user,
-                    pass: &self.turn_pass,
-                },
-            )
-            .await;
+            let mut turn: TurnSet =
+                trickle_candidates(&mut rtc, &socket, &offer_sdp, &session, &self.endpoint).await;
             let resource = session.resource;
             let etag = session.etag;
-            let bearer = self.bearer.clone();
+            let bearer = self.endpoint.bearer.clone();
             let mut disconnected_since: Option<Instant> = None;
             let mut refresh_at = Instant::now() + turn::REFRESH_INTERVAL;
 
@@ -522,8 +476,8 @@ mod tests {
             .with_bearer("tok")
             .with_turn_server("relay:3478", "u", "p")
             .with_frame_limit(20);
-        assert_eq!(src.bearer.as_deref(), Some("tok"));
-        assert_eq!(src.turn_server.as_deref(), Some("relay:3478"));
+        assert_eq!(src.endpoint.bearer.as_deref(), Some("tok"));
+        assert_eq!(src.endpoint.ice.turn_server.as_deref(), Some("relay:3478"));
         assert_eq!(src.frame_limit, 20);
     }
 }

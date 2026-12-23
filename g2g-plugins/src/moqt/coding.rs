@@ -14,6 +14,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::MoqtVersion;
+
 /// Why a decode did not produce a message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoqtError {
@@ -247,7 +249,7 @@ impl TrackNamespace {
     }
 
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), MoqtError> {
-        encode_namespace(&self.0, 1, out)
+        encode_namespace(MoqtVersion::V16, &self.0, 1, out)
     }
 
     pub fn decode(r: &mut Reader<'_>) -> Result<Self, MoqtError> {
@@ -262,7 +264,7 @@ pub struct TrackNamespacePrefix(pub Vec<Vec<u8>>);
 
 impl TrackNamespacePrefix {
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), MoqtError> {
-        encode_namespace(&self.0, 0, out)
+        encode_namespace(MoqtVersion::V16, &self.0, 0, out)
     }
 
     pub fn decode(r: &mut Reader<'_>) -> Result<Self, MoqtError> {
@@ -270,7 +272,13 @@ impl TrackNamespacePrefix {
     }
 }
 
-fn encode_namespace(fields: &[Vec<u8>], min: usize, out: &mut Vec<u8>) -> Result<(), MoqtError> {
+/// Encode a namespace of at least `min` fields in `version`'s integer flavour.
+pub(crate) fn encode_namespace(
+    version: MoqtVersion,
+    fields: &[Vec<u8>],
+    min: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), MoqtError> {
     if fields.len() < min || fields.len() > MAX_NAMESPACE_FIELDS {
         return Err(MoqtError::Malformed);
     }
@@ -278,17 +286,17 @@ fn encode_namespace(fields: &[Vec<u8>], min: usize, out: &mut Vec<u8>) -> Result
     if total > MAX_FULL_TRACK_NAME_LEN {
         return Err(MoqtError::Malformed);
     }
-    put_varint(out, fields.len() as u64);
+    version.put_int(out, fields.len() as u64);
     for field in fields {
         if field.is_empty() {
             return Err(MoqtError::Malformed);
         }
-        put_bytes(out, field);
+        version.put_bytes(out, field);
     }
     Ok(())
 }
 
-fn decode_namespace(r: &mut Reader<'_>, min: usize) -> Result<Vec<Vec<u8>>, MoqtError> {
+pub(crate) fn decode_namespace(r: &mut Reader<'_>, min: usize) -> Result<Vec<Vec<u8>>, MoqtError> {
     let count = r.varint_usize()?;
     if count < min || count > MAX_NAMESPACE_FIELDS {
         return Err(MoqtError::Malformed);
@@ -435,6 +443,15 @@ impl Params {
 
     /// The bare pair sequence, no count and no length prefix.
     pub fn encode_pairs(&self, out: &mut Vec<u8>) -> Result<(), MoqtError> {
+        self.encode_pairs_as(MoqtVersion::V16, out)
+    }
+
+    /// [`encode_pairs`](Self::encode_pairs) in `version`'s integer flavour.
+    pub(crate) fn encode_pairs_as(
+        &self,
+        version: MoqtVersion,
+        out: &mut Vec<u8>,
+    ) -> Result<(), MoqtError> {
         // The wire delta must never go backwards, so encode in key order
         // regardless of insertion order.
         let mut sorted: Vec<&(u64, ParamValue)> = self.0.iter().collect();
@@ -447,14 +464,14 @@ impl Params {
                 ParamValue::Bytes(_) if key % 2 == 0 => return Err(MoqtError::Malformed),
                 _ => {}
             }
-            put_varint(out, delta);
+            version.put_int(out, delta);
             match value {
-                ParamValue::Int(v) => put_varint(out, *v),
+                ParamValue::Int(v) => version.put_int(out, *v),
                 ParamValue::Bytes(b) => {
                     if b.len() > MAX_KVP_BYTES_LEN {
                         return Err(MoqtError::Malformed);
                     }
-                    put_bytes(out, b);
+                    version.put_bytes(out, b);
                 }
             }
             prev = *key;

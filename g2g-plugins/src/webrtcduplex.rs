@@ -86,8 +86,8 @@ use crate::webrtc_receive::{
 };
 use crate::webrtc_util::{
     accept_answer_sdp, accept_offer_sdp, add_ice_candidates, connect_failed, estimate_bps,
-    feed_datagram, get_linger_ms_property, non_empty, select_host_ip, send_payload_type,
-    send_transmit, set_linger_ms_property, wait_rtc_timeout, DEFAULT_LINGER_MS, LINGER_MS_PROP,
+    feed_datagram, get_linger_ms_property, select_host_ip, send_payload_type, send_transmit,
+    set_linger_ms_property, wait_rtc_timeout, IceServers, DEFAULT_LINGER_MS, LINGER_MS_PROP,
     STUN_SERVER_PROP, TURN_PASS_PROP, TURN_SERVER_PROP, TURN_USER_PROP,
 };
 use crate::webrtcdata::{stage_outgoing, DataChannelLane};
@@ -274,10 +274,7 @@ pub struct WebRtcDuplexSession {
     /// one codec both ways, so the send pads must match it and the recv pads
     /// emit it.
     video_codec: WebRtcVideoCodec,
-    stun_server: Option<String>,
-    turn_server: Option<String>,
-    turn_user: String,
-    turn_pass: String,
+    ice: IceServers,
     /// How long to keep draining the peer after the local send side ends (its
     /// sources reached EOS), so in-flight received frames are not cut off.
     linger: Duration,
@@ -330,10 +327,7 @@ impl WebRtcDuplexSession {
             spare_video_tracks: DEFAULT_SPARE_TRACKS,
             spare_audio_tracks: DEFAULT_SPARE_TRACKS,
             video_codec,
-            stun_server: None,
-            turn_server: None,
-            turn_user: String::new(),
-            turn_pass: String::new(),
+            ice: IceServers::default(),
             linger: Duration::from_millis(DEFAULT_LINGER_MS),
             start_bitrate_bps: INITIAL_BITRATE_BPS,
             bandwidth_estimation: true,
@@ -428,7 +422,7 @@ impl WebRtcDuplexSession {
     /// Set a STUN server (`host:port`) for ICE NAT traversal (host-only by
     /// default, which is all a same-host P2P loopback needs).
     pub fn with_stun_server(mut self, server: impl Into<String>) -> Self {
-        self.stun_server = Some(server.into());
+        self.ice.stun_server = Some(server.into());
         self
     }
 
@@ -443,9 +437,9 @@ impl WebRtcDuplexSession {
         username: impl Into<String>,
         password: impl Into<String>,
     ) -> Self {
-        self.turn_server = Some(server.into());
-        self.turn_user = username.into();
-        self.turn_pass = password.into();
+        self.ice.turn_server = Some(server.into());
+        self.ice.turn_user = username.into();
+        self.ice.turn_pass = password.into();
         self
     }
 
@@ -597,10 +591,6 @@ impl MultiDuplexSession for WebRtcDuplexSession {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "stun-server" => self.stun_server = non_empty(value.as_str().ok_or(PropError::Type)?),
-            "turn-server" => self.turn_server = non_empty(value.as_str().ok_or(PropError::Type)?),
-            "turn-user" => self.turn_user = value.as_str().ok_or(PropError::Type)?.into(),
-            "turn-pass" => self.turn_pass = value.as_str().ok_or(PropError::Type)?.into(),
             "video-codec" => {
                 let mut codec = self.video_codec;
                 set_video_codec_property(&mut codec, &value)?;
@@ -625,17 +615,13 @@ impl MultiDuplexSession for WebRtcDuplexSession {
             "spare-audio-tracks" => {
                 self.set_spare_tracks(self.spare_video_tracks, spare_track_count(&value)?)
             }
-            _ => return Err(PropError::Unknown),
+            _ => return self.ice.set_property(name, &value),
         }
         Ok(())
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         let value = match name {
-            "stun-server" => PropValue::Str(self.stun_server.clone().unwrap_or_default()),
-            "turn-server" => PropValue::Str(self.turn_server.clone().unwrap_or_default()),
-            "turn-user" => PropValue::Str(self.turn_user.clone()),
-            "turn-pass" => PropValue::Str(self.turn_pass.clone()),
             "video-codec" => get_video_codec_property(self.video_codec),
             "linger-ms" => get_linger_ms_property(self.linger),
             "start-bitrate" => PropValue::Uint(self.start_bitrate_bps),
@@ -643,7 +629,7 @@ impl MultiDuplexSession for WebRtcDuplexSession {
             "receive-only" => PropValue::Bool(!self.media_direction.is_sending()),
             "spare-video-tracks" => PropValue::Uint(self.spare_video_tracks as u64),
             "spare-audio-tracks" => PropValue::Uint(self.spare_audio_tracks as u64),
-            _ => return None,
+            _ => return self.ice.get_property(name),
         };
         Some(value)
     }
@@ -660,10 +646,7 @@ impl MultiDuplexSession for WebRtcDuplexSession {
         // the runner hands out a port for a track no declared pad can carry.
         let mut pad_kinds = self.pad_kinds.clone();
         let mut inputs = self.inputs.clone();
-        let stun = self.stun_server.clone();
-        let turn_server = self.turn_server.clone();
-        let turn_user = self.turn_user.clone();
-        let turn_pass = self.turn_pass.clone();
+        let ice = self.ice.clone();
         let linger = self.linger;
         let sig = self.sig.take();
         let control_handle = self.control.clone();
@@ -701,10 +684,10 @@ impl MultiDuplexSession for WebRtcDuplexSession {
             // Host (and optional reflexive / relayed) candidates ride in the
             // SDP, so they must be added before the offer/answer is generated
             // below (M719: the duplex path gained TURN).
-            add_ice_candidates(&mut rtc, &socket, stun.as_deref()).await?;
-            let mut turn = match turn_server.as_deref() {
+            add_ice_candidates(&mut rtc, &socket, ice.stun_server.as_deref()).await?;
+            let mut turn = match &ice.turn_server {
                 Some(servers) => {
-                    TurnSet::setup(&mut rtc, &socket, servers, &turn_user, &turn_pass).await
+                    TurnSet::setup(&mut rtc, &socket, servers, &ice.turn_user, &ice.turn_pass).await
                 }
                 None => TurnSet::empty(),
             };
@@ -1358,7 +1341,7 @@ mod tests {
         }
         s.set_property("stun-server", PropValue::Str(String::new()))
             .unwrap();
-        assert_eq!(s.stun_server, None);
+        assert_eq!(s.ice.stun_server, None);
     }
 
     #[test]

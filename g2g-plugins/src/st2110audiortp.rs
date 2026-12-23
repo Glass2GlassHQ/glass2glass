@@ -24,7 +24,6 @@ use core::future::{ready, Future, Ready};
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use std::net::UdpSocket;
@@ -43,6 +42,9 @@ use crate::arrivalstamp::RtpArrivalTimeline;
 use crate::filesink::io_err;
 use crate::st2110audio::{SampleDepth, St2110AudioDepacketizer, St2110AudioPacketizer};
 use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
+use crate::st2110net::{
+    payload_type_property, port_property, RtpBinding, RtpDestination, HOST_PROPERTY, SSRC_PROPERTY,
+};
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 use g2g_core::pcm_caps_any_rate_and_channels;
 
@@ -153,10 +155,7 @@ fn frames_per_packet(sample_rate: u32, ptime_us: u32) -> usize {
 /// sink.set_property("ptime-us", PropValue::Uint(1000)).unwrap();
 /// ```
 pub struct St2110AudioSink {
-    host: String,
-    port: u16,
-    payload_type: u8,
-    ssrc: u32,
+    destination: RtpDestination,
     ptime_us: u32,
     format: Option<AudioFormat>,
     packetizer: Option<St2110AudioPacketizer>,
@@ -168,8 +167,8 @@ pub struct St2110AudioSink {
 impl core::fmt::Debug for St2110AudioSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("St2110AudioSink")
-            .field("host", &self.host)
-            .field("port", &self.port)
+            .field("host", &self.destination.host)
+            .field("port", &self.destination.port)
             .field("ptime_us", &self.ptime_us)
             .finish()
     }
@@ -185,10 +184,7 @@ impl St2110AudioSink {
     /// A sink to `127.0.0.1:5004` (RTP), dynamic PT 97, 1 ms packets.
     pub fn new() -> Self {
         Self {
-            host: String::from("127.0.0.1"),
-            port: 5004,
-            payload_type: 97,
-            ssrc: 0x3273_3230, // "s2 0"
+            destination: RtpDestination::new(5004, 97, 0x3273_3230), // "s2 0"
             ptime_us: 1000,
             format: None,
             packetizer: None,
@@ -204,18 +200,12 @@ impl St2110AudioSink {
     pub fn sdp(&self) -> Option<St2110Sdp> {
         let format = self.format?;
         let (_f, channels, sample_rate) = audio_params(self.caps.as_ref()?).ok()?;
-        Some(St2110Sdp {
-            essence: St2110Essence::Audio {
-                depth: wire_depth(format)?,
-                sample_rate,
-                channels: u16::from(channels),
-                ptime_us: self.ptime_us,
-            },
-            payload_type: self.payload_type,
-            address: self.host.clone(),
-            port: self.port,
-            ptp: None,
-        })
+        Some(self.destination.sdp(St2110Essence::Audio {
+            depth: wire_depth(format)?,
+            sample_rate,
+            channels: u16::from(channels),
+            ptime_us: self.ptime_us,
+        }))
     }
 }
 
@@ -252,17 +242,14 @@ impl AsyncElement for St2110AudioSink {
             return Ok(ConfigureOutcome::Accepted);
         }
         self.packetizer = Some(St2110AudioPacketizer::new(
-            self.payload_type,
-            self.ssrc,
+            self.destination.payload_type,
+            self.destination.ssrc,
             sample_rate,
             u16::from(channels),
             depth,
             fpp,
         ));
-        let sock = UdpSocket::bind(("0.0.0.0", 0)).map_err(io_err)?;
-        sock.connect((self.host.as_str(), self.port))
-            .map_err(io_err)?;
-        self.socket = Some(sock);
+        self.socket = Some(self.destination.connect()?);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -281,12 +268,10 @@ impl AsyncElement for St2110AudioSink {
 
     fn properties(&self) -> &'static [PropertySpec] {
         const PROPS: &[PropertySpec] = &[
-            PropertySpec::new("host", PropKind::Str, "Destination host / multicast group")
-                .with_default("127.0.0.1"),
-            PropertySpec::new("port", PropKind::Uint, "Destination UDP port").with_default("5004"),
-            PropertySpec::new("payload-type", PropKind::Uint, "Dynamic RTP payload type")
-                .with_default("97"),
-            PropertySpec::new("ssrc", PropKind::Uint, "RTP SSRC"),
+            HOST_PROPERTY,
+            port_property("5004"),
+            payload_type_property("97"),
+            SSRC_PROPERTY,
             PropertySpec::new("ptime-us", PropKind::Uint, "Packet time in microseconds")
                 .with_default("1000"),
         ];
@@ -295,39 +280,18 @@ impl AsyncElement for St2110AudioSink {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "host" => {
-                self.host = value.as_str().ok_or(PropError::Type)?.into();
-                Ok(())
-            }
-            "port" => {
-                self.port = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
-                Ok(())
-            }
-            "payload-type" => {
-                self.payload_type = (value.as_uint().ok_or(PropError::Type)? as u8) & 0x7f;
-                Ok(())
-            }
-            "ssrc" => {
-                self.ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
-                Ok(())
-            }
             "ptime-us" => {
                 self.ptime_us = value.as_uint().ok_or(PropError::Type)? as u32;
                 Ok(())
             }
-            _ => Err(PropError::Unknown),
+            _ => self.destination.set_property(name, &value),
         }
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
-            "host" => Some(PropValue::Str(self.host.clone())),
-            "port" => Some(PropValue::Uint(u64::from(self.port))),
-            "payload-type" => Some(PropValue::Uint(u64::from(self.payload_type))),
-            "ssrc" => Some(PropValue::Uint(u64::from(self.ssrc))),
             "ptime-us" => Some(PropValue::Uint(u64::from(self.ptime_us))),
-            _ => None,
+            _ => self.destination.get_property(name),
         }
     }
 
@@ -391,21 +355,19 @@ impl PadTemplates for St2110AudioSink {
 /// let src = St2110AudioSrc::new();
 /// ```
 pub struct St2110AudioSrc {
-    address: String,
-    port: u16,
+    binding: RtpBinding,
     format: AudioFormat,
     channels: u8,
     sample_rate: u32,
     idle_timeout_ns: u64,
-    socket: Option<UdpSocket>,
     clock_sync: Option<ClockSync>,
 }
 
 impl core::fmt::Debug for St2110AudioSrc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("St2110AudioSrc")
-            .field("address", &self.address)
-            .field("port", &self.port)
+            .field("address", &self.binding.address)
+            .field("port", &self.binding.port)
             .field("format", &self.format)
             .field("channels", &self.channels)
             .field("sample_rate", &self.sample_rate)
@@ -423,13 +385,11 @@ impl St2110AudioSrc {
     /// A source binding `0.0.0.0:5004`, stereo 48 kHz, waiting for packets until stopped.
     pub fn new() -> Self {
         Self {
-            address: String::from("0.0.0.0"),
-            port: 5004,
+            binding: RtpBinding::new(5004),
             format: AudioFormat::PcmS16Le,
             channels: 2,
             sample_rate: 48_000,
             idle_timeout_ns: 0,
-            socket: None,
             clock_sync: None,
         }
     }
@@ -437,10 +397,7 @@ impl St2110AudioSrc {
     /// The bound local UDP port after `configure_pipeline` (for tests binding an
     /// ephemeral port with `port = 0`).
     pub fn local_port(&self) -> Option<u16> {
-        self.socket
-            .as_ref()
-            .and_then(|s| s.local_addr().ok())
-            .map(|a| a.port())
+        self.binding.local_port()
     }
 
     /// Auto-configure this source from a parsed audio [`St2110Sdp`] (the receiver
@@ -466,7 +423,7 @@ impl St2110AudioSrc {
         };
         self.sample_rate = *sample_rate;
         self.channels = channels;
-        self.port = sdp.port;
+        self.binding.port = sdp.port;
         true
     }
 
@@ -524,20 +481,18 @@ impl SourceLoop for St2110AudioSrc {
     }
 
     fn configure_pipeline(&mut self, _caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let sock = UdpSocket::bind((self.address.as_str(), self.port)).map_err(io_err)?;
-        self.socket = Some(sock);
+        self.binding.bind()?;
         Ok(ConfigureOutcome::Accepted)
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
         Box::pin(async move {
-            let sock = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
+            let paths = alloc::vec![self.binding.socket()?];
             let depth = wire_depth(self.format).ok_or(G2gError::CapsMismatch)?;
             let depack = St2110AudioDepacketizer::new(u16::from(self.channels), depth);
             let clock = MediaClock::audio(self.sample_rate);
             let mut timeline = RtpArrivalTimeline::new(self.clock_sync.clone());
             let mut count = 0u64;
-            let paths = alloc::vec![sock.try_clone().map_err(io_err)?];
             let mut units = spawn_rtp_receiver(paths, self.idle_timeout_ns, move |datagram| {
                 depack.depacketize(datagram)
             })
@@ -571,6 +526,7 @@ impl SourceLoop for St2110AudioSrc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::string::String;
     use g2g_core::runtime::block_on;
     use g2g_core::{MonotonicClock, PushOutcome};
     use std::sync::Arc;
@@ -657,8 +613,8 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         let mut src = St2110AudioSrc::new();
-        src.address = String::from("127.0.0.1");
-        src.port = 0;
+        src.binding.address = String::from("127.0.0.1");
+        src.binding.port = 0;
         src.idle_timeout_ns = IDLE_TIMEOUT_MS * 1_000_000;
         src.configure_pipeline(&caps).expect("src binds");
         let mut cap = Capture::default();
@@ -676,8 +632,8 @@ mod tests {
     fn a_mid_stream_caps_change_keeps_the_rtp_sequence_going() {
         let receiver = crate::testutil::rtp_receiver();
         let mut sink = St2110AudioSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = receiver.local_addr().unwrap().port();
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = receiver.local_addr().unwrap().port();
         let clock: Arc<dyn g2g_core::PipelineClock + Send + Sync> = Arc::new(MonotonicClock);
         sink.set_clock_sync(ClockSync::new(clock, 1_700_000_000_000_000_000));
         let mut sequences = Vec::new();
@@ -711,16 +667,16 @@ mod tests {
 
         // Receiver binds an ephemeral port.
         let mut src = St2110AudioSrc::new();
-        src.address = String::from("127.0.0.1");
-        src.port = 0;
+        src.binding.address = String::from("127.0.0.1");
+        src.binding.port = 0;
         src.idle_timeout_ns = 300_000_000;
         src.configure_pipeline(&caps).expect("src binds");
         let port = src.local_port().expect("bound port");
 
         // Sender aims at it. A fake elected clock so PTS maps to a PTP instant.
         let mut sink = St2110AudioSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = port;
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = port;
         sink.configure_pipeline(&caps).expect("sink configures");
         let clock: Arc<dyn g2g_core::PipelineClock + Send + Sync> = Arc::new(MonotonicClock);
         sink.set_clock_sync(ClockSync::new(clock, 1_700_000_000_000_000_000));
@@ -752,8 +708,8 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         let mut sink = St2110AudioSink::new();
-        sink.host = String::from("239.30.1.1");
-        sink.port = 5004;
+        sink.destination.host = String::from("239.30.1.1");
+        sink.destination.port = 5004;
         sink.ptime_us = 125;
         sink.configure_pipeline(&caps).expect("configures");
 
@@ -766,7 +722,7 @@ mod tests {
         assert_eq!(src.format, AudioFormat::PcmF32Le);
         assert_eq!(src.channels, 2);
         assert_eq!(src.sample_rate, 48_000);
-        assert_eq!(src.port, 5004);
+        assert_eq!(src.binding.port, 5004);
         // A non-audio SDP is rejected, leaving the src unchanged.
         let video = crate::st2110sdp::St2110Sdp {
             essence: St2110Essence::Ancillary,
@@ -783,7 +739,7 @@ mod tests {
         }
         assert!(!src.apply_sdp(&too_many_channels));
         assert_eq!(src.channels, 2);
-        assert_eq!(src.port, 5004, "unchanged");
+        assert_eq!(src.binding.port, 5004, "unchanged");
     }
 
     #[test]
@@ -819,16 +775,16 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         let mut src = St2110AudioSrc::new();
-        src.address = String::from("127.0.0.1");
-        src.port = 0;
+        src.binding.address = String::from("127.0.0.1");
+        src.binding.port = 0;
         src.format = AudioFormat::PcmF32Le;
         src.idle_timeout_ns = 300_000_000;
         src.configure_pipeline(&caps).expect("src binds");
         let port = src.local_port().expect("bound port");
 
         let mut sink = St2110AudioSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = port;
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = port;
         sink.configure_pipeline(&caps).expect("sink configures");
 
         // Stereo float samples across the range incl the extremes.
@@ -880,16 +836,16 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         let mut src = St2110AudioSrc::new();
-        src.address = String::from("127.0.0.1");
-        src.port = 0;
+        src.binding.address = String::from("127.0.0.1");
+        src.binding.port = 0;
         src.format = AudioFormat::PcmS24Le;
         src.idle_timeout_ns = 300_000_000;
         src.configure_pipeline(&caps).expect("src binds");
         let port = src.local_port().expect("bound port");
 
         let mut sink = St2110AudioSink::new();
-        sink.host = String::from("127.0.0.1");
-        sink.port = port;
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = port;
         sink.configure_pipeline(&caps).expect("sink configures");
 
         // Stereo 24-bit samples incl the signed extremes (+/- full scale) and zero.

@@ -26,11 +26,11 @@ use alloc::vec::Vec;
 
 use super::coding::{MoqtError, Reader};
 use super::data::{ObjectStatus, SubgroupHeader, SubgroupObjectHeader};
+use super::MoqtVersion;
 
 /// Headroom over `max_object_bytes` a stream decoder's buffer may hold: one
-/// object header plus the 64 KiB the codec allows an extension block. The
-/// draft-18 subgroup decoder and the fetch decoder bound themselves the same
-/// way, so the headroom has one definition.
+/// object header plus the 64 KiB the codec allows an extension block. The fetch
+/// decoder bounds itself the same way, so the headroom has one definition.
 pub(crate) const DECODER_SLACK: usize = 128 * 1024;
 
 /// Read size for a subgroup stream.
@@ -39,8 +39,7 @@ pub const DATA_READ_CHUNK: usize = 16 * 1024;
 /// Resolve a subgroup object's absolute id from the previous one on the same
 /// stream. The first object's delta *is* its id; every later one is
 /// `previous + delta + 1`, so a run of consecutive ids encodes as zeroes. An id
-/// past `u64` is a protocol violation. Shared with the draft-18 decoder, which
-/// resolves ids identically.
+/// past `u64` is a protocol violation. Both drafts resolve ids this way.
 pub fn next_object_id(prev: Option<u64>, delta: u64) -> Result<u64, MoqtError> {
     match prev {
         Some(prev) => prev
@@ -60,11 +59,57 @@ pub struct ReceivedObject {
     pub payload: Vec<u8>,
 }
 
-/// What a [`SubgroupStreamDecoder`] produced from the bytes it holds.
+/// The fields of an object's header a stream decoder needs, whichever draft
+/// framed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubgroupObjectFields {
+    pub object_id_delta: u64,
+    pub payload_length: usize,
+    pub status: Option<ObjectStatus>,
+}
+
+/// The header that opens a subgroup stream. It carries what differs between the
+/// drafts: the integer flavour and the layout of the two headers.
+pub trait SubgroupStreamHeader: Clone {
+    const VERSION: MoqtVersion;
+
+    fn decode_header(r: &mut Reader<'_>) -> Result<Self, MoqtError>;
+    fn track_alias(&self) -> u64;
+    fn group_id(&self) -> u64;
+    /// Decode the header of the next object on the stream this header opened.
+    fn decode_object(&self, r: &mut Reader<'_>) -> Result<SubgroupObjectFields, MoqtError>;
+}
+
+impl SubgroupStreamHeader for SubgroupHeader {
+    const VERSION: MoqtVersion = MoqtVersion::V16;
+
+    fn decode_header(r: &mut Reader<'_>) -> Result<Self, MoqtError> {
+        Self::decode(r)
+    }
+
+    fn track_alias(&self) -> u64 {
+        self.track_alias
+    }
+
+    fn group_id(&self) -> u64 {
+        self.group_id
+    }
+
+    fn decode_object(&self, r: &mut Reader<'_>) -> Result<SubgroupObjectFields, MoqtError> {
+        let object = SubgroupObjectHeader::decode(self.header_type, r)?;
+        Ok(SubgroupObjectFields {
+            object_id_delta: object.object_id_delta,
+            payload_length: object.payload_length,
+            status: object.status,
+        })
+    }
+}
+
+/// What a [`SubgroupDecoder`] produced from the bytes it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StreamItem {
+pub enum SubgroupItem<H> {
     /// The stream header, always the first item.
-    Header(SubgroupHeader),
+    Header(H),
     Object(ReceivedObject),
 }
 
@@ -73,14 +118,17 @@ pub enum StreamItem {
 /// Objects are delivered whole rather than streamed, because a MoQT object here
 /// is one CMAF chunk and the demuxer downstream wants whole boxes anyway.
 #[derive(Debug)]
-pub struct SubgroupStreamDecoder {
-    header: Option<SubgroupHeader>,
+pub struct SubgroupDecoder<H> {
+    header: Option<H>,
     prev_object_id: Option<u64>,
     buf: Vec<u8>,
     max_object_bytes: usize,
 }
 
-impl SubgroupStreamDecoder {
+pub type StreamItem = SubgroupItem<SubgroupHeader>;
+pub type SubgroupStreamDecoder = SubgroupDecoder<SubgroupHeader>;
+
+impl<H: SubgroupStreamHeader> SubgroupDecoder<H> {
     pub fn new(max_object_bytes: usize) -> Self {
         Self {
             header: None,
@@ -90,8 +138,13 @@ impl SubgroupStreamDecoder {
         }
     }
 
-    pub fn header(&self) -> Option<&SubgroupHeader> {
+    pub fn header(&self) -> Option<&H> {
         self.header.as_ref()
+    }
+
+    /// The id of the last object decoded.
+    pub(crate) fn last_object_id(&self) -> Option<u64> {
+        self.prev_object_id
     }
 
     /// Append bytes read off the stream.
@@ -110,22 +163,22 @@ impl SubgroupStreamDecoder {
 
     /// The next complete item, or `None` when more bytes are needed. Call until
     /// it returns `None` after every [`push`](Self::push).
-    pub fn next_item(&mut self) -> Result<Option<StreamItem>, MoqtError> {
+    pub fn next_item(&mut self) -> Result<Option<SubgroupItem<H>>, MoqtError> {
         let Some(header) = self.header.clone() else {
-            let mut r = Reader::new(&self.buf);
-            return match SubgroupHeader::decode(&mut r) {
+            let mut r = H::VERSION.reader(&self.buf);
+            return match H::decode_header(&mut r) {
                 Ok(header) => {
                     self.buf.drain(..r.position());
                     self.header = Some(header.clone());
-                    Ok(Some(StreamItem::Header(header)))
+                    Ok(Some(SubgroupItem::Header(header)))
                 }
                 Err(MoqtError::Incomplete) => Ok(None),
                 Err(e) => Err(e),
             };
         };
 
-        let mut r = Reader::new(&self.buf);
-        let object = match SubgroupObjectHeader::decode(header.header_type, &mut r) {
+        let mut r = H::VERSION.reader(&self.buf);
+        let object = match header.decode_object(&mut r) {
             Ok(object) => object,
             Err(MoqtError::Incomplete) => return Ok(None),
             Err(e) => return Err(e),
@@ -141,8 +194,8 @@ impl SubgroupStreamDecoder {
         let object_id = next_object_id(self.prev_object_id, object.object_id_delta)?;
         self.prev_object_id = Some(object_id);
         self.buf.drain(..r.position());
-        Ok(Some(StreamItem::Object(ReceivedObject {
-            group_id: header.group_id,
+        Ok(Some(SubgroupItem::Object(ReceivedObject {
+            group_id: header.group_id(),
             object_id,
             status: object.status.unwrap_or(ObjectStatus::Normal),
             payload,

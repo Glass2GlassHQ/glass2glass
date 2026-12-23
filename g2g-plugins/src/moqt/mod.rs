@@ -83,6 +83,12 @@ impl MoqtVersion {
         }
     }
 
+    /// Append a byte string prefixed with its length in this version's flavour.
+    pub(crate) fn put_bytes(self, out: &mut Vec<u8>, bytes: &[u8]) {
+        self.put_int(out, bytes.len() as u64);
+        out.extend_from_slice(bytes);
+    }
+
     /// The WebTransport subprotocol that names this version on CONNECT.
     pub fn protocol(self) -> &'static str {
         match self {

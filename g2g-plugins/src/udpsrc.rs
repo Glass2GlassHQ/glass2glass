@@ -635,18 +635,8 @@ impl SourceLoop for UdpSrc {
             .with_range("0", "65535")
             .read_only(),
             crate::numbuffers::num_buffers_property("buffers (raw) or access units (RTP) to emit then EOS (-1 = until error/shutdown)"),
-            PropertySpec::new(
-                "jitter-latency",
-                PropKind::Uint,
-                "max time to hold a sequence gap before declaring it lost, milliseconds",
-            )
-            .with_default("50"),
-            PropertySpec::new(
-                "jitter-depth",
-                PropKind::Uint,
-                "max packets buffered for reorder (0 = in-order passthrough)",
-            )
-            .with_default("64"),
+            crate::rtprecv::JITTER_LATENCY_PROPERTY,
+            crate::rtprecv::JITTER_DEPTH_PROPERTY,
             PropertySpec::new(
                 "rtcp-rr-interval",
                 PropKind::Uint,
@@ -664,34 +654,10 @@ impl SourceLoop for UdpSrc {
                 "request retransmission of detected gaps via RTPFB Generic NACK",
             )
             .with_default("true"),
-            PropertySpec::new(
-                "rtx-payload-type",
-                PropKind::Uint,
-                "RFC 4588 RTX stream payload type (0 = off; set rtx-apt too)",
-            )
-            .with_default("0")
-            .with_range("0", "127"),
-            PropertySpec::new(
-                "rtx-apt",
-                PropKind::Uint,
-                "original (associated) payload type RTX packets rebuild to",
-            )
-            .with_default("0")
-            .with_range("0", "127"),
-            PropertySpec::new(
-                "fec-payload-type",
-                PropKind::Uint,
-                "RFC 5109 ULPFEC repair-stream payload type (0 = off)",
-            )
-            .with_default("0")
-            .with_range("0", "127"),
-            PropertySpec::new(
-                "flexfec-payload-type",
-                PropKind::Uint,
-                "RFC 8627 FlexFEC repair-stream payload type (0 = off)",
-            )
-            .with_default("0")
-            .with_range("0", "127"),
+            crate::rtprecv::RTX_PAYLOAD_TYPE_PROPERTY,
+            crate::rtprecv::RTX_APT_PROPERTY,
+            crate::rtprecv::FEC_PAYLOAD_TYPE_PROPERTY,
+            crate::rtprecv::FLEXFEC_PAYLOAD_TYPE_PROPERTY,
             PropertySpec::new(
                 "red-payload-type",
                 PropKind::Uint,

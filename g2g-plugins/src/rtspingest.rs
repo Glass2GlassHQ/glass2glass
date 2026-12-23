@@ -18,17 +18,20 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use g2g_core::element::BoxFuture;
 use g2g_core::rtp::CaptureTimeExtensionIds;
 use g2g_core::runtime::join_all;
 use g2g_core::{
-    Caps, Dim, G2gError, OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
-    PushOutcome, Rate, VideoCodec,
+    Caps, Dim, G2gError, MultiOutputSink, OutputSink, PipelinePacket, PropError, PropKind,
+    PropValue, PropertySpec, PushOutcome, Rate, VideoCodec,
 };
 
 use crate::filesink::io_err;
+use crate::padforward::PadSink;
 use crate::rtcp::SenderClock;
 use crate::rtpdepay::{RtpDepayloader, RtpEncoding};
 use crate::rtprecv::{
@@ -36,13 +39,19 @@ use crate::rtprecv::{
     SessionTimeline, TrackTimeline,
 };
 use crate::rtspserver::{
-    interleaved_frame, RtspEvent, RtspRequest, RtspResponder, TrackTransport,
-    INTERLEAVED_HEADER_LEN, INTERLEAVED_MARKER,
+    interleaved_frame, sdp_h264, RtspEvent, RtspRequest, RtspResponder, TrackTransport,
+    DEFAULT_SESSION_TIMEOUT_SECS, INTERLEAVED_HEADER_LEN, INTERLEAVED_MARKER,
 };
 use crate::rtspserversink::bind_rtp_pair;
 use crate::sdp::SdpMedia;
 use crate::udprecv::{UdpReceiveConfig, UdpReceiver};
 
+/// Default dynamic RTP payload type for H.264.
+const DEFAULT_PAYLOAD_TYPE: u8 = 96;
+/// Declared geometry hint (SPS is authoritative; a downstream decoder corrects).
+const DEFAULT_WIDTH: u32 = 1280;
+const DEFAULT_HEIGHT: u32 = 720;
+const DEFAULT_FPS: u32 = 30;
 /// TCP read buffer for RTSP control requests.
 const CTRL_BUF: usize = 8192;
 /// Cap on buffered-but-unparsed control bytes, as in the serving sink: a client
@@ -136,6 +145,76 @@ pub(crate) struct RecordSession {
     leftover: Vec<u8>,
 }
 
+/// The property table both ingest elements share, in listing order.
+macro_rules! ingest_property_table {
+    (
+        address: $address:literal,
+        ssrc: $ssrc:literal,
+        num_buffers: $num_buffers:literal,
+        own: [$($own:expr),* $(,)?] $(,)?
+    ) => {
+        &[
+            PropertySpec::new("address", PropKind::Str, $address).with_default("0.0.0.0"),
+            PropertySpec::new("port", PropKind::Uint, "RTSP TCP port to listen on")
+                .with_default("8554")
+                .with_range("0", "65535"),
+            PropertySpec::new(
+                "payload-type",
+                PropKind::Uint,
+                "RTP payload type advertised in the SDP (96..=127)",
+            )
+            .with_default("96")
+            .with_range("0", "127"),
+            PropertySpec::new("ssrc", PropKind::Uint, $ssrc),
+            PropertySpec::new(
+                "width",
+                PropKind::Uint,
+                "declared frame width hint (the in-band SPS corrects it)",
+            )
+            .with_default("1280"),
+            PropertySpec::new(
+                "height",
+                PropKind::Uint,
+                "declared frame height hint (the in-band SPS corrects it)",
+            )
+            .with_default("720"),
+            PropertySpec::new("framerate", PropKind::Uint, "declared frame rate hint, fps")
+                .with_default("30"),
+            crate::rtspingest::ENCODING_NAME_PROPERTY,
+            crate::numbuffers::num_buffers_property($num_buffers),
+            $($own,)*
+            PropertySpec::new(
+                "timeout",
+                PropKind::Uint,
+                "session timeout in seconds (a silent publisher is torn down; 0 = never)",
+            )
+            .with_default("60")
+            .with_range("0", "604800"),
+            crate::rtprecv::JITTER_LATENCY_PROPERTY,
+            crate::rtprecv::JITTER_DEPTH_PROPERTY,
+            PropertySpec::new(
+                "rtcp-rr-interval",
+                PropKind::Uint,
+                "RTCP receiver-report interval in milliseconds (0 = off; needs rtcp-mux)",
+            )
+            .with_default("0"),
+            PropertySpec::new(
+                "nack",
+                PropKind::Bool,
+                "request retransmission of detected gaps via RTPFB Generic NACK",
+            )
+            .with_default("false"),
+            crate::rtprecv::RTX_PAYLOAD_TYPE_PROPERTY,
+            crate::rtprecv::RTX_APT_PROPERTY,
+            crate::rtprecv::FEC_PAYLOAD_TYPE_PROPERTY,
+            crate::rtprecv::FLEXFEC_PAYLOAD_TYPE_PROPERTY,
+            crate::rtprecv::WAIT_FOR_KEYFRAME_PROPERTY,
+            crate::rtprecv::REQUEST_KEYFRAME_PROPERTY,
+        ]
+    };
+}
+pub(crate) use ingest_property_table;
+
 pub(crate) const ENCODING_NAME_PROPERTY: PropertySpec = PropertySpec::new(
     "encoding-name",
     PropKind::Str,
@@ -156,23 +235,197 @@ pub(crate) fn set_encoding_name(
     Ok(())
 }
 
-// the caps an ingest pad declares before the publisher's SPS refines them
-pub(crate) fn ingest_caps(recv: &RtpRecvConfig, width: u32, height: u32, fps: u32) -> Caps {
-    Caps::CompressedVideo {
-        codec: ingest_codec(recv),
-        width: Dim::Fixed(width),
-        height: Dim::Fixed(height),
-        framerate: Rate::Fixed(fps << 16),
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-        pixel_aspect: g2g_core::PixelAspect::Any,
-        alignment: g2g_core::BitstreamAlignment::Unspecified,
-    }
+/// The settings both ingest elements have, and their bound listener.
+#[derive(Debug)]
+pub(crate) struct IngestServer {
+    rtsp_addr: SocketAddr,
+    pub(crate) listener: Option<StdTcpListener>,
+    payload_type: u8,
+    ssrc: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: u32,
+    /// Access units each pad emits before its EOS, `u64::MAX` for no limit.
+    pub(crate) frame_limit: u64,
+    /// Receive-path tuning (jitter reorder + optional RTCP/NACK), shared with
+    /// [`UdpSrc`](crate::udpsrc) via [`crate::rtprecv`]. RTCP defaults off: a
+    /// classic RTSP publisher puts RTCP on a separate port (not muxed onto the
+    /// RTP socket), so receiver-report / NACK feedback needs `with_rtcp` plus a
+    /// negotiated `rtcp-mux` (a follow-up) to actually reach the sender.
+    pub(crate) recv: RtpRecvConfig,
+    /// Per-session inactivity budget: a publisher that sends neither media nor a
+    /// control request within it is torn down and its pads freed. `u64::MAX`
+    /// disables reaping.
+    pub(crate) session_timeout_ns: u64,
 }
 
-pub(crate) fn ingest_codec(recv: &RtpRecvConfig) -> VideoCodec {
-    recv.encoding
-        .video_codec()
-        .expect("set_encoding_name admits video encodings only")
+impl IngestServer {
+    pub(crate) fn new(rtsp_addr: SocketAddr) -> Self {
+        Self {
+            rtsp_addr,
+            listener: None,
+            payload_type: DEFAULT_PAYLOAD_TYPE,
+            ssrc: 0,
+            width: DEFAULT_WIDTH,
+            height: DEFAULT_HEIGHT,
+            fps: DEFAULT_FPS,
+            frame_limit: u64::MAX,
+            recv: RtpRecvConfig {
+                // Off until a separate RTCP port / rtcp-mux is negotiated.
+                rtcp_rr_interval_ms: 0,
+                nack_enabled: false,
+                encoding: RtpEncoding::H264,
+                ..RtpRecvConfig::default()
+            },
+            session_timeout_ns: DEFAULT_SESSION_TIMEOUT_SECS as u64 * 1_000_000_000,
+        }
+    }
+
+    pub(crate) fn set_rtp(&mut self, payload_type: u8, ssrc: u32) {
+        self.payload_type = payload_type & 0x7F;
+        self.ssrc = ssrc;
+    }
+
+    pub(crate) fn set_session_timeout(&mut self, timeout: Duration) {
+        self.session_timeout_ns = match timeout.as_nanos() as u64 {
+            0 => u64::MAX,
+            ns => ns,
+        };
+    }
+
+    pub(crate) fn bind(&self) -> Result<StdTcpListener, G2gError> {
+        StdTcpListener::bind(self.rtsp_addr).map_err(io_err)
+    }
+
+    /// The bound listener, or a new one, for the accept loop of this run.
+    pub(crate) fn take_listener(&mut self) -> Result<tokio::net::TcpListener, G2gError> {
+        let listener = match self.listener.take() {
+            Some(listener) => listener,
+            None => self.bind()?,
+        };
+        listener.set_nonblocking(true).map_err(io_err)?;
+        tokio::net::TcpListener::from_std(listener).map_err(io_err)
+    }
+
+    pub(crate) fn local_port(&self) -> Option<u16> {
+        self.listener
+            .as_ref()
+            .and_then(|l| l.local_addr().ok())
+            .map(|a| a.port())
+    }
+
+    /// The timeout to advertise in `Session: id;timeout=N`, in whole seconds.
+    /// With reaping disabled the RFC default is advertised, so a publisher keeps
+    /// a standard keepalive cadence.
+    fn session_timeout_secs(&self) -> u32 {
+        if self.session_timeout_ns == u64::MAX {
+            return DEFAULT_SESSION_TIMEOUT_SECS;
+        }
+        self.session_timeout_ns.div_ceil(1_000_000_000).max(1) as u32
+    }
+
+    pub(crate) fn video_codec(&self) -> VideoCodec {
+        self.recv
+            .encoding
+            .video_codec()
+            .expect("set_encoding_name admits video encodings only")
+    }
+
+    /// The caps a video pad declares before the publisher's SPS refines them.
+    pub(crate) fn caps(&self) -> Caps {
+        Caps::CompressedVideo {
+            codec: self.video_codec(),
+            width: Dim::Fixed(self.width),
+            height: Dim::Fixed(self.height),
+            framerate: Rate::Fixed(self.fps << 16),
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+            alignment: g2g_core::BitstreamAlignment::Unspecified,
+        }
+    }
+
+    pub(crate) fn frame_period_ns(&self) -> u64 {
+        g2g_core::caps::fps_period_ns(self.fps)
+    }
+
+    /// A fresh responder for the session on the pads from `first_port`. The SSRC,
+    /// and so the `Session` id, differs per port, so concurrent publishers are
+    /// never handed the same session identity.
+    pub(crate) fn responder(&self, first_port: usize) -> RtspResponder {
+        // An ingest server: the publisher describes the stream, not this end, so
+        // there are no parameter sets of its own to offer.
+        RtspResponder::new(
+            sdp_h264(self.payload_type, None, None),
+            // the handshake binds and advertises a port pair per announced track
+            0,
+            self.ssrc.wrapping_add(first_port as u32),
+        )
+        .accepting_codec(self.video_codec())
+        .with_session_timeout_secs(self.session_timeout_secs())
+    }
+
+    pub(crate) fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        if let Some(r) = crate::netprop::set_addr_prop(&mut self.rtsp_addr, "address", name, &value)
+        {
+            return r;
+        }
+        if let Some(r) = crate::rtprecv::set_recv_prop(&mut self.recv, name, &value) {
+            return r;
+        }
+        match name {
+            "encoding-name" => return set_encoding_name(&mut self.recv, &value),
+            "num-buffers" => {
+                return crate::numbuffers::set_num_buffers(&mut self.frame_limit, &value)
+            }
+            _ => {}
+        }
+        let number = || value.as_uint().ok_or(PropError::Type);
+        match name {
+            "payload-type" => {
+                let pt = number()?;
+                if pt > 127 {
+                    return Err(PropError::Value);
+                }
+                self.payload_type = pt as u8;
+            }
+            "ssrc" => self.ssrc = number()? as u32,
+            "width" => self.width = number()? as u32,
+            "height" => self.height = number()? as u32,
+            "framerate" => self.fps = number()? as u32,
+            "timeout" => {
+                let secs = number()?;
+                if secs > 604_800 {
+                    return Err(PropError::Value);
+                }
+                self.set_session_timeout(Duration::from_secs(secs));
+            }
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        if let Some(v) = crate::netprop::get_addr_prop(&self.rtsp_addr, "address", name) {
+            return Some(v);
+        }
+        if let Some(v) = crate::rtprecv::get_recv_prop(&self.recv, name) {
+            return Some(v);
+        }
+        Some(match name {
+            "payload-type" => PropValue::Uint(self.payload_type as u64),
+            "ssrc" => PropValue::Uint(self.ssrc as u64),
+            "width" => PropValue::Uint(self.width as u64),
+            "height" => PropValue::Uint(self.height as u64),
+            "framerate" => PropValue::Uint(self.fps as u64),
+            "encoding-name" => PropValue::Str(self.recv.encoding.name().into()),
+            "num-buffers" => crate::numbuffers::get_num_buffers(self.frame_limit),
+            "timeout" => PropValue::Uint(match self.session_timeout_ns {
+                u64::MAX => 0,
+                _ => self.session_timeout_secs() as u64,
+            }),
+            _ => return None,
+        })
+    }
 }
 
 /// What an ingest pad records: the first announced track of this format.
@@ -253,6 +506,49 @@ impl IngestPad<'_> {
     pub(crate) fn finished(&self, frame_limit: u64) -> bool {
         self.tap.frames() >= frame_limit
     }
+}
+
+/// One pad per sink, in track order. The taps last for the whole run, so the next
+/// publisher continues the sequence numbering and the timeline of the previous one.
+pub(crate) fn ingest_pads<'a>(
+    sinks: &'a mut [PadSink],
+    formats: &[IngestFormat],
+    activity: &'a Cell<u64>,
+    frame_period_ns: u64,
+) -> Vec<IngestPad<'a>> {
+    sinks
+        .iter_mut()
+        .zip(formats)
+        .map(|(sink, &format)| IngestPad {
+            format,
+            tap: SessionTap::new(sink, activity, frame_period_ns),
+        })
+        .collect()
+}
+
+/// Per pad, the access units it emitted and whether it pushed its own `Eos`.
+pub(crate) type PadOutcomes = Vec<(u64, bool)>;
+
+pub(crate) fn pad_outcomes(pads: &[IngestPad<'_>], frame_limit: u64) -> PadOutcomes {
+    pads.iter()
+        .map(|pad| (pad.tap.frames(), pad.finished(frame_limit)))
+        .collect()
+}
+
+/// Push the `Eos` each pad has not already sent, and return the access units of
+/// all pads.
+pub(crate) async fn finish_pads(
+    outcomes: PadOutcomes,
+    out: &mut dyn MultiOutputSink,
+) -> Result<u64, G2gError> {
+    let mut frames = 0u64;
+    for (port, (pad_frames, eos_sent)) in outcomes.into_iter().enumerate() {
+        frames = frames.saturating_add(pad_frames);
+        if !eos_sent {
+            out.push_to(port, PipelinePacket::Eos).await?;
+        }
+    }
+    Ok(frames)
 }
 
 /// Close out a session on every pad: the next publisher's timestamps start one
