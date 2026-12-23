@@ -16,6 +16,8 @@ use crate::stillframe::{JP2_SIGNATURE, JPEG_2000_CODESTREAM_SIGNATURE, MAX_ENCOD
 const START_OF_CODESTREAM: u16 = 0xFF4F;
 const START_OF_TILE_PART: u16 = 0xFF90;
 const START_OF_DATA: u16 = 0xFF93;
+// JPEG 2000 reserves these, ITU-T T.800 A.1
+const MARKERS_WITHOUT_SEGMENT: core::ops::RangeInclusive<u16> = 0xFF30..=0xFF3F;
 const END_OF_CODESTREAM: [u8; 2] = [0xFF, 0xD9];
 const IMAGE_SIZE: u16 = 0xFF51;
 const MARKER_BYTES: usize = 2;
@@ -203,6 +205,10 @@ fn codestream_length(data: &[u8]) -> Result<Option<usize>, G2gError> {
         }
         if matches!(marker, START_OF_CODESTREAM | START_OF_DATA) || marker < 0xFF01 {
             return Err(G2gError::CapsMismatch);
+        }
+        if MARKERS_WITHOUT_SEGMENT.contains(&marker) {
+            at += MARKER_BYTES;
+            continue;
         }
         let Some(segment_length) = be_u16(data, at + MARKER_BYTES) else {
             return Ok(None);
