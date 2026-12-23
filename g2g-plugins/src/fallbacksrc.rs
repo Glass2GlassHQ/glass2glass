@@ -55,7 +55,7 @@ use g2g_core::runtime::{
 };
 use g2g_core::{
     g2g_info, g2g_warn, BusHandle, BusMessage, Caps, ConfigureOutcome, G2gError, OutputSink,
-    PipelinePacket, PushOutcome, Segment, SourceRestartReason, SourceRestartStatus,
+    PipelinePacket, PropValue, PushOutcome, Segment, SourceRestartReason, SourceRestartStatus,
 };
 
 use crate::gaplesssrc::{shift_packet, ShiftSink, Shifted, INNER_TIMELINE_START};
@@ -381,6 +381,10 @@ impl SourceLoop for RestartSrc {
         self.current
             .as_ref()
             .map_or(LatencyReport::ZERO, |src| src.latency())
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        self.current.as_ref()?.get_property(name)
     }
 
     fn output_memory(&self) -> MemoryDomainKind {

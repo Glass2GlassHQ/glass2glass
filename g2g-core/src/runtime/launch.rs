@@ -1144,6 +1144,51 @@ pub(crate) fn decode_chain(
     Some(chain)
 }
 
+// a stream of a source to decode, behind `demuxer` when the source sends a container
+struct DecodeInput {
+    demuxer: Option<(&'static str, Vec<(String, String)>)>,
+    caps: Caps,
+    has_clean_aperture: bool,
+}
+
+impl DecodeInput {
+    // the streams the container and manifest hooks list, else what the source declares
+    fn list(registry: &Registry, source: &UriSource) -> Vec<Self> {
+        let streams = registry.clear_source_streams(source);
+        if streams.is_empty() {
+            return Vec::from([Self {
+                demuxer: None,
+                caps: source.caps.clone(),
+                has_clean_aperture: source.has_clean_aperture,
+            }]);
+        }
+        streams
+            .into_iter()
+            .map(|stream| Self {
+                demuxer: Some((stream.demux, stream.props)),
+                caps: stream.caps,
+                has_clean_aperture: stream.has_clean_aperture,
+            })
+            .collect()
+    }
+
+    fn decode_chain(
+        &self,
+        registry: &Registry,
+        target: &dyn Fn(&Caps) -> bool,
+        preferred: MemoryDomainKind,
+        avoided: &[&str],
+    ) -> Result<Option<Vec<Box<dyn DynAsyncElement>>>, ParseError> {
+        let Some(mut chain) = decode_chain(registry, &self.caps, target, preferred, avoided) else {
+            return Ok(None);
+        };
+        if let Some((demuxer, props)) = &self.demuxer {
+            chain.insert(0, build_element(registry, demuxer, props)?);
+        }
+        Ok(Some(chain))
+    }
+}
+
 /// The decode chain to raw for `input`, decoding into `preferred` (the memory
 /// the element right after the macro takes) and into caps `consumer` accepts.
 ///
@@ -2698,7 +2743,10 @@ fn expand_uritranscodebin(
             let built = registry
                 .build_uri_source(source_uri)
                 .map_err(|e: UriError| ParseError::Uri(alloc::format!("{source_uri}: {e:?}")))?;
-            Vec::from([match decodes_only_to_audio(registry, &built.caps, &[]) {
+            let only_audio = DecodeInput::list(registry, &built)
+                .iter()
+                .all(|input| decodes_only_to_audio(registry, &input.caps, &[]));
+            Vec::from([match only_audio {
                 true => StreamType::Audio,
                 false => StreamType::Video,
             }])
@@ -3421,25 +3469,32 @@ fn expand_fallbacksrc(
     // shape. Video first: a container carrying both is a video stream here.
     let video_target: &dyn Fn(&Caps) -> bool = &is_raw_video;
     let audio_target: &dyn Fn(&Caps) -> bool = &is_raw_audio;
-    let plug = |caps: &Caps, target: &dyn Fn(&Caps) -> bool| {
-        decode_chain(registry, caps, target, preferred, avoided)
+    let plug = |inputs: &[DecodeInput], target: &dyn Fn(&Caps) -> bool| {
+        for input in inputs {
+            if let Some(chain) = input.decode_chain(registry, target, preferred, avoided)? {
+                return Ok(Some((chain, input.has_clean_aperture)));
+            }
+        }
+        Ok::<_, ParseError>(None)
     };
-    let video = enable_video
-        .then(|| plug(source_caps, video_target))
-        .flatten();
-    let (mut decoders, target, kind) = match video {
-        Some(decoders) => (
-            decoders,
+    let inputs = DecodeInput::list(registry, &main_source);
+    let video = match enable_video {
+        true => plug(&inputs, video_target)?,
+        false => None,
+    };
+    let ((mut decoders, has_clean_aperture), target, kind) = match video {
+        Some(video) => (
+            video,
             video_target,
             fallback_kind(StreamType::Video).expect("video is a fallbacksrc kind"),
         ),
         None => {
-            let decoders = enable_audio
-                .then(|| plug(source_caps, audio_target))
-                .flatten()
-                .ok_or_else(|| ParseError::no_decode_chain(source_caps))?;
+            let audio = match enable_audio {
+                true => plug(&inputs, audio_target)?,
+                false => None,
+            };
             (
-                decoders,
+                audio.ok_or_else(|| ParseError::no_decode_chain(&inputs[0].caps))?,
                 audio_target,
                 fallback_kind(StreamType::Audio).expect("audio is a fallbacksrc kind"),
             )
@@ -3459,7 +3514,7 @@ fn expand_fallbacksrc(
             name: None,
         });
     }
-    if main_source.has_clean_aperture {
+    if has_clean_aperture {
         main.push(decoded_picture_item(registry.clean_aperture_crop()?));
     }
     main.push(Item::Element(ElementSpec {
@@ -3483,8 +3538,9 @@ fn expand_fallbacksrc(
     match fallback_source {
         Some(origin) => {
             let built = origin.build(registry, restart, FallbackSourceRole::Fallback, unblock)?;
-            let mut decoders = plug(&built.caps, target)
-                .ok_or_else(|| ParseError::no_decode_chain(&built.caps))?;
+            let inputs = DecodeInput::list(registry, &built);
+            let (mut decoders, has_clean_aperture) = plug(&inputs, target)?
+                .ok_or_else(|| ParseError::no_decode_chain(&inputs[0].caps))?;
             follow_restarts(registry, &built.caps, &mut decoders);
             fallback.push(Item::Prebuilt {
                 node: PrebuiltNode::Source(built.source),
@@ -3498,7 +3554,7 @@ fn expand_fallbacksrc(
                     name: None,
                 });
             }
-            if built.has_clean_aperture {
+            if has_clean_aperture {
                 fallback.push(decoded_picture_item(registry.clean_aperture_crop()?));
             }
         }
@@ -3527,19 +3583,26 @@ fn expand_fallbacksrc(
     Ok((main, fallback))
 }
 
+fn decodes_to(
+    registry: &Registry,
+    caps: &Caps,
+    target: &dyn Fn(&Caps) -> bool,
+    avoided: &[&str],
+) -> bool {
+    registry
+        .autoplug_names_avoiding(
+            caps,
+            target,
+            DECODEBIN_MAX_DEPTH,
+            MemoryDomainKind::System,
+            avoided,
+        )
+        .is_some()
+}
+
 fn decodes_only_to_audio(registry: &Registry, caps: &Caps, avoided: &[&str]) -> bool {
-    let reaches = |target: &dyn Fn(&Caps) -> bool| {
-        registry
-            .autoplug_names_avoiding(
-                caps,
-                target,
-                DECODEBIN_MAX_DEPTH,
-                MemoryDomainKind::System,
-                avoided,
-            )
-            .is_some()
-    };
-    !reaches(&is_raw_video) && reaches(&is_raw_audio)
+    !decodes_to(registry, caps, &is_raw_video, avoided)
+        && decodes_to(registry, caps, &is_raw_audio, avoided)
 }
 
 // a URI has no raw space, so the list is separated by them, or by the commas of gst's `<a, b>`
@@ -3729,7 +3792,13 @@ fn expand_uri_sources(
                 continue;
             }
             apply_props(&mut built.source, &spec.name, &source_props)?;
-            let caps = built.caps;
+            let any_raw = |c: &Caps| is_raw_video(c) || is_raw_audio(c);
+            let mut inputs = DecodeInput::list(registry, &built);
+            let decodable = inputs
+                .iter()
+                .position(|input| decodes_to(registry, &input.caps, &any_raw, avoided));
+            let input = inputs.swap_remove(decodable.unwrap_or(0));
+            let caps = input.caps.clone();
             let plays_audio = is_playbin && decodes_only_to_audio(registry, &caps, avoided);
             // `playbin` names its own sink, a bare `uridecodebin` is followed by
             // one: either way the consumer's declared input memory picks the
@@ -3755,7 +3824,6 @@ fn expand_uri_sources(
                     registry.raw_video_target_for_sink(&caps, sink, DECODEBIN_MAX_DEPTH)
                 });
             let needs_convert = sink.is_some() && decodes_video_to_sink && sink_target.is_none();
-            let any_raw = |c: &Caps| is_raw_video(c) || is_raw_audio(c);
             // demuxers list raw sound among their streams, which a video sink cannot take
             let raw_for_sink = |c: &Caps| match plays_audio {
                 true => is_raw_audio(c),
@@ -3766,7 +3834,8 @@ fn expand_uri_sources(
                 None => &any_raw,
             };
             let target = sink_target.as_deref().unwrap_or(raw);
-            let mut decoders = decode_chain(registry, &caps, target, preferred, avoided)
+            let mut decoders = input
+                .decode_chain(registry, target, preferred, avoided)?
                 .ok_or_else(|| ParseError::no_decode_chain(&caps))?;
             let mut keys_used = false;
             for element in &mut decoders {
@@ -3783,7 +3852,7 @@ fn expand_uri_sources(
                     name: None,
                 });
             }
-            if built.has_clean_aperture {
+            if input.has_clean_aperture {
                 new_chain.push(decoded_picture_item(registry.clean_aperture_crop()?));
             }
             // `d.` references read the decoded stream, so the name goes on the last node

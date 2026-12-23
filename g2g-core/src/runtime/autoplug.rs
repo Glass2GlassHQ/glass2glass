@@ -2292,6 +2292,16 @@ mod factory {
             Some((location, streams))
         }
 
+        // empty for a source of an elementary stream, and for one no hook lists
+        pub(crate) fn clear_source_streams(&self, source: &UriSource) -> Vec<PrimaryStream> {
+            self.source_container_streams(source.source.as_ref(), &source.caps)
+                .map(|(_, listed)| listed.streams)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|stream| !stream.encrypted)
+                .collect()
+        }
+
         /// Set the parser injector consulted by [`decodebin`](Self::decodebin) and
         /// [`decodebin_preferring`](Self::decodebin_preferring): before a
         /// decode chain is spliced, `provider(input)` may name a registered parser
@@ -3700,14 +3710,9 @@ mod factory {
             max_depth: usize,
         ) -> Result<Graph<GraphNode>, UriError> {
             let primary = self
-                .source_container_streams(source.source.as_ref(), &source.caps)
-                .and_then(|(_, listed)| {
-                    listed
-                        .streams
-                        .into_iter()
-                        .filter(|stream| !stream.encrypted)
-                        .find(|stream| self.autoplug(&stream.caps, target, max_depth).is_some())
-                });
+                .clear_source_streams(&source)
+                .into_iter()
+                .find(|stream| self.autoplug(&stream.caps, target, max_depth).is_some());
             let mut graph: Graph<GraphNode> = Graph::new();
             let src = graph.add_source(GraphNodeRef::Source(source.source));
             let snk = graph.add_sink(GraphNodeRef::element(sink));

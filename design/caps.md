@@ -970,7 +970,10 @@ plugs from that stream's caps. `fmp4demux` also accepts the whole-file
 `ByteStream{Mp4}` filesrc gives every ISO-BMFF file, but its pad template stays on
 `IsoBmff`, so auto-plugging still picks `qtdemux` for files.
 
-`dashsrc` and `hlssrc` have a `ManifestSource` hook in place of a file's: it fetches the
+`dashsrc` and `hlssrc` have a `ManifestSource` hook in place of a file's. The URI
+handlers declare MPEG-TS for every playlist and ISO-BMFF for every MPD, so
+`uridecodebin`, the single-stream forms of `playbin` and `fallbacksrc`,
+`uriplaylistbin` and `uritranscodebin` take the demuxer and the codec from this hook. It fetches the
 init segment or the first MPEG-TS segment under the element's properties and lists its
 streams. For a playlist the selection has the codec and no PID or track ID, since
 another variant or an ad can carry the codec under another one. A playlist or MPD with

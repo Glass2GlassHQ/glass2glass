@@ -33,7 +33,6 @@ use crate::fallbacksrc::finish_ports;
 use crate::gaplesssrc::FrameEnds;
 use crate::scte35::shift_splice_info;
 use crate::splitmuxsrc::same_stream;
-use crate::uridecodebin::file_uri_path;
 
 const BYTES_AHEAD_OF_DEMUXER: usize = 4;
 
@@ -130,9 +129,11 @@ impl PlaylistItem {
         let built = registry
             .build_uri_source(uri)
             .map_err(|error| ParseError::Uri(alloc::format!("{uri}: {error:?}")))?;
-        let container_stream = file_uri_path(uri)
-            .and_then(|path| registry.container_streams(&path, &built.caps))
-            .and_then(|listed| listed.streams.into_iter().next());
+        let listed = match built.source.get_property("location") {
+            Some(PropValue::Str(location)) => registry.container_streams(&location, &built.caps),
+            _ => None,
+        };
+        let container_stream = listed.and_then(|listed| listed.streams.into_iter().next());
         let framed = match container_stream {
             Some(stream) => Some((stream.demux, stream.props, stream.caps)),
             None => registry

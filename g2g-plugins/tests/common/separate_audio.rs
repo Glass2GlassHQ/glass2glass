@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use g2g_core::frame::FrameTiming;
-use g2g_core::runtime::LaunchFactory;
+use g2g_core::runtime::{LaunchFactory, Registry};
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, ConfigureOutcome, G2gError,
     MultiInputElement, OutputSink, PipelinePacket, PropValue, Segment, StreamType, Tag, TagList,
@@ -29,7 +29,7 @@ use crate::launch::{file_uri, launch_path, registry, try_run};
 pub(crate) const CONTAINERS: [ByteStreamEncoding; 2] =
     [ByteStreamEncoding::IsoBmff, ByteStreamEncoding::MpegTs];
 const VIDEO_LATENESS_NS: u64 = 200_000_000;
-const CLOCK_SINK: &str = "firstframeclock";
+pub(crate) const CLOCK_SINK: &str = "firstframeclock";
 // one tick of the 90 kHz clock MPEG-TS counts time in
 const TOLERANCE_NS: u64 = 11_112;
 
@@ -255,17 +255,24 @@ pub(crate) async fn first_frames_of_lives(
         .collect()
 }
 
-// every frame of each kind that `line`, with {sink} for each sink, presents
-pub(crate) async fn presented_frames(line: &str) -> BTreeMap<&'static str, Vec<FirstFrame>> {
-    let _one_run = ONE_RUN.lock().await;
+pub(crate) fn registry_with_clock_sink() -> Registry {
     let mut registry = registry();
     registry.register_launch(LaunchFactory::new(CLOCK_SINK, Vec::new(), || {
         Box::new(FirstFrameClock::default())
     }));
+    registry
+}
+
+// every frame of each kind that `line`, with {sink} for each sink, presents
+pub(crate) async fn presented_frames(line: &str) -> BTreeMap<&'static str, Vec<FirstFrame>> {
+    let _one_run = ONE_RUN.lock().await;
     PRESENTED.lock().unwrap().clear();
-    try_run(&registry, &line.replace("{sink}", CLOCK_SINK))
-        .await
-        .unwrap();
+    try_run(
+        &registry_with_clock_sink(),
+        &line.replace("{sink}", CLOCK_SINK),
+    )
+    .await
+    .unwrap();
     let presented = PRESENTED.lock().unwrap();
     presented.clone()
 }
