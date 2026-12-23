@@ -58,6 +58,7 @@ use crate::mpegts::{
 use crate::oneport::OnePortElement;
 #[cfg(feature = "sample-aes")]
 use crate::sampleaes::{SampleAesCodec, SampleAesKeys};
+use crate::silenttext::SilentTextPorts;
 use crate::typefind::{elementary_video_caps, sized_by_sps};
 use crate::video_pts_synth::LeadingUnits;
 
@@ -1053,6 +1054,7 @@ pub struct TsDemuxN {
     // gst's tsdemux holds units until the program shows a timestamp
     unstamped_ahead_of_first_stamp: LeadingUnits<EsUnit>,
     tail: TailRead,
+    silent_text: SilentTextPorts,
     #[cfg(feature = "sample-aes")]
     sample_aes_keys: SampleAesKeys,
 }
@@ -1155,6 +1157,7 @@ impl TsDemuxN {
         let mpeg2_skipped_before_tune_in = alloc::vec![0; ports.len()];
         let last_unit_dts_ns = alloc::vec![None; ports.len()];
         let held_unit_ns = alloc::vec![None; ports.len()];
+        let silent_text = SilentTextPorts::new(ports.len());
         Self {
             demux: TsDemuxer::new(),
             packets: TsPacketSplitter::new(),
@@ -1177,6 +1180,7 @@ impl TsDemuxN {
             last_stamp: None,
             unstamped_ahead_of_first_stamp: LeadingUnits::default(),
             tail: TailRead::default(),
+            silent_text,
             #[cfg(feature = "sample-aes")]
             sample_aes_keys: SampleAesKeys::default(),
             bus: None,
@@ -1464,6 +1468,40 @@ impl TsDemuxN {
                 self.route_unit(u, out).await?;
             }
         }
+        self.send_text_gaps(out).await
+    }
+
+    // a unit is in before the program clock reaches its pts
+    async fn send_text_gaps(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
+        // the safety margin gst's tsdemux keeps behind the program clock
+        const CLOCK_MARGIN_NS: u64 = 800_000_000;
+        let Some(clock_90khz) = self.demux.clock_90khz() else {
+            return Ok(());
+        };
+        // the first unit out opens the segment, and after a restart places the stream on the timeline
+        if self.segment.is_none() || self.timeline.resuming() {
+            return Ok(());
+        }
+        let until_ns = self
+            .timeline
+            .shift(ticks_90khz_to_ns(clock_90khz))
+            .saturating_sub(CLOCK_MARGIN_NS);
+        for port in 0..self.ports.len() {
+            if !matches!(self.ports[port], TsStream::DvbSub | TsStream::Teletext) {
+                continue;
+            }
+            let silent = self
+                .silent_text
+                .silent_until(port, until_ns, &mut self.seek);
+            let Some((kept, gap)) = silent else {
+                continue;
+            };
+            for u in kept {
+                self.emit_unit(port, u, out).await?;
+            }
+            self.open_port(port, out).await?;
+            out.push_to(port, gap).await?;
+        }
         Ok(())
     }
 
@@ -1621,6 +1659,19 @@ impl TsDemuxN {
         Ok((pts_ns, dts_ns))
     }
 
+    async fn open_port(
+        &mut self,
+        port: usize,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        if !self.segment_sent[port] {
+            self.segment_sent[port] = true;
+            let segment = self.segment.expect("the stream opened with a segment");
+            out.push_to(port, PipelinePacket::Segment(segment)).await?;
+        }
+        Ok(())
+    }
+
     /// Emit one access unit on `port` as frames (Annex-B for H.264 / H.265, ADTS
     /// for AAC, raw MPEG-audio frames for Mp2, and control-header-unwrapped raw
     /// Opus packets for Opus), preceded by the port's opening `Segment`,
@@ -1645,11 +1696,10 @@ impl TsDemuxN {
                 (FrameTiming::PTS_NONE, FrameTiming::DTS_NONE)
             }
         };
-        if !self.segment_sent[port] {
-            self.segment_sent[port] = true;
-            let segment = self.segment.expect("the stream opened with a segment");
-            out.push_to(port, PipelinePacket::Segment(segment)).await?;
+        if u.pts_90khz.is_some() {
+            self.silent_text.note_unit(port, pts_ns);
         }
+        self.open_port(port, out).await?;
         if !self.announced[port] {
             let caps = match stream {
                 TsStream::Opus => opus_stream_caps(&self.demux, u.pid),
@@ -1924,6 +1974,7 @@ impl MultiOutputElement for TsDemuxN {
                     let seeking = self.seek.dropping_input();
                     if seeking {
                         self.timeline.seek();
+                        self.silent_text.restart();
                     } else {
                         self.timeline.restart();
                     }
@@ -1961,6 +2012,7 @@ impl MultiOutputElement for TsDemuxN {
                         }
                     }
                     self.timeline.seek();
+                    self.silent_text.restart();
                     self.segment = Some(seg);
                     for port in 0..self.ports.len() {
                         out.push_to(port, PipelinePacket::Segment(seg)).await?;
@@ -2715,13 +2767,9 @@ mod tests {
         .unwrap();
 
         let page_ids = crate::dvbsub::page_id_blob(ids, SUBTITLING_TYPE).to_vec();
-        assert_eq!(
-            sink.frames.len(),
-            5,
-            "page ids and one set, page ids and two sets"
-        );
+        assert_eq!(sink.frames.len(), 6, "page ids and two sets, twice");
         assert_eq!(sink.frames[0], page_ids);
-        assert_eq!(sink.frames[2], page_ids);
+        assert_eq!(sink.frames[3], page_ids);
     }
 
     #[tokio::test]

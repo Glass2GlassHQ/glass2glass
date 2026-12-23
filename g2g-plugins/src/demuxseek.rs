@@ -713,6 +713,19 @@ impl<U> DemuxSeek<U> {
         Admitted::release(None, core::mem::take(&mut discard.kept), Some(unit))
     }
 
+    // a port with no unit up to `until_ns` reaches the target without one, so what it kept goes out
+    pub(crate) fn release_kept(&mut self, port: usize, until_ns: u64) -> Vec<U> {
+        if !self
+            .port_target_ns(port)
+            .is_some_and(|target_ns| until_ns >= target_ns)
+        {
+            return Vec::new();
+        }
+        let discard = self.port_discard(port);
+        discard.reached_target = true;
+        core::mem::take(&mut discard.kept)
+    }
+
     // for a stream of units that each decode once the decoder has seen the `preroll` units before them
     pub(crate) fn admit_with_preroll(
         &mut self,

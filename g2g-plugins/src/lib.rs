@@ -1008,6 +1008,7 @@ pub mod avimux;
 // Shared seek helper for demuxers (M362): drives an upstream byte-seek
 // (FileSrc) and re-syncs from the returned Flush, or replays a held stream.
 mod demuxseek;
+mod silenttext;
 // A single-output demuxer's `stream` for the one consumer a launch line links it to.
 #[cfg(feature = "std")]
 pub mod demuxstream;

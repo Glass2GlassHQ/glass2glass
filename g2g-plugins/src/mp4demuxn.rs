@@ -33,6 +33,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
@@ -61,6 +62,7 @@ use crate::mp4box::{boxes_at, find_box, parse_ilst_tags};
 use crate::mp4demux::{StreamSelect, MP4DEMUX_PROPS};
 use crate::mp4tileset::{absent_samples, TileSets};
 use crate::pcmclip::within_presentation;
+use crate::silenttext::SilentTextPorts;
 use crate::typefind::framerate_within_placeholder;
 use crate::uncompressedvideo::{raw_video_frame_bytes, warn_short_raw_video_frame};
 
@@ -488,6 +490,7 @@ pub struct Mp4DemuxN {
     // the byte a seek this demuxer asked its byte source for lands on, input before that seek's Flush is dropped
     own_seek_landing: Option<u64>,
     read_moov_past_mdat: bool,
+    silent_text: SilentTextPorts,
 }
 
 // no real fragment runs this long
@@ -527,6 +530,8 @@ struct ProgressiveStream {
     framerates_q16: Vec<Option<u32>>,
     // the byte the seek in flight reads from
     landing: Option<u64>,
+    // by track, where its next sample presents, `None` until it is looked up
+    next_pts_ns: Vec<Option<u64>>,
 }
 
 impl ProgressiveStream {
@@ -556,6 +561,7 @@ impl ProgressiveStream {
         }
         Ok(Some(Self {
             ended: alloc::vec![false; indexes.len()],
+            next_pts_ns: alloc::vec![None; indexes.len()],
             framerates_q16: tracks
                 .iter()
                 .map(|track| track_framerate_q16(file.bytes, track))
@@ -630,7 +636,33 @@ impl ProgressiveStream {
         self.next = 0;
         self.skip_below = landing;
         self.ended.fill(false);
+        self.next_pts_ns.fill(None);
         landing
+    }
+
+    // the end of the last sample for a track with no more samples
+    fn next_pts_ns(&mut self, tracks: &[TrackHeader], track_id: u32) -> Option<u64> {
+        let track = self.indexes.iter().position(|(id, _)| *id == track_id)?;
+        if self.next_pts_ns[track].is_none() {
+            let header = track_by_id(tracks, track_id);
+            let next = self.order[self.next..]
+                .iter()
+                .find(|(ordered_track, _)| *ordered_track == track)
+                .map(|&(_, position)| {
+                    presented_pts_ns(header, &self.indexes[track].1.samples[position])
+                });
+            self.next_pts_ns[track] = next.or_else(|| {
+                self.indexes
+                    .iter()
+                    .filter_map(|(id, index)| {
+                        let last = index.samples.last()?;
+                        let pts_ns = presented_pts_ns(track_by_id(tracks, *id), last);
+                        Some(pts_ns.saturating_add(last.duration_ns))
+                    })
+                    .max()
+            });
+        }
+        self.next_pts_ns[track]
     }
 }
 
@@ -712,6 +744,7 @@ impl Mp4DemuxN {
         let need_config = alloc::vec![true; ports.len()];
         let held_fragment_ns = alloc::vec![None; ports.len()];
         let port_edit = alloc::vec![Segment::new(); ports.len()];
+        let silent_text = SilentTextPorts::new(ports.len());
         Self {
             buf: Vec::new(),
             tracks: None,
@@ -745,6 +778,7 @@ impl Mp4DemuxN {
             progressive: None,
             own_seek_landing: None,
             read_moov_past_mdat: false,
+            silent_text,
         }
     }
 
@@ -1510,14 +1544,84 @@ impl Mp4DemuxN {
         samples: Vec<(u32, Sample)>,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
+        let mut text_pts = self.text_pts_ahead(tracks, &samples);
         for (track_id, sample) in samples {
             if self.seek.app_seek_pending() {
                 return Ok(());
             }
+            self.send_text_gaps(tracks, framerates_q16, &text_pts, out)
+                .await?;
+            for (port, ahead) in &mut text_pts {
+                if self.port_track_ids[*port] == Some(track_id) {
+                    ahead.pop_front();
+                }
+            }
             self.admit_and_emit(tracks, framerates_q16, track_id, sample, out)
                 .await?;
         }
+        self.send_text_gaps(tracks, framerates_q16, &text_pts, out)
+            .await
+    }
+
+    async fn send_text_gaps(
+        &mut self,
+        tracks: &[TrackHeader],
+        framerates_q16: &[Option<u32>],
+        text_pts: &[(usize, VecDeque<u64>)],
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        for (port, ahead) in text_pts {
+            if let Some(&until_ns) = ahead.front() {
+                self.send_text_gap(tracks, framerates_q16, *port, until_ns, out)
+                    .await?;
+            }
+        }
         Ok(())
+    }
+
+    // for each text port the pts of its cues in `samples`, then the time up to which later samples can add none
+    fn text_pts_ahead(
+        &self,
+        tracks: &[TrackHeader],
+        samples: &[(u32, Sample)],
+    ) -> Vec<(usize, VecDeque<u64>)> {
+        let ends_ns: Vec<(u32, u64)> = tracks
+            .iter()
+            .filter_map(|track| {
+                let (_, last) = samples.iter().rfind(|(id, _)| *id == track.track_id)?;
+                let end_ns = last.dts_ns.saturating_add(last.duration_ns);
+                Some((track.track_id, end_ns))
+            })
+            .collect();
+        (0..self.ports.len())
+            .filter_map(|port| {
+                let text_id = self.port_text_track(tracks, port)?;
+                let text_end_ns = ends_ns
+                    .iter()
+                    .find(|(id, _)| *id == text_id)
+                    .map(|&(_, end_ns)| end_ns);
+                let other_ends_ns = ends_ns
+                    .iter()
+                    .filter(|(id, _)| *id != text_id)
+                    .map(|&(_, end_ns)| end_ns);
+                // muxers that write a fragment for each track can write this fragment's text next
+                let others_ns = if ends_ns.len() > 1 {
+                    other_ends_ns.min()
+                } else {
+                    samples
+                        .first()
+                        .filter(|(id, _)| *id != text_id)
+                        .map(|(_, first)| first.dts_ns)
+                };
+                let pts = samples
+                    .iter()
+                    .filter(|(id, _)| *id == text_id)
+                    .map(|(_, cue)| cue.pts_ns)
+                    .chain(text_end_ns.max(others_ns))
+                    .collect();
+                Some((port, pts))
+            })
+            .collect()
     }
 
     async fn admit_and_emit(
@@ -1568,6 +1672,7 @@ impl Mp4DemuxN {
         input: ByteInput,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
+        self.send_stored_text_gaps(stream, tracks, out).await?;
         while let Some(&(track, position)) = stream.order.get(stream.next) {
             // the seek is taken at the next packet, and the samples after it come from where it lands
             if self.seek.app_seek_pending() && !self.seek.is_seeking() {
@@ -1603,11 +1708,13 @@ impl Mp4DemuxN {
             };
             stream.ended[track] = !complete;
             stream.next += 1;
+            stream.next_pts_ns[track] = None;
             let Some(sample) = sample else {
                 continue;
             };
             let samples = self.tile_sets.join(alloc::vec![(track_id, sample)])?;
             self.emit_stored(stream, tracks, samples, out).await?;
+            self.send_stored_text_gaps(stream, tracks, out).await?;
         }
         if input == ByteInput::Ended && stream.next == stream.order.len() {
             let samples = self.tile_sets.finish()?;
@@ -1619,6 +1726,60 @@ impl Mp4DemuxN {
             .min(self.buf.len() as u64) as usize;
         self.buf.drain(..unneeded);
         self.drained = self.drained.saturating_add(unneeded as u64);
+        Ok(())
+    }
+
+    async fn send_stored_text_gaps(
+        &mut self,
+        stream: &mut ProgressiveStream,
+        tracks: &[TrackHeader],
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        for port in 0..self.ports.len() {
+            let Some(track_id) = self.port_text_track(tracks, port) else {
+                continue;
+            };
+            let Some(until_ns) = stream.next_pts_ns(tracks, track_id) else {
+                continue;
+            };
+            self.send_text_gap(tracks, &stream.framerates_q16, port, until_ns, out)
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn port_text_track(&self, tracks: &[TrackHeader], port: usize) -> Option<u32> {
+        tracks
+            .iter()
+            .find(|track| Some(track.track_id) == self.port_track_ids[port])
+            .filter(|track| matches!(track.kind, TrackKind::Text { .. }))
+            .map(|track| track.track_id)
+    }
+
+    async fn send_text_gap(
+        &mut self,
+        tracks: &[TrackHeader],
+        framerates_q16: &[Option<u32>],
+        port: usize,
+        until_ns: u64,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        let silent = self
+            .silent_text
+            .silent_until(port, until_ns, &mut self.seek);
+        let Some((kept, gap)) = silent else {
+            return Ok(());
+        };
+        let track_id = self.port_track_ids[port].expect("a text port's track is known");
+        for sample in kept {
+            self.emit_sample(tracks, framerates_q16, port, track_id, sample, out)
+                .await?;
+        }
+        self.port_edit[port] = track_by_id(tracks, track_id).presentation_segment();
+        if self.port_segment(port) != self.segment_sent[port] {
+            self.send_port_segment(port, out).await?;
+        }
+        out.push_to(port, gap).await?;
         Ok(())
     }
 
@@ -1667,6 +1828,7 @@ impl Mp4DemuxN {
             }
         }
 
+        self.silent_text.note_unit(port, sample.pts_ns);
         let mut data = sample.annexb;
         // An Opus, Vorbis, ALAC, FLAC, MPEG-H raw, raw AAC or tagged track's config goes downstream as
         // frames of its own ahead of the samples, so they are built here and pushed below.
@@ -1982,6 +2144,7 @@ impl MultiOutputElement for Mp4DemuxN {
                     if !forward {
                         return Ok(());
                     }
+                    self.silent_text.restart();
                     // the decoders restart at the flush, so they need the codec config again
                     self.need_config.fill(true);
                     for port in 0..self.ports.len() {

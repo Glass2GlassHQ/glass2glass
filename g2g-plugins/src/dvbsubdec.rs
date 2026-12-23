@@ -320,6 +320,17 @@ impl AsyncElement for DvbSubDec {
                         self.clear(deadline, out).await?;
                     }
                 }
+                PipelinePacket::Gap {
+                    pts_ns,
+                    duration_ns,
+                } => {
+                    self.expire(pts_ns.saturating_add(duration_ns), out).await?;
+                    out.push(PipelinePacket::Gap {
+                        pts_ns,
+                        duration_ns,
+                    })
+                    .await?;
+                }
                 // The runner feeds back our own solved output caps; accept them
                 // and re-announce only what we have not already sent.
                 PipelinePacket::CapsChanged(caps) => {
@@ -621,6 +632,23 @@ mod tests {
         assert_eq!(frames[2].timing.pts_ns, 3_000_000_000);
         assert_eq!(opaque_count(&frames[2]), 0);
         assert_eq!(frames[3].timing.pts_ns, 6_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn a_gap_past_the_timeout_clears_the_page_first() {
+        let mut dec = DvbSubDec::new();
+        dec.configure_pipeline(&DvbSubDec::input_caps()).unwrap();
+        let gap = PipelinePacket::Gap {
+            pts_ns: 1_000_000_000,
+            duration_ns: 5_000_000_000,
+        };
+        let page = frame(&display_set(1, Some((0, 0, 32, 4)), 2), 1_000_000_000);
+        let out = run(&mut dec, vec![page, gap]).await;
+        assert!(matches!(out.last(), Some(PipelinePacket::Gap { .. })));
+        let frames = frames(out);
+        assert_eq!(frames.len(), 3, "prime, page, timeout clear");
+        assert_eq!(frames[2].timing.pts_ns, 3_000_000_000);
+        assert_eq!(opaque_count(&frames[2]), 0);
     }
 
     #[tokio::test]

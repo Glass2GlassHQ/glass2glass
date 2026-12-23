@@ -440,6 +440,11 @@ impl TeletextDecoder {
         self.close(end_ns)
     }
 
+    // when the page on screen went up, `None` while the screen is blank
+    pub(crate) fn shown_since(&self) -> Option<u64> {
+        self.open_pts.filter(|_| !self.render().is_empty())
+    }
+
     /// Drop the page being received, for a seek: the rows behind the last header
     /// belong to the stream position being left.
     pub fn reset(&mut self) {

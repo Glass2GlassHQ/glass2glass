@@ -234,6 +234,26 @@ each cue lands just before the first video frame it covers, and because `SubPars
 streams, the merge buffers video only up to the next cue rather than to the
 subtitle stream's end.
 
+Two cues can be minutes apart, so a demuxer sends a `Gap` on a text or subpicture port
+for the time it has no cue for (`SilentTextPorts`), and the merge lets the pictures
+before its end go:
+
+- `matroskademux` covers up to 0.5 s behind the latest sound or picture, as gst does. A
+  cue stored later than that is drawn from its arrival on.
+- `tsdemux` covers up to 0.8 s behind the program clock, gst's margin. A subtitle PES
+  goes out once its length is in, since the next one can be minutes away.
+- `qtdemux` covers up to the next cue in the sample table. In a fragmented file it covers
+  up to the next cue in the fragment, or the fragment's end. A fragment with one track
+  covers up to its start, since the text of the same time can follow in a fragment of
+  its own.
+
+After a seek, a cue that started before the target goes out ahead of the first `Gap`
+that reaches the target. `teletextdec` sends a page once it is erased, so while a page is
+on screen it cuts the `Gap` at the time the page went up, and the pictures wait for the
+page to end. `dvbsubdec` clears a page whose time-out a `Gap` passes. A subtitle file read
+through `subparse` needs no `Gap`: its cues are all read ahead of the video
+(`m3044_silent_text_track`).
+
 Cue placement, the `CueSettings` `position`, `line` and `align`, cannot ride the
 plain `Utf8` payload, so it travels as a `TextCueMeta` frame-meta under the
 `metadata` feature that `SubParse` attaches and `TextOverlayN` reads, recovering

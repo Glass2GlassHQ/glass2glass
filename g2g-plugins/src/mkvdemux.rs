@@ -60,6 +60,7 @@ use crate::aacparse::{adts_from_asc, is_raw_aac_config};
 use crate::demuxseek::{DemuxSeek, SharedSegment};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
 use crate::pcmclip::{presentation_after, within_presentation};
+use crate::silenttext::SilentTextPorts;
 use crate::typefind::{container_video_caps, framerate_within_placeholder, with_picture_size};
 use crate::uncompressedvideo::{
     raw_video_caps, raw_video_formats, raw_video_frame_bytes, raw_video_placeholder_caps,
@@ -1768,6 +1769,7 @@ pub struct MkvDemuxN {
     segment: SharedSegment,
     seek: DemuxSeek<crate::matroska::MkvFrame>,
     prefetch: CuePrefetch,
+    silent_text: SilentTextPorts,
 }
 
 impl MkvDemuxN {
@@ -1783,7 +1785,9 @@ impl MkvDemuxN {
         let port_tracks = alloc::vec![None; ports.len()];
         let port_caps = alloc::vec![None; ports.len()];
         let segment = SharedSegment::new(ports.len());
+        let silent_text = SilentTextPorts::new(ports.len());
         Self {
+            silent_text,
             demux: MatroskaDemuxer::new(),
             ports,
             port_tracks,
@@ -1889,18 +1893,53 @@ impl MkvDemuxN {
     }
 
     async fn route_frames(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
+        // gst's matroskademux counts on a cue being stored less than this behind the other tracks
+        const TEXT_LAG_NS: u64 = 500_000_000;
         for f in self.demux.take_frames() {
             self.seek.note_track_unit(f.track, f.pts_ns);
-            let Some(port) = self.port_for_track(f.codec, f.track) else {
-                continue; // a track no selected port carries
-            };
-            let admitted = self.seek.admit(port, f.pts_ns, f.keyframe, f);
-            if let Some(seek_segment) = admitted.segment {
-                self.segment.restart_at(seek_segment);
+            let pts_ns = f.pts_ns;
+            let is_text = codec_to_stream(f.codec).is_some_and(is_subtitle);
+            // no port may carry its track
+            if let Some(port) = self.port_for_track(f.codec, f.track) {
+                let admitted = self.seek.admit(port, f.pts_ns, f.keyframe, f);
+                if let Some(seek_segment) = admitted.segment {
+                    self.segment.restart_at(seek_segment);
+                }
+                for f in admitted {
+                    self.emit_frame(port, f, out).await?;
+                }
             }
-            for f in admitted {
+            if !is_text {
+                self.send_text_gaps(pts_ns.saturating_sub(TEXT_LAG_NS), out)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_text_gaps(
+        &mut self,
+        until_ns: u64,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        for port in 0..self.ports.len() {
+            if !is_subtitle(self.ports[port]) {
+                continue;
+            }
+            let silent = self
+                .silent_text
+                .silent_until(port, until_ns, &mut self.seek);
+            let Some((kept, gap)) = silent else {
+                continue;
+            };
+            for f in kept {
                 self.emit_frame(port, f, out).await?;
             }
+            let start_ns = self.seek.stream_start_ns().unwrap_or(until_ns);
+            self.segment
+                .send_before_unit(port, start_ns, None, 0, out)
+                .await?;
+            out.push_to(port, gap).await?;
         }
         Ok(())
     }
@@ -1911,6 +1950,7 @@ impl MkvDemuxN {
         f: crate::matroska::MkvFrame,
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
+        self.silent_text.note_unit(port, f.pts_ns);
         let priming_ns = self
             .demux
             .tracks()
@@ -2096,6 +2136,7 @@ impl MultiOutputElement for MkvDemuxN {
                     if !forward {
                         return Ok(());
                     }
+                    self.silent_text.restart();
                     for port in 0..self.ports.len() {
                         // The decoder is reset by the flush, so it needs the
                         // track's config again before the resumed audio.

@@ -643,7 +643,12 @@ struct PendingPes {
     data: Vec<u8>,
     // muxers can stretch a PES header past the first TS packet with a long adaptation field
     header_read: bool,
+    // of a subtitle PES, by its length field
+    missing_bytes: Option<usize>,
 }
+
+// up to the end of the PES_packet_length field, which counts the bytes after it
+const PES_LENGTH_END: usize = 6;
 
 pub(crate) const CONTINUITY_COUNTER_MODULUS: u8 = 16;
 const DISCONTINUITY_INDICATOR: u8 = 0x80;
@@ -957,6 +962,15 @@ impl TsDemuxer {
             .iter()
             .find(|s| s.pid == pid)
             .and_then(|s| s.teletext)
+    }
+
+    // the latest PCR, on the timeline the unit stamps are extended to
+    pub(crate) fn clock_90khz(&self) -> Option<u64> {
+        let pcr = self.latest_pcr_90khz?;
+        Some(
+            self.latest_extended_timestamp
+                .map_or(pcr, |reference| extend_timestamp(pcr, reference)),
+        )
     }
 
     /// The PID of the first video elementary stream (H.264 or H.265), if any.
@@ -1671,6 +1685,7 @@ impl TsDemuxer {
                 .streams()
                 .iter()
                 .any(|stream| stream.pid == pid && stream.sample_aes);
+            let missing_bytes = self.missing_subtitle_bytes(pid, payload);
             self.pending.push(PendingPes {
                 pid,
                 stream_type,
@@ -1679,8 +1694,10 @@ impl TsDemuxer {
                 sample_aes_at: sample_aes.then_some(input_offset),
                 data: payload.to_vec(),
                 header_read: false,
+                missing_bytes,
             });
             self.read_complete_pes_header(self.pending.len() - 1);
+            self.finish_whole_subtitle(self.pending.len() - 1);
         } else if let Some(idx) = self.pending.iter().position(|p| p.pid == pid) {
             // Continuation of the current PES. Drop a PES that overruns the cap
             // rather than growing the buffer on an endless continuation run; the
@@ -1690,7 +1707,33 @@ impl TsDemuxer {
             } else {
                 self.pending[idx].data.extend_from_slice(payload);
                 self.read_complete_pes_header(idx);
+                if let Some(missing) = &mut self.pending[idx].missing_bytes {
+                    *missing = missing.saturating_sub(payload.len());
+                }
+                self.finish_whole_subtitle(idx);
             }
+        }
+    }
+
+    // the next subtitle can be minutes away, so one with a PES length does not wait for it
+    fn missing_subtitle_bytes(&self, pid: u16, first_payload: &[u8]) -> Option<usize> {
+        if self.subtitling(pid).is_none() && self.teletext(pid).is_none() {
+            return None;
+        }
+        let length_field = first_payload.get(4..PES_LENGTH_END)?;
+        match u16::from_be_bytes([length_field[0], length_field[1]]) {
+            0 => None,
+            length => {
+                Some((PES_LENGTH_END + usize::from(length)).saturating_sub(first_payload.len()))
+            }
+        }
+    }
+
+    fn finish_whole_subtitle(&mut self, index: usize) {
+        if self.pending[index].missing_bytes == Some(0) {
+            self.read_pes_header(index);
+            let whole = self.pending.swap_remove(index);
+            Self::finish(&mut self.completed, whole);
         }
     }
 

@@ -212,6 +212,24 @@ impl AsyncElement for TeletextDec {
                     self.dec.reset();
                     out.push(PipelinePacket::Flush).await?;
                 }
+                // a page goes out as a cue once it is erased, so the text pad is not silent past its start
+                PipelinePacket::Gap {
+                    pts_ns,
+                    duration_ns,
+                } => {
+                    let end_ns = pts_ns.saturating_add(duration_ns);
+                    let end_ns = self
+                        .dec
+                        .shown_since()
+                        .map_or(end_ns, |shown_ns| end_ns.min(shown_ns));
+                    if end_ns > pts_ns {
+                        out.push(PipelinePacket::Gap {
+                            pts_ns,
+                            duration_ns: end_ns - pts_ns,
+                        })
+                        .await?;
+                    }
+                }
                 // The runner feeds back our own solved output caps; accept them
                 // and announce ours if the first cue has not already.
                 PipelinePacket::CapsChanged(_) => self.announce(out).await?,

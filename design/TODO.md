@@ -266,8 +266,10 @@ libraries installed.
   inside an `mdat`, which needs new segment files with one whole fragment each.
 - `mp4mux key-server-aws-credentials`: profiles with `role_arn`, `sso_session` or
   `credential_process`, and the container credentials of ECS and EKS.
-- `TextOverlayN` holds decoded pictures until the next subtitle arrives, without a
-  limit: the demuxers and `SubParse` need to send a `Gap` while a text track is silent.
+- `qtdemux`: after a seek, give each port's `Segment` the target on its own track's edit
+  list. Every port gets the same media time, so subtitles are off by the video's edit start.
+- `teletextdec`: send a page when it goes up, as `ccextract open-ended=true` does, so an
+  overlay does not hold the pictures until the page is erased.
 - The ST 2110-40 caption source sends a caption once it is erased: send it when it
   appears, as `ccextract open-ended=true` does.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
