@@ -2818,6 +2818,7 @@ fn plan_arms<'a>(
         run_end,
     } = inputs;
     let mut planned = Vec::with_capacity(topo.len());
+    let paused_sources = alloc::sync::Arc::new(PausedSources::default());
     for &node in topo {
         if let Some(progress) = progress {
             match vg.element_mut(node) {
@@ -2872,7 +2873,10 @@ fn plan_arms<'a>(
                     muxer,
                     parts: MuxerArmParts {
                         pad_rxs: pads.into_iter().zip(in_rxs).collect(),
-                        readable_inputs: ReadableInputs::new(inputs_by_source(vg, node)),
+                        readable_inputs: ReadableInputs::new(
+                            &paused_sources,
+                            source_groups(vg, node),
+                        ),
                         input_qos,
                         out_tx: out_txs.pop().expect("muxer output edge"),
                         input_count,
@@ -2998,7 +3002,10 @@ fn plan_arms<'a>(
                     session,
                     io: FaninSinkArmIo {
                         pad_rxs,
-                        readable_inputs: ReadableInputs::new(inputs_by_source(vg, node)),
+                        readable_inputs: ReadableInputs::new(
+                            &paused_sources,
+                            source_groups(vg, node),
+                        ),
                         reverse,
                         probe: probes[index].clone(),
                     },
@@ -6282,75 +6289,160 @@ async fn admit_runtime_pad<E: MultiInputElement>(
     Ok(true)
 }
 
-// for each input of `node` the first input fed by the same source, itself when it shares none
-fn inputs_by_source<N>(vg: &ValidatedGraph<N>, node: NodeId) -> Vec<usize> {
-    let upstream_nodes: Vec<Vec<NodeId>> = vg
-        .in_edges(node)
-        .iter()
-        .map(|&edge| {
-            let mut reached = alloc::vec![vg.edge(edge).src.node];
-            let mut next = 0;
-            while let Some(&upstream) = reached.get(next) {
-                next += 1;
-                for &edge in vg.in_edges(upstream) {
-                    let source = vg.edge(edge).src.node;
-                    if !reached.contains(&source) {
-                        reached.push(source);
-                    }
-                }
-            }
-            reached
-        })
-        .collect();
-    let mut groups: Vec<usize> = (0..upstream_nodes.len()).collect();
-    for later in 1..groups.len() {
-        for earlier in 0..later {
-            let shares_a_source = upstream_nodes[later]
-                .iter()
-                .any(|upstream| upstream_nodes[earlier].contains(upstream));
-            if shares_a_source {
-                let (joined, group) = (groups[later], groups[earlier]);
-                for slot in groups.iter_mut().filter(|slot| **slot == joined) {
-                    *slot = group;
+// the inputs of `node` that share a source
+fn source_groups<N>(vg: &ValidatedGraph<N>, node: NodeId) -> Vec<SourceGroup> {
+    let mut groups: Vec<SourceGroup> = Vec::new();
+    for (slot, &edge) in vg.in_edges(node).iter().enumerate() {
+        let mut upstream = alloc::vec![vg.edge(edge).src.node];
+        let mut next = 0;
+        while let Some(&reached) = upstream.get(next) {
+            next += 1;
+            for &edge in vg.in_edges(reached) {
+                let source = vg.edge(edge).src.node;
+                if !upstream.contains(&source) {
+                    upstream.push(source);
                 }
             }
         }
+        let mut joined = SourceGroup {
+            slots: alloc::vec![slot],
+            upstream,
+            is_paused: false,
+            is_awaited: false,
+        };
+        groups.retain_mut(|group| {
+            let shares_a_source = group.contains_any(&joined.upstream);
+            if shares_a_source {
+                joined.slots.append(&mut group.slots);
+                joined.upstream.append(&mut group.upstream);
+            }
+            !shares_a_source
+        });
+        groups.push(joined);
     }
     groups
+}
+
+/// The inputs of one fan-in that a common source feeds. They are paused together, since a
+/// source that waits on one of its branches sends nothing on the others.
+#[derive(Debug)]
+struct SourceGroup {
+    slots: Vec<usize>,
+    upstream: Vec<NodeId>,
+    is_paused: bool,
+    // the element reads one of its inputs on
+    is_awaited: bool,
+}
+
+impl SourceGroup {
+    fn contains_any(&self, nodes: &[NodeId]) -> bool {
+        self.upstream.iter().any(|node| nodes.contains(node))
+    }
+}
+
+/// The source groups of every fan-in of a graph. A paused source can be the one another
+/// fan-in waits for, so a pause that closes a circle of such waits is not made.
+#[derive(Debug, Default)]
+struct PausedSources {
+    by_fan_in: spin::Mutex<Vec<Vec<SourceGroup>>>,
+}
+
+// whether a source of `paused` has to send before the groups `fan_in` waits for go on
+fn waits_for_itself(by_fan_in: &[Vec<SourceGroup>], fan_in: usize, paused: usize) -> bool {
+    let awaited_by = |fan_in: usize| {
+        let groups = by_fan_in[fan_in].iter().filter(|group| group.is_awaited);
+        groups.flat_map(|group| group.upstream.iter().copied())
+    };
+    let mut reached: Vec<NodeId> = awaited_by(fan_in).collect();
+    let mut followed = alloc::vec![false; by_fan_in.len()];
+    followed[fan_in] = true;
+    while let Some(next) = (0..by_fan_in.len()).find(|&other| {
+        let mut paused = by_fan_in[other].iter().filter(|group| group.is_paused);
+        !followed[other] && paused.any(|group| group.contains_any(&reached))
+    }) {
+        followed[next] = true;
+        reached.extend(awaited_by(next));
+    }
+    by_fan_in[fan_in][paused].contains_any(&reached)
 }
 
 /// Which inputs a fan-in arm reads from, by slot.
 #[derive(Debug)]
 pub(crate) struct ReadableInputs {
-    source_groups: Vec<usize>,
+    paused_sources: alloc::sync::Arc<PausedSources>,
+    fan_in: usize,
+    grouped_slots: usize,
+    has_paused: bool,
+    allowed: Vec<bool>,
     readable: Vec<bool>,
 }
 
 impl ReadableInputs {
-    fn new(source_groups: Vec<usize>) -> Self {
+    fn new(paused_sources: &alloc::sync::Arc<PausedSources>, groups: Vec<SourceGroup>) -> Self {
+        let grouped_slots = groups.iter().map(|group| group.slots.len()).sum();
+        let mut by_fan_in = paused_sources.by_fan_in.lock();
+        by_fan_in.push(groups);
         Self {
-            source_groups,
+            paused_sources: paused_sources.clone(),
+            fan_in: by_fan_in.len() - 1,
+            grouped_slots,
+            has_paused: false,
+            allowed: Vec::new(),
             readable: Vec::new(),
         }
     }
 
-    /// The open inputs whose source group has an input `may_read` allows, or
-    /// every open input when none is allowed and no tick can change that.
+    /// The open inputs `may_read` allows and those that share a source with one of them, or
+    /// every open input when none is allowed and no tick can change that. A source that another
+    /// fan-in needs before this one can go on is read too.
     fn select(&mut self, open: &[bool], ticks: bool, may_read: impl Fn(usize) -> bool) -> &[bool] {
-        // an input attached mid-run has a source of its own
-        self.source_groups
-            .extend(self.source_groups.len()..open.len());
+        self.allowed.clear();
+        self.allowed
+            .extend((0..open.len()).map(|slot| open[slot] && may_read(slot)));
+        let all_paused = !self.allowed.contains(&true);
         self.readable.clear();
-        self.readable.resize(open.len(), false);
-        for allowed in (0..open.len()).filter(|&slot| open[slot] && may_read(slot)) {
-            for slot in (0..open.len()).filter(|&slot| open[slot]) {
-                self.readable[slot] |= self.source_groups[slot] == self.source_groups[allowed];
+        self.readable.extend_from_slice(open);
+        if self.allowed == open || (all_paused && !ticks) {
+            self.resume();
+            return &self.readable;
+        }
+        let mut by_fan_in = self.paused_sources.by_fan_in.lock();
+        for group in &mut by_fan_in[self.fan_in] {
+            group.is_paused = false;
+            group.is_awaited = group.slots.iter().any(|&slot| self.allowed[slot]);
+        }
+        self.has_paused = true;
+        for index in 0..by_fan_in[self.fan_in].len() {
+            let group = &by_fan_in[self.fan_in][index];
+            let has_ended = !group.slots.iter().any(|&slot| open[slot]);
+            if has_ended || group.is_awaited || waits_for_itself(&by_fan_in, self.fan_in, index) {
+                continue;
+            }
+            let group = &mut by_fan_in[self.fan_in][index];
+            group.is_paused = true;
+            for &slot in &group.slots {
+                self.readable[slot] = false;
             }
         }
-        if !ticks && !self.readable.contains(&true) {
-            self.readable.copy_from_slice(open);
-        }
+        // an input attached mid-run has a source of its own
+        self.readable[self.grouped_slots..].copy_from_slice(&self.allowed[self.grouped_slots..]);
         &self.readable
+    }
+
+    fn resume(&mut self) {
+        if !core::mem::take(&mut self.has_paused) {
+            return;
+        }
+        let mut by_fan_in = self.paused_sources.by_fan_in.lock();
+        for group in &mut by_fan_in[self.fan_in] {
+            group.is_paused = false;
+        }
+    }
+}
+
+impl Drop for ReadableInputs {
+    fn drop(&mut self) {
+        self.resume();
     }
 }
 

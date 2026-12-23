@@ -1088,7 +1088,9 @@ pub trait MultiInputElement: ElementBound {
     ///
     /// Inputs fed by one source are paused only when the answer is `false` for
     /// all of them, since a source that waits on one of its branches sends
-    /// nothing on the others. If the answer is `false` for every open input, only
+    /// nothing on the others. An input is also read when its source has to send
+    /// before the inputs this element does read can go on, as with two mixers fed by
+    /// the same two files. If the answer is `false` for every open input, only
     /// a [`tick_interval_ns`](Self::tick_interval_ns) tick can change it, so
     /// without a ticking clock the runner reads them all.
     ///

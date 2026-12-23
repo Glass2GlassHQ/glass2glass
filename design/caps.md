@@ -814,14 +814,22 @@ Two branches of one demuxer or tee can be further apart than an element's limit,
 example when a file has one audio track seconds behind the other. Pausing the branch
 that is ahead would block the demuxer, which then never sends what the other branch
 waits for. So the runner groups the inputs of a node by common upstream node
-(`inputs_by_source`) and pauses a group only when the element pauses all of its open
+(`source_groups`) and pauses a group only when the element pauses all of its open
 inputs. Memory then grows by the distance of the branches in the file, and playback
 does not stop. gst-launch 1.28 with a `queue` per branch stops on such a file once the
-tracks are 2 s apart. A risk remains where the graph
+tracks are 2 s apart.
+
+Two fan-ins can also stop each other. Two files with two tracks each are mixed track by track,
+and in each file another track is ahead: the first mixer pauses file A until B sends, the second
+one pauses B until A sends. So the fan-ins of a graph share `PausedSources`, which has the paused
+groups of each and the groups it waits for. A pause that would close such a circle is not made, and
+that input is read on until the circle is gone (`m3235_mixers_share_sources`). A source that is
+ahead in both mixers is paused as before. A risk remains where the graph
 does not show that two sources depend on each other: one application thread that feeds two
 `appsrc`s with `push_blocking`. If it sends one of them more than the limit, the links and
 the 16 feed slots ahead of the other, the call blocks and the other is never fed. Feed them
-from two threads, or keep them within a second of each other (`m3183_appsrc_feeds`).
+from two threads, or keep them within a second of each other (`m3183_appsrc_feeds`). For
+video beside text a second is `MOST_PICTURES_AHEAD` pictures.
 
 `audiomixer`, `interleave` and `audiointerleave` pause an input more than one second ahead
 of the slowest open one (`at_most_a_second_ahead`). An ended input does not count, and one
