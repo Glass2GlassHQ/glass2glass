@@ -14,8 +14,9 @@ use alloc::vec::Vec;
 
 use str0m::media::{Mid, Rid, Simulcast, SimulcastLayer};
 
-use g2g_core::{Caps, Dim, G2gError, ReverseChannel};
+use g2g_core::{Caps, Dim, G2gError, PipelinePacket, ReverseChannel};
 
+use crate::mux::FirstSegmentTimeline;
 use crate::webrtc_codec::{Track, WebRtcVideoCodec};
 
 /// Canonical simulcast rids, lowest to highest resolution. Matches the LiveKit /
@@ -59,6 +60,7 @@ pub(crate) struct SimulcastPads {
     pub(crate) dims: Vec<(u32, u32)>,
     /// Per-input reverse-signal channel (PLI / per-layer bitrate).
     pub(crate) reverse: Vec<ReverseChannel>,
+    timelines: Vec<FirstSegmentTimeline>,
 }
 
 impl SimulcastPads {
@@ -69,6 +71,7 @@ impl SimulcastPads {
             tracks: Vec::new(),
             dims: Vec::new(),
             reverse: Vec::new(),
+            timelines: Vec::new(),
         };
         p.rebuild();
         p
@@ -80,6 +83,7 @@ impl SimulcastPads {
         self.tracks = alloc::vec![None; n];
         self.dims = alloc::vec![(0u32, 0u32); n];
         self.reverse = (0..n).map(|_| ReverseChannel::new()).collect();
+        self.timelines = alloc::vec![FirstSegmentTimeline::default(); n];
     }
 
     pub(crate) fn set_audio(&mut self, on: bool) {
@@ -114,6 +118,12 @@ impl SimulcastPads {
             *d = video_dims(caps);
         }
         Ok(())
+    }
+
+    pub(crate) fn follow_timeline(&mut self, input: usize, packet: &mut PipelinePacket) {
+        if let Some(timeline) = self.timelines.get_mut(input) {
+            timeline.follow(packet);
+        }
     }
 
     /// True once every input pad has been configured.

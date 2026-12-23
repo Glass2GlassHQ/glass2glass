@@ -656,7 +656,7 @@ drives the packetizer over each access unit and pushes one RTP packet per output
 frame, as `Caps::Rtp`. The RTP timestamp is `FrameTiming::pts_ns` on
 the payload's clock, moved by running time onto the timeline of the stream's
 first `Segment` (`FirstSegmentTimeline`, shared with `rtspserversink`,
-`rtspclientsink` and `ristsink`). It goes on over a loop and starts over at a
+`rtspclientsink`, `ristsink` and the WebRTC senders). It goes on over a loop and starts over at a
 flushing seek, as in gst's `rtpbasepayload`. A `Segment` rate other than 1 is not
 applied. `pt`, `ssrc` and `mtu` match gst's `rtpbasepayload`. The
 caps state the payload format, payload type, clock rate and the SDP `fmtp`

@@ -215,6 +215,15 @@ impl FirstSegmentTimeline {
         }
     }
 
+    #[cfg(feature = "webrtc")]
+    pub(crate) fn follow(&mut self, packet: &mut PipelinePacket) {
+        match packet {
+            PipelinePacket::Segment(segment) => self.note_segment(*segment),
+            PipelinePacket::DataFrame(frame) => self.move_to_first_segment(&mut frame.timing),
+            _ => {}
+        }
+    }
+
     pub(crate) fn first_start_ns(&self) -> u64 {
         self.first.start_ns()
     }

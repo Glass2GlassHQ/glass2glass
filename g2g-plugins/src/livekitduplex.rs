@@ -25,6 +25,7 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -59,6 +60,7 @@ use crate::livekit_signal::{
     ICE_TRANSPORT_POLICY_PROP, LIVEKIT_TURN_SERVER_PROP, TURN_PASS_PROP, TURN_USER_PROP,
 };
 use crate::livekitsrc::answer_offer;
+use crate::mux::FirstSegmentTimeline;
 use crate::webrtc_codec::{
     enable_tracks, frame_capture_time, get_video_codec_property, opus_caps,
     set_video_codec_property, sink_caps_alternatives, stamp_capture_time, Track, WebRtcVideoCodec,
@@ -457,6 +459,7 @@ impl MultiDuplexSession for LiveKitDuplex {
             let mut sub_buf = alloc::vec![0u8; UDP_RECV_BYTES];
             let mut received = 0u64;
             let mut stamp = ArrivalStamp::new(self.clock_sync.clone());
+            let mut timelines = BTreeMap::<usize, FirstSegmentTimeline>::new();
             macro_rules! finish {
                 () => {{
                     let _ = send_signal(&mut ws, &SignalRequest::Leave).await;
@@ -582,7 +585,10 @@ impl MultiDuplexSession for LiveKitDuplex {
                         }
                         let _ = published;
                     }
-                    inb = inbound.recv(), if !send_done => {
+                    mut inb = inbound.recv(), if !send_done => {
+                        if let Some((idx, packet)) = &mut inb {
+                            timelines.entry(*idx).or_default().follow(packet);
+                        }
                         match inb {
                             None => {
                                 send_done = true;

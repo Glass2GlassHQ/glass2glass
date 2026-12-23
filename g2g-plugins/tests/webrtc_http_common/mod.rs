@@ -47,6 +47,18 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> (String, String) {
 pub(crate) async fn answer_offer(listener: &TcpListener) -> (Rtc, UdpSocket) {
     let (mut stream, _) = listener.accept().await.unwrap();
     let (_, offer) = read_request(&mut stream).await;
+    let (rtc, socket, answer) = answering_peer(&offer).await;
+    let response = format!(
+        "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\n\
+         Location: /whip/closing\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+        answer.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    (rtc, socket)
+}
+
+// a peer that accepted `offer`, its socket and its answer
+pub(crate) async fn answering_peer(offer: &str) -> (Rtc, UdpSocket, String) {
     let candidate_ip: IpAddr = offer
         .lines()
         .find(|l| l.starts_with("a=candidate:"))
@@ -62,14 +74,8 @@ pub(crate) async fn answer_offer(listener: &TcpListener) -> (Rtc, UdpSocket) {
     rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
     let answer = rtc
         .sdp_api()
-        .accept_offer(SdpOffer::from_sdp_string(&offer).unwrap())
+        .accept_offer(SdpOffer::from_sdp_string(offer).unwrap())
         .unwrap()
         .to_sdp_string();
-    let response = format!(
-        "HTTP/1.1 201 Created\r\nContent-Type: application/sdp\r\n\
-         Location: /whip/closing\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-        answer.len()
-    );
-    stream.write_all(response.as_bytes()).await.unwrap();
-    (rtc, socket)
+    (rtc, socket, answer)
 }

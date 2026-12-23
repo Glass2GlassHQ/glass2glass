@@ -69,6 +69,7 @@ use g2g_core::{
 
 use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
+use crate::mux::FirstSegmentTimeline;
 use crate::reconnect::{
     ReconnectPolicy, ReconnectState, DEFAULT_INITIAL_BACKOFF_MS, DEFAULT_MAX_BACKOFF_MS,
     PUBLISHER_RECONNECT_PROP, RECONNECT_BACKOFF_MAX_PROP, RECONNECT_BACKOFF_PROP,
@@ -127,6 +128,7 @@ pub struct WebRtcSink {
     /// polled every frame; the encoder need not see the same value repeatedly).
     last_bitrate_sent: u64,
     frames_sent: u64,
+    timeline: FirstSegmentTimeline,
 }
 
 // what the first WHIP session and every reconnect are built from
@@ -218,6 +220,7 @@ impl WebRtcSink {
             data_channel: None,
             last_bitrate_sent: 0,
             frames_sent: 0,
+            timeline: FirstSegmentTimeline::default(),
         }
     }
 
@@ -605,13 +608,14 @@ impl AsyncElement for WebRtcSink {
 
     fn process<'a>(
         &'a mut self,
-        packet: PipelinePacket,
+        mut packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
+            self.timeline.follow(&mut packet);
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     let slice = frame

@@ -12,6 +12,32 @@ use g2g_core::{
     AsyncElement, Caps, FrameTiming, G2gError, OutputSink, PipelinePacket, PushOutcome,
 };
 
+// two frames, then the same two again behind the `Segment` of a loop
+#[cfg(feature = "webrtc")]
+pub(crate) fn looped_frames() -> Vec<PipelinePacket> {
+    let frame_at = |pts_ns| {
+        let timing = FrameTiming {
+            pts_ns,
+            ..FrameTiming::default()
+        };
+        PipelinePacket::DataFrame(Frame::from_system_bytes(alloc::vec![1u8], timing, 0))
+    };
+    let segment = g2g_core::Segment {
+        base: 40_000_000,
+        ..g2g_core::Segment::new()
+    };
+    Vec::from([
+        frame_at(0),
+        frame_at(20_000_000),
+        PipelinePacket::Segment(segment),
+        frame_at(0),
+        frame_at(20_000_000),
+    ])
+}
+
+#[cfg(feature = "webrtc")]
+pub(crate) const LOOPED_RUNNING_TIMES_NS: [u64; 4] = [0, 20_000_000, 40_000_000, 60_000_000];
+
 #[cfg(feature = "st2110")]
 pub(crate) fn received_rtp_sequences(socket: &std::net::UdpSocket) -> Vec<u16> {
     const SEQUENCE_END: usize = 4;
