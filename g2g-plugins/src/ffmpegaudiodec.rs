@@ -563,6 +563,19 @@ impl PadTemplates for FfmpegAudioDec {
     }
 }
 
+fn speaker_layout(frame: &FfAudio) -> ChannelLayout {
+    let layout = frame.channel_layout();
+    if layout.0.order != ffmpeg::ffi::AVChannelOrder::AV_CHANNEL_ORDER_NATIVE {
+        return ChannelLayout::UNSPECIFIED;
+    }
+    // libavutil's mask has bits for speakers ChannelLayout has no position for
+    u16::try_from(layout.bits())
+        .map(ChannelLayout::from_mask)
+        .ok()
+        .filter(|known| i32::from(known.channels()) == layout.channels())
+        .unwrap_or(ChannelLayout::UNSPECIFIED)
+}
+
 /// The raw interleaved bytes of a packed audio frame, sliced to exactly
 /// `samples * channels` elements of `T`. `frame.plane::<T>(0)` cannot be used
 /// here: ffmpeg-next sizes a plane as `samples` elements regardless of the
@@ -681,6 +694,6 @@ fn to_s16_interleaved(frame: &FfAudio) -> Result<DecodedPcm, G2gError> {
         format: AudioFormat::PcmS16Le,
         channels: channels as u8,
         sample_rate: frame.rate(),
-        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        channel_layout: speaker_layout(frame),
     })
 }

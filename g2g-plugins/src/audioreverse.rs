@@ -34,14 +34,14 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::{
-    pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint,
+    pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, ChannelLayout,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates,
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 use crate::audioconvert::{frame_bytes, ns_to_samples, pcm_formats, samples_to_ns};
 use crate::fifobuffer::FifoBuffer;
-use crate::pcm_passthrough;
+use crate::pcm_passthrough::{self, declared_layout};
 
 /// One second of audio per reversed buffer.
 const DEFAULT_CHUNK_DURATION_NS: u64 = 1_000_000_000;
@@ -71,6 +71,7 @@ fn reverse_frames(bytes: &mut [u8], bytes_per_frame: usize) {
 pub struct AudioReverse {
     chunk_duration_ns: u64,
     input: Option<(AudioFormat, u8, u32)>,
+    channel_layout: ChannelLayout,
     configured: bool,
     last_caps: Option<Caps>,
 
@@ -97,6 +98,7 @@ impl AudioReverse {
         Self {
             chunk_duration_ns: DEFAULT_CHUNK_DURATION_NS,
             input: None,
+            channel_layout: ChannelLayout::UNSPECIFIED,
             configured: false,
             last_caps: None,
             chunk_frames: 0,
@@ -153,6 +155,7 @@ impl AudioReverse {
             self.input = Some(input);
             self.reset_stream();
         }
+        self.channel_layout = declared_layout(caps)?;
         self.update_chunk_frames();
         self.configured = true;
         Ok(())
@@ -178,7 +181,7 @@ impl AudioReverse {
             format,
             channels,
             sample_rate: rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+            channel_layout: self.channel_layout,
         };
         let chunk_bytes = self.chunk_frames as usize * bytes_per_frame;
 

@@ -36,12 +36,13 @@ use g2g_core::memory::SystemSlice;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, AudioShape, Caps, CapsConstraint,
-    CapsTransform, ConfigureOutcome, ElementMetadata, FieldTransform, G2gError, MemoryDomain,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, ANY_SAMPLE_RATE,
+    CapsTransform, ChannelLayout, ConfigureOutcome, ElementMetadata, FieldTransform, G2gError,
+    MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
+    PropValue, PropertySpec, ANY_SAMPLE_RATE,
 };
 
 use crate::audioconvert::{pcm_formats, read_sample, write_sample};
+use crate::pcm_passthrough::declared_layout;
 
 // bytes one interleaved sample of every channel takes
 fn output_frame_bytes(format: AudioFormat, channels: u8) -> Result<usize, G2gError> {
@@ -203,6 +204,7 @@ pub struct AudioResample {
     /// Input format/channels/rate of the configured stream, updated by a
     /// mid-stream `CapsChanged`.
     input: Option<(AudioFormat, u8, u32)>,
+    channel_layout: ChannelLayout,
     /// Output rate resolved from the negotiated output caps, set by
     /// `configure_output`. Used in auto mode; `None` until then so `process`
     /// falls back to the property and runners that don't deliver output caps
@@ -243,6 +245,7 @@ impl AudioResample {
         Self {
             target_rate: 0,
             input: None,
+            channel_layout: ChannelLayout::UNSPECIFIED,
             resolved: None,
             carry: Vec::new(),
             phase: 0.0,
@@ -359,6 +362,7 @@ impl AsyncElement for AudioResample {
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (format, channels, rate) = self.accept_input(absolute_caps)?;
         self.input = Some((format, channels, rate));
+        self.channel_layout = declared_layout(absolute_caps)?;
         self.reset_state();
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -409,7 +413,7 @@ impl AsyncElement for AudioResample {
                         format: in_format,
                         channels: in_channels,
                         sample_rate: out_rate,
-                        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+                        channel_layout: self.channel_layout,
                     };
                     if self.last_caps.as_ref() != Some(&new_caps) {
                         out.push(PipelinePacket::CapsChanged(new_caps.clone()))

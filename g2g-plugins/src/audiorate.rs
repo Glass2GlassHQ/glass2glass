@@ -26,14 +26,14 @@ use alloc::vec::Vec;
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint,
+    pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, ChannelLayout,
     ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, MemoryDomain, OutputSink,
     PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
     ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 use crate::audioconvert::{ns_to_samples, pcm_formats, samples_to_ns, silence_byte};
-use crate::pcm_passthrough;
+use crate::pcm_passthrough::{self, declared_layout};
 
 /// gst `audiorate`'s default `tolerance`, 40 ms in ns.
 const DEFAULT_TOLERANCE_NS: u64 = 40_000_000;
@@ -57,6 +57,7 @@ pub struct AudioRate {
     tolerance_ns: u64,
     skip_to_first: bool,
     input: Option<(AudioFormat, u8, u32)>,
+    channel_layout: ChannelLayout,
     configured: bool,
     last_caps: Option<Caps>,
     /// Timestamp of sample 0 of the contiguous run, and the count of samples
@@ -86,6 +87,7 @@ impl AudioRate {
             tolerance_ns: DEFAULT_TOLERANCE_NS,
             skip_to_first: false,
             input: None,
+            channel_layout: ChannelLayout::UNSPECIFIED,
             configured: false,
             last_caps: None,
             base_pts: None,
@@ -233,6 +235,7 @@ impl AsyncElement for AudioRate {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.input = Some(self.accept_input(absolute_caps)?);
+        self.channel_layout = declared_layout(absolute_caps)?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -265,7 +268,7 @@ impl AsyncElement for AudioRate {
                         format,
                         channels,
                         sample_rate: rate,
-                        channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+                        channel_layout: self.channel_layout,
                     };
                     if self.last_caps.as_ref() != Some(&caps) {
                         out.push(PipelinePacket::CapsChanged(caps.clone())).await?;

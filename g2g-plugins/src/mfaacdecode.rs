@@ -30,8 +30,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
     MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_MT_USER_DATA, MF_VERSION,
+    MF_MT_AUDIO_CHANNEL_MASK, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, MF_VERSION,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
@@ -57,6 +57,7 @@ struct DecoderState {
     transform: IMFTransform,
     out_size: u32,
     provides_samples: bool,
+    channel_layout: ChannelLayout,
 }
 
 #[derive(Debug)]
@@ -203,6 +204,10 @@ impl MfAacDecode {
         decoded: Vec<Vec<u8>>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
+        let channel_layout = self
+            .state
+            .as_ref()
+            .map_or(ChannelLayout::UNSPECIFIED, |state| state.channel_layout);
         for pcm in decoded {
             self.push_held_segments(out).await?;
             let Some(HeldInput::AccessUnit(timing)) = self.held.pop_front() else {
@@ -216,7 +221,7 @@ impl MfAacDecode {
                 format: AudioFormat::PcmS16Le,
                 channels: self.channels,
                 sample_rate: self.sample_rate,
-                channel_layout: ChannelLayout::UNSPECIFIED,
+                channel_layout,
             };
             self.output.push(timing, decoded, out).await?;
         }
@@ -427,6 +432,7 @@ fn init_decoder(channels: u8, sample_rate: u32, asc: &[u8]) -> Result<DecoderSta
 
     let user_data = heaac_user_data(asc);
     let block_align = 2 * channels as u32;
+    let channel_layout;
 
     // SAFETY: media-type configuration on the owning thread.
     unsafe {
@@ -456,6 +462,7 @@ fn init_decoder(channels: u8, sample_rate: u32, asc: &[u8]) -> Result<DecoderSta
             .SetBlob(&MF_MT_USER_DATA, &user_data)
             .map_err(mf_err)?;
         transform.SetInputType(0, &input, 0).map_err(mf_err)?;
+        channel_layout = output_layout(&transform, channels);
 
         let output = MFCreateMediaType().map_err(mf_err)?;
         output
@@ -499,7 +506,31 @@ fn init_decoder(channels: u8, sample_rate: u32, asc: &[u8]) -> Result<DecoderSta
         transform,
         out_size,
         provides_samples,
+        channel_layout,
     })
+}
+
+// media foundation puts the speakers of three and more channels in its own output types
+fn output_layout(transform: &IMFTransform, channels: u8) -> ChannelLayout {
+    let mut index = 0;
+    // SAFETY: media-type queries on the owning thread.
+    while let Ok(output) = unsafe { transform.GetOutputAvailableType(0, index) } {
+        // SAFETY: attribute reads on the type just returned.
+        let (count, mask) = unsafe {
+            (
+                output.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS),
+                output.GetUINT32(&MF_MT_AUDIO_CHANNEL_MASK),
+            )
+        };
+        if let (Ok(count), Ok(mask)) = (count, mask) {
+            let layout = ChannelLayout::from_mask(mask as u16);
+            if count == u32::from(channels) && layout.channels() == channels {
+                return layout;
+            }
+        }
+        index += 1;
+    }
+    ChannelLayout::UNSPECIFIED
 }
 
 /// Build the `MF_MT_USER_DATA` blob the decoder wants: the 12-byte
