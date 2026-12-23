@@ -110,8 +110,8 @@ use crate::mux::{
     ConfigChanges, InputPriming, CODEC_CONFIG,
 };
 use crate::opusparse::{
-    dops_from_opus_head, packet_samples, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
-    OPUS_RATE_HZ,
+    dops_from_opus_head, packet_duration_ns, parse_opus_head, synth_opus_head,
+    OPUS_ENCODER_PRE_SKIP,
 };
 #[cfg(feature = "mp4-cenc")]
 use crate::padprop::split_pad_name;
@@ -1750,6 +1750,29 @@ impl Mp4MuxN {
             .map_or(VIDEO_TIMESCALE, TrackInit::timescale)
     }
 
+    fn queue_frame(&mut self, input: usize, mut frame: Frame, now_ns: Option<u64>) {
+        let timeline = self.priming.timeline(input);
+        if timeline.is_ahead_of_later_segment(&frame.timing) {
+            return;
+        }
+        timeline.move_to_first_segment(&mut frame.timing);
+        timeline.hold_behind_earlier_segments(&mut frame.timing);
+        self.deadline.note_arrival(input, &frame, now_ns);
+        #[cfg(feature = "metadata")]
+        if matches!(
+            self.kinds[input],
+            Some(PadKind::Video { .. } | PadKind::Uncompressed { .. })
+        ) && !self.priming.has_frame(input)
+        {
+            self.clean_apertures[input] = frame.meta.get::<CropMeta>().map(|crop| crop.rectangle);
+        }
+        self.priming
+            .note_frame(input, decode_time_ns(&frame.timing));
+        self.opening_frames[input].note_frame(&frame.timing);
+        self.sample_entry_changes.note_received(input);
+        self.agg.push(input, frame);
+    }
+
     /// Buffer one access unit for its track. In per-AU mode (`fragment-duration`
     /// = 0) it is flushed immediately as its own `moof`+`mdat` fragment; in
     /// batched mode it accumulates into the track's pending fragment, which is
@@ -1795,7 +1818,7 @@ impl Mp4MuxN {
             Some(PadKind::Audio {
                 format: AudioFormat::Opus,
                 ..
-            }) => Some(ticks_to_ns(packet_samples(au).into(), OPUS_RATE_HZ)),
+            }) => Some(packet_duration_ns(au)),
             Some(PadKind::Audio {
                 format: AudioFormat::Flac,
                 ..
@@ -3212,7 +3235,7 @@ impl MultiInputElement for Mp4MuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(mut frame) => {
+                PipelinePacket::DataFrame(frame) => {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         self.capture_init(input, s)?;
@@ -3232,27 +3255,13 @@ impl MultiInputElement for Mp4MuxN {
                             return Ok(());
                         }
                     }
-                    let timeline = self.priming.timeline(input);
-                    if timeline.is_ahead_of_later_segment(&frame.timing) {
-                        return Ok(());
+                    if self.is_opus_pad(input) {
+                        for packet in self.priming.time_opus_packet(input, frame) {
+                            self.queue_frame(input, packet, now_ns);
+                        }
+                    } else {
+                        self.queue_frame(input, frame, now_ns);
                     }
-                    timeline.move_to_first_segment(&mut frame.timing);
-                    timeline.hold_behind_earlier_segments(&mut frame.timing);
-                    self.deadline.note_arrival(input, &frame, now_ns);
-                    #[cfg(feature = "metadata")]
-                    if matches!(
-                        self.kinds[input],
-                        Some(PadKind::Video { .. } | PadKind::Uncompressed { .. })
-                    ) && !self.priming.has_frame(input)
-                    {
-                        self.clean_apertures[input] =
-                            frame.meta.get::<CropMeta>().map(|crop| crop.rectangle);
-                    }
-                    self.priming
-                        .note_frame(input, decode_time_ns(&frame.timing));
-                    self.opening_frames[input].note_frame(&frame.timing);
-                    self.sample_entry_changes.note_received(input);
-                    self.agg.push(input, frame);
                 }
                 PipelinePacket::Eos => {
                     require_header_config_at_end(
@@ -3262,6 +3271,9 @@ impl MultiInputElement for Mp4MuxN {
                         self.agg.queued(input),
                         self.header_config(input),
                     )?;
+                    for packet in self.priming.release_untimed_opus(input) {
+                        self.queue_frame(input, packet, now_ns);
+                    }
                     self.agg.mark_ended(input)
                 }
                 // A demuxer negotiates compressed audio with the `0/0` "unknown

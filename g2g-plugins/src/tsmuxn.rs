@@ -1464,6 +1464,19 @@ impl TsMux {
         out.push(PipelinePacket::SpliceInfo(frame)).await?;
         Ok(())
     }
+
+    fn queue_frame(&mut self, input: usize, mut frame: Frame, now_ns: Option<u64>) {
+        if self
+            .priming
+            .timeline(input)
+            .is_ahead_of_later_segment(&frame.timing)
+        {
+            return;
+        }
+        self.priming.move_to_track_time(input, &mut frame.timing);
+        self.deadline.note_arrival(input, &frame, now_ns);
+        self.composition_delay.push(input, frame);
+    }
 }
 
 pub(crate) fn decode_time_ns(frame: &Frame) -> u64 {
@@ -1710,7 +1723,7 @@ impl MultiInputElement for TsMux {
             let now_ns = wall_clock_ns();
             match packet {
                 // M204: buffer the AU; release the globally earliest below.
-                PipelinePacket::DataFrame(mut frame) => {
+                PipelinePacket::DataFrame(frame) => {
                     // gst's mpegtsmux states a JPEG XS stream's geometry and sampling in its PMT descriptor
                     if let Some(pad) = self.jpeg_xs[input]
                         .as_mut()
@@ -1778,17 +1791,12 @@ impl MultiInputElement for TsMux {
                             OPUS_RATE_HZ,
                             &[],
                         )?;
+                        for packet in self.priming.time_opus_packet(input, frame) {
+                            self.queue_frame(input, packet, now_ns);
+                        }
+                    } else {
+                        self.queue_frame(input, frame, now_ns);
                     }
-                    if self
-                        .priming
-                        .timeline(input)
-                        .is_ahead_of_later_segment(&frame.timing)
-                    {
-                        return Ok(());
-                    }
-                    self.priming.move_to_track_time(input, &mut frame.timing);
-                    self.deadline.note_arrival(input, &frame, now_ns);
-                    self.composition_delay.push(input, frame);
                 }
                 PipelinePacket::SpliceInfo(frame) => {
                     return self.write_splice_info(input, frame, out).await
@@ -1796,6 +1804,9 @@ impl MultiInputElement for TsMux {
                 // M22: a per-input Eos lets the merge release AUs held waiting on
                 // this input, and flush its tail; the runner emits the merged Eos.
                 PipelinePacket::Eos => {
+                    for packet in self.priming.release_untimed_opus(input) {
+                        self.queue_frame(input, packet, now_ns);
+                    }
                     self.composition_delay.mark_ended(input);
                     self.agg.mark_ended(input);
                 }

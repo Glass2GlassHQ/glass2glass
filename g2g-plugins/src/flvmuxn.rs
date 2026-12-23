@@ -602,6 +602,16 @@ impl FlvMuxN {
         push_muxed_overwrite(out, offset, bytes.to_vec(), self.emitted).await
     }
 
+    fn queue_frame(&mut self, input: usize, mut frame: Frame, now_ns: Option<u64>) {
+        self.config_changes.note_received(input);
+        let timeline = self.priming.timeline(input);
+        timeline.move_to_first_segment(&mut frame.timing);
+        timeline.hold_behind_earlier_segments(&mut frame.timing);
+        self.priming.count_from_track_zero(input, &mut frame.timing);
+        self.deadline.note_arrival(input, &frame, now_ns);
+        self.composition_delay.push(input, frame);
+    }
+
     async fn process_at(
         &mut self,
         input: usize,
@@ -610,7 +620,7 @@ impl FlvMuxN {
         now_ns: Option<u64>,
     ) -> Result<(), G2gError> {
         match packet {
-            PipelinePacket::DataFrame(mut frame) => {
+            PipelinePacket::DataFrame(frame) => {
                 if let Some(s) = frame.domain.as_system_slice() {
                     self.capture_init(input, s)?;
                     // a raw AAC stream's config became the sequence header above
@@ -631,13 +641,13 @@ impl FlvMuxN {
                         return Ok(());
                     }
                 }
-                self.config_changes.note_received(input);
-                let timeline = self.priming.timeline(input);
-                timeline.move_to_first_segment(&mut frame.timing);
-                timeline.hold_behind_earlier_segments(&mut frame.timing);
-                self.priming.count_from_track_zero(input, &mut frame.timing);
-                self.deadline.note_arrival(input, &frame, now_ns);
-                self.composition_delay.push(input, frame);
+                if self.kinds[input] == Some(FlvCodec::Opus) {
+                    for packet in self.priming.time_opus_packet(input, frame) {
+                        self.queue_frame(input, packet, now_ns);
+                    }
+                } else {
+                    self.queue_frame(input, frame, now_ns);
+                }
             }
             PipelinePacket::Eos => {
                 require_header_config_at_end(
@@ -647,6 +657,9 @@ impl FlvMuxN {
                     self.agg.queued(input) + self.composition_delay.waiting(input),
                     self.header_config(input),
                 )?;
+                for packet in self.priming.release_untimed_opus(input) {
+                    self.queue_frame(input, packet, now_ns);
+                }
                 self.composition_delay.mark_ended(input);
                 self.agg.mark_ended(input);
             }

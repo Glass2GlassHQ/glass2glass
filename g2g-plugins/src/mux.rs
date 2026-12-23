@@ -39,7 +39,8 @@ use crate::mpeg4videoparse::Mpeg4VideoCodec;
 use crate::mpegvideoparse::MpegVideoCodec;
 use crate::ogg::VORBIS_MAGIC;
 use crate::opusparse::{
-    is_opus_config, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP, OPUS_RATE_HZ,
+    is_opus_config, packet_duration_ns, parse_opus_head, synth_opus_head, OPUS_ENCODER_PRE_SKIP,
+    OPUS_RATE_HZ,
 };
 use crate::startcodeparse::StartCodeCodec;
 use crate::vorbiscomment::empty_vorbis_comment;
@@ -251,8 +252,64 @@ impl FirstSegmentTimeline {
     }
 }
 
+// the times of an Opus stream's packets, the ones ahead of its first timestamp counted back from it as ffmpeg's demuxers do
+#[derive(Debug, Default)]
+struct OpusPacketTimes {
+    untimed: Vec<Frame>,
+    // `None` before the first timestamp
+    next_ns: Option<u64>,
+}
+
+impl OpusPacketTimes {
+    // the packets whose times are known, none while `frame` waits for a timestamp behind it
+    fn take(&mut self, mut frame: Frame, segment_start_ns: u64) -> Vec<Frame> {
+        // a live stream without timestamps has no end that releases its packets
+        const MOST_UNTIMED: usize = 64;
+        let Some(pts_ns) = frame.timing.pts().or(self.next_ns) else {
+            self.untimed.push(frame);
+            if self.untimed.len() < MOST_UNTIMED {
+                return Vec::new();
+            }
+            return self.count_from(segment_start_ns);
+        };
+        frame.timing.pts_ns = pts_ns;
+        self.next_ns = Some(pts_ns.saturating_add(opus_frame_ns(&frame)));
+        let mut placed = vec![frame];
+        let mut start_ns = pts_ns;
+        while let Some(mut earlier) = self.untimed.pop() {
+            // a packet ahead of the time 0 has no timestamp to give it
+            let Some(earlier_ns) = start_ns.checked_sub(opus_frame_ns(&earlier)) else {
+                self.untimed.clear();
+                break;
+            };
+            start_ns = earlier_ns;
+            earlier.timing.pts_ns = earlier_ns;
+            placed.push(earlier);
+        }
+        placed.reverse();
+        placed
+    }
+
+    // the packets of a stream without any timestamp
+    fn count_from(&mut self, start_ns: u64) -> Vec<Frame> {
+        let mut next_ns = start_ns;
+        let mut packets = core::mem::take(&mut self.untimed);
+        for packet in &mut packets {
+            packet.timing.pts_ns = next_ns;
+            next_ns = next_ns.saturating_add(opus_frame_ns(packet));
+        }
+        self.next_ns = Some(next_ns);
+        packets
+    }
+}
+
+fn opus_frame_ns(frame: &Frame) -> u64 {
+    frame.domain.as_system_slice().map_or(0, packet_duration_ns)
+}
+
 #[derive(Debug)]
 pub(crate) struct InputPriming {
+    opus_packets: Vec<OpusPacketTimes>,
     first_media_ns: Vec<Option<u64>>,
     timelines: Vec<FirstSegmentTimeline>,
     #[cfg(feature = "std")]
@@ -264,6 +321,7 @@ pub(crate) struct InputPriming {
 impl InputPriming {
     pub(crate) fn new(inputs: usize) -> Self {
         Self {
+            opus_packets: (0..inputs).map(|_| OpusPacketTimes::default()).collect(),
             first_media_ns: vec![None; inputs],
             timelines: vec![FirstSegmentTimeline::default(); inputs],
             #[cfg(feature = "std")]
@@ -290,6 +348,17 @@ impl InputPriming {
         {
             self.segment_stop_ns[input] = segment.stop;
         }
+    }
+
+    pub(crate) fn time_opus_packet(&mut self, input: usize, frame: Frame) -> Vec<Frame> {
+        let start_ns = self.segment_start_ns(input);
+        self.opus_packets[input].take(frame, start_ns)
+    }
+
+    // at the end of an input
+    pub(crate) fn release_untimed_opus(&mut self, input: usize) -> Vec<Frame> {
+        let start_ns = self.segment_start_ns(input);
+        self.opus_packets[input].count_from(start_ns)
     }
 
     pub(crate) fn note_frame(&mut self, input: usize, media_ns: u64) {

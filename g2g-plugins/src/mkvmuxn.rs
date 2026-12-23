@@ -738,6 +738,29 @@ impl MkvMuxN {
         Ok(())
     }
 
+    fn queue_frame(&mut self, input: usize, mut frame: Frame, now_ns: Option<u64>) {
+        if self
+            .priming
+            .timeline(input)
+            .is_ahead_of_later_segment(&frame.timing)
+        {
+            return;
+        }
+        let timing = &mut frame.timing;
+        let past_stop_ns = self
+            .priming
+            .end_clip_ns(input, timing.pts_ns, timing.duration_ns);
+        // a frame running past the segment stop or carrying an end discard is written short, which the muxer turns into DiscardPadding
+        timing.duration_ns = timing
+            .duration_ns
+            .saturating_sub(past_stop_ns.max(u64::from(timing.end_discard_ns)));
+        // Matroska blocks have no decode time
+        timing.dts_ns = FrameTiming::DTS_NONE;
+        self.priming.move_to_track_time(input, timing);
+        self.deadline.note_arrival(input, &frame, now_ns);
+        self.composition_delay.push(input, frame);
+    }
+
     /// The SimpleBlock payload for a track and whether it is a keyframe. H.26x is
     /// AVCC length-prefixed (keyframe from the NAL types); VP8/VP9 frames are
     /// stored verbatim (keyframe from the frame header). AAC strips its ADTS
@@ -1192,7 +1215,7 @@ impl MultiInputElement for MkvMuxN {
         Box::pin(async move {
             let now_ns = wall_clock_ns();
             match packet {
-                PipelinePacket::DataFrame(mut frame) => {
+                PipelinePacket::DataFrame(frame) => {
                     // Capture this track's init from its first AU before queueing.
                     if let Some(s) = frame.domain.as_system_slice() {
                         let tagged_header = self.inits[input].is_none()
@@ -1228,26 +1251,13 @@ impl MultiInputElement for MkvMuxN {
                             return Ok(());
                         }
                     }
-                    if self
-                        .priming
-                        .timeline(input)
-                        .is_ahead_of_later_segment(&frame.timing)
-                    {
-                        return Ok(());
+                    if self.audio_format(input) == Some(AudioFormat::Opus) {
+                        for packet in self.priming.time_opus_packet(input, frame) {
+                            self.queue_frame(input, packet, now_ns);
+                        }
+                    } else {
+                        self.queue_frame(input, frame, now_ns);
                     }
-                    let timing = &mut frame.timing;
-                    let past_stop_ns =
-                        self.priming
-                            .end_clip_ns(input, timing.pts_ns, timing.duration_ns);
-                    // a frame running past the segment stop or carrying an end discard is written short, which the muxer turns into DiscardPadding
-                    timing.duration_ns = timing
-                        .duration_ns
-                        .saturating_sub(past_stop_ns.max(u64::from(timing.end_discard_ns)));
-                    // Matroska blocks have no decode time
-                    timing.dts_ns = FrameTiming::DTS_NONE;
-                    self.priming.move_to_track_time(input, timing);
-                    self.deadline.note_arrival(input, &frame, now_ns);
-                    self.composition_delay.push(input, frame);
                 }
                 PipelinePacket::Eos => {
                     require_header_config_at_end(
@@ -1257,6 +1267,9 @@ impl MultiInputElement for MkvMuxN {
                         self.agg.queued(input) + self.composition_delay.waiting(input),
                         self.header_config(input),
                     )?;
+                    for packet in self.priming.release_untimed_opus(input) {
+                        self.queue_frame(input, packet, now_ns);
+                    }
                     self.composition_delay.mark_ended(input);
                     self.agg.mark_ended(input)
                 }

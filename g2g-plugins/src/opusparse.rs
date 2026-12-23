@@ -34,6 +34,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
     OutputSink, PadTemplate, PadTemplates, PipelinePacket,
@@ -71,6 +72,10 @@ pub(crate) fn packet_samples(pkt: &[u8]) -> u32 {
         _ => pkt.get(1).map(|b| (b & 0x3F) as u32).unwrap_or(1).max(1),
     };
     frame_samples.saturating_mul(frames)
+}
+
+pub(crate) fn packet_duration_ns(pkt: &[u8]) -> u64 {
+    ticks_to_ns(u64::from(packet_samples(pkt)), OPUS_RATE_HZ)
 }
 
 /// Pre-skip written into a synthesized Opus header: libopus' encoder lookahead
