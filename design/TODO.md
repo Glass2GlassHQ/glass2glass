@@ -383,6 +383,7 @@ libraries installed.
 - **V4L2 mem2mem decode and encode**, the hardware codec path on Raspberry Pi
   and most ARM SoCs: stateful decode and encode (gst `v4l2h264dec`,
   `v4l2h264enc`), and stateless H.265 and VP8 decode.
+- **VideoToolbox:** decode H.265 Main10 to P010 in `vtdecode`, which fails on it.
 - `wgpupreprocess gpu-output=true ! ortinfer` with `ort-winml-wgpu` needs a D3D12
   texture, but `decodebin` picks `vulkanvideodec` where `vulkan-video` is also
   built, and `ortinfer` then returns `UnsupportedDomain` (from reading the code).
@@ -404,6 +405,8 @@ libraries installed.
 - Write the caps colorimetry into the colour description the MediaCodec encoders
   emit, so a tagged stream survives a re-encode there too.
 - Tag the raw output of the MediaCodec decoders with the stream's colorimetry.
+- `metalvideosink` converts with the BT.601 limited range matrix whatever the caps
+  colorimetry is. Use `Colorimetry::yuv_conversion`.
 
 ## Pixel aspect ratio
 
