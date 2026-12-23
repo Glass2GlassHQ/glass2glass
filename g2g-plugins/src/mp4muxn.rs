@@ -1789,18 +1789,20 @@ impl Mp4MuxN {
         };
 
         let timescale = self.timescale(input);
-        let default_dur_ns = match self.kinds[input] {
-            // An Opus packet's TOC states its own duration (2.5..60 ms), so read
-            // it rather than assuming the 20 ms default; AAC frames 1024 samples.
+        // each packet of these codecs includes its length
+        let packet_ns = match self.kinds[input] {
             Some(PadKind::Audio {
                 format: AudioFormat::Opus,
                 ..
-            }) => ticks_to_ns(packet_samples(au).into(), OPUS_RATE_HZ),
+            }) => Some(ticks_to_ns(packet_samples(au).into(), OPUS_RATE_HZ)),
             Some(PadKind::Audio {
                 format: AudioFormat::Flac,
                 ..
             }) => parse_frame_header(au)
-                .map_or(0, |header| ticks_to_ns(header.block_size.into(), timescale)),
+                .map(|header| ticks_to_ns(header.block_size.into(), timescale)),
+            _ => None,
+        };
+        let default_dur_ns = match self.kinds[input] {
             Some(PadKind::Audio {
                 format: AudioFormat::Ac4,
                 ..
@@ -1817,17 +1819,21 @@ impl Mp4MuxN {
         };
         // The frame's own duration when upstream timed it (a demuxer knows the
         // container's end-of-stream trim, which no timestamp delta shows), else the
-        // decode-time delta from the previous sample, which a reordered stream's PTS
-        // deltas are not, else the codec's nominal frame length. The last two are
-        // estimates until `measure_last_duration` has the next sample.
-        let dur_ns = match (frame.timing.duration_ns, self.prev_dts_ns[input]) {
-            (d, _) if d > 0 => d,
-            (_, Some(prev)) if dts_ns > prev => dts_ns - prev,
+        // packet's, else the decode-time delta from the previous sample, which a
+        // reordered stream's PTS deltas are not, else the codec's nominal frame
+        // length. The last two are estimates until `measure_last_duration` has the
+        // next sample.
+        let known_ns = Some(frame.timing.duration_ns)
+            .filter(|duration_ns| *duration_ns > 0)
+            .or(packet_ns);
+        let dur_ns = match (known_ns, self.prev_dts_ns[input]) {
+            (Some(known_ns), _) => known_ns,
+            (None, Some(prev)) if dts_ns > prev => dts_ns - prev,
             _ => default_dur_ns,
         };
         let dur_ns = dur_ns.saturating_sub(u64::from(frame.timing.end_discard_ns));
         self.prev_dts_ns[input] = Some(dts_ns);
-        let is_estimate = frame.timing.duration_ns == 0;
+        let is_estimate = known_ns.is_none();
         // text gaps are filled with empty samples, and a chunk leaves before its last duration is known
         let next_dts_replaces_it = if is_estimate {
             self.chunk_duration_ms == 0
@@ -1846,7 +1852,7 @@ impl Mp4MuxN {
         let start_ticks = self.prev_end_ticks[input]
             .filter(|end| end.abs_diff(dts_ticks) <= 1)
             .unwrap_or(dts_ticks);
-        self.prev_end_ticks[input] = (frame.timing.duration_ns > 0).then_some(end_ticks);
+        self.prev_end_ticks[input] = (!is_estimate).then_some(end_ticks);
         let duration = end_ticks.saturating_sub(start_ticks) as u32;
         self.last_durations[input] = next_dts_replaces_it.then_some(LastDuration {
             dts_ns,

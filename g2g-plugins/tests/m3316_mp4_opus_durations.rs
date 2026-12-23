@@ -67,3 +67,9 @@ fn expected(frames_of_packets: &[u8]) -> Vec<i64> {
 async fn the_first_packet_of_a_stream_without_a_known_rate_lasts_as_long_as_it_says() {
     assert_eq!(durations(&[1, 1]).await, expected(&[1, 1]));
 }
+
+#[tokio::test]
+async fn packets_of_different_lengths_keep_their_own() {
+    let packets = [3, 5, 1, 5, 3, 1];
+    assert_eq!(durations(&packets).await, expected(&packets));
+}
