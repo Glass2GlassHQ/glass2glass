@@ -10,6 +10,8 @@ pub(crate) struct HeldPictures {
     pending_pts: VecDeque<BTreeMap<u64, usize>>,
     // the last pts to leave the newest map
     latest_output: Option<u64>,
+    // the latest pts ever in the newest map
+    latest_fed: Option<u64>,
     most_held: usize,
 }
 
@@ -27,6 +29,15 @@ impl HeldPictures {
         }
         let newest = self.pending_pts.back_mut().expect("just filled");
         *newest.entry(pts_ns).or_default() += 1;
+        self.latest_fed = self.latest_fed.max(Some(pts_ns));
+    }
+
+    #[cfg(any(
+        all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "linux", feature = "v4l2")
+    ))]
+    pub(crate) fn has_been_fed_past(&self, pts_ns: u64) -> bool {
+        self.latest_fed.is_some_and(|latest| pts_ns < latest)
     }
 
     pub(crate) fn start_sequence(&mut self) {
@@ -39,6 +50,7 @@ impl HeldPictures {
             self.pending_pts.push_back(BTreeMap::new());
         }
         self.latest_output = None;
+        self.latest_fed = None;
     }
 
     #[cfg(any(

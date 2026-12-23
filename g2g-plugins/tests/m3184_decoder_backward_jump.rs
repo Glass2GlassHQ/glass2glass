@@ -75,16 +75,16 @@ async fn assert_a_jump_back_mixes_no_pictures<D: AsyncElement>(
     assert_eq!(whole.len(), units.len());
     for units_before_jump in 1..=units.len() {
         let before_jump = &units[..units_before_jump];
-        let mut expected = decode(decoder(), codec, &[before_jump]).await;
-        expected.extend(decode(decoder(), codec, &[&units]).await);
+        let first_pass = decode(decoder(), codec, &[before_jump]).await;
         let pictures = decode(decoder(), codec, &[before_jump, &units]).await;
         assert_eq!(
             times(&pictures),
-            times(&expected),
+            [times(&first_pass), times(&whole)].concat(),
             "{codec:?}: {units_before_jump} units before the jump"
         );
+        let (before, replayed) = pictures.split_at(first_pass.len());
         assert!(
-            pictures == expected,
+            before == first_pass && replayed == whole,
             "{codec:?}: a timestamp is on another picture, {units_before_jump} units before the jump"
         );
     }
@@ -122,4 +122,25 @@ async fn d3d12_decoders_keep_the_passes_apart() {
         }
         Err(error) => eprintln!("skipping: no D3D12 H.265 decode device ({error:?})"),
     }
+}
+
+#[cfg(all(target_os = "windows", feature = "d3d12-decode"))]
+#[tokio::test]
+async fn d3d12h265dec_keeps_a_jump_back_to_an_open_gop_apart() {
+    use g2g_plugins::d3d12videodec::{D3D12DecodeSupport, D3D12H265Dec};
+    // a CRA picture, whose picture order count continues the one before it
+    const CRA_UNIT: usize = 10;
+    let _gpu = GPU_LOCK.lock().await;
+    if let Err(error) = &D3D12DecodeSupport::get().h265 {
+        eprintln!("skipping: no D3D12 H.265 decode device ({error:?})");
+        return;
+    }
+    let stream = include_bytes!("fixtures/h265_640x480_opengop.hevc");
+    let units = parsed_access_units(VideoCodec::H265, stream).await;
+    let replayed = &units[CRA_UNIT..];
+    let mut expected = decode(D3D12H265Dec::new(), VideoCodec::H265, &[&units]).await;
+    expected.extend(decode(D3D12H265Dec::new(), VideoCodec::H265, &[replayed]).await);
+    let pictures = decode(D3D12H265Dec::new(), VideoCodec::H265, &[&units, replayed]).await;
+    assert_eq!(times(&pictures), times(&expected));
+    assert!(pictures == expected, "a timestamp is on another picture");
 }

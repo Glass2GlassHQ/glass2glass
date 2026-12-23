@@ -411,11 +411,19 @@ impl<B: HardwareDecoder> HardwareDec<B> {
 
     async fn decode(&mut self, frame: Frame, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let access_unit = frame.domain.require_system_slice(B::LOG_CATEGORY)?;
-        if !self
-            .recovery
-            .admits(|| crate::annexb::au_is_keyframe(B::Codec::CODEC, access_unit))
-        {
+        let is_keyframe = || crate::annexb::au_is_keyframe(B::Codec::CODEC, access_unit);
+        if !self.recovery.admits(is_keyframe) {
             return Ok(());
+        }
+        // H.265 CRA pictures continue the picture order count, which a jump back breaks
+        if self.held_pictures.has_been_fed_past(frame.timing.pts_ns) && is_keyframe() {
+            self.unshown_unit = None;
+            let held = self.reorder.flush();
+            self.emit(held, out).await?;
+            self.decoder
+                .as_mut()
+                .ok_or(G2gError::NotConfigured)?
+                .reset();
         }
         let pictures = match B::Codec::split_pictures(&mut self.parameter_sets, access_unit) {
             Ok(pictures) => pictures,
