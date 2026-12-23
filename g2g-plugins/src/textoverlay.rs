@@ -61,7 +61,7 @@ use g2g_core::{
 
 use crate::access_unit::lowers_start;
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
-use crate::paint::Canvas;
+use crate::paint::{color_property, color_value, Canvas};
 // Only the coverage-blitting paths blend directly now; the bitmap path goes
 // through `Canvas::fill_rect`.
 #[cfg(any(feature = "truetype-overlay", feature = "text-shaping"))]
@@ -2315,13 +2315,7 @@ impl AsyncElement for TextOverlay {
             // 0xAARRGGBB packed color, the gst textoverlay convention. The
             // element stores [R, G, B, A].
             "color" => {
-                let argb = value.as_uint().ok_or(PropError::Type)? as u32;
-                self.text_color = [
-                    (argb >> 16) as u8,
-                    (argb >> 8) as u8,
-                    argb as u8,
-                    (argb >> 24) as u8,
-                ];
+                self.text_color = color_property(&value)?;
                 Ok(())
             }
             "font-size" => {
@@ -2343,12 +2337,7 @@ impl AsyncElement for TextOverlay {
             "font-variations" => Some(PropValue::Str(self.axes_spec.clone().unwrap_or_default())),
             #[cfg(not(feature = "truetype-overlay"))]
             "font-variations" => Some(PropValue::Str(String::new())),
-            "color" => {
-                let [r, g, b, a] = self.text_color;
-                Some(PropValue::Uint(
-                    ((a as u64) << 24) | ((r as u64) << 16) | ((g as u64) << 8) | b as u64,
-                ))
-            }
+            "color" => Some(color_value(self.text_color)),
             "font-size" => Some(PropValue::Uint(self.font_px as u64)),
             _ => None,
         }

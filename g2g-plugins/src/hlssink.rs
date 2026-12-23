@@ -49,6 +49,7 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec, TextFormat,
 };
 
+use crate::capsmismatch::caps_mismatch;
 use crate::cenc::{
     fragment_seig_kid, parse_pssh, parse_sinf, CencDefaults, CencScheme, PLAYREADY_SYSTEM_ID,
     WIDEVINE_SYSTEM_ID,
@@ -66,7 +67,7 @@ use crate::multifilesink::expand;
 use crate::subparse::{write_cue_block, WEBVTT_HEADER};
 use crate::textencoding::{base64_encode, hex_encode};
 use crate::tssegment::{TsSegment, TsSegmenter};
-use g2g_core::log::short_type_name;
+use g2g_core::log::{short_type_name, LogLevel, Target};
 
 /// # Example
 ///
@@ -160,11 +161,8 @@ impl Default for HlsSink {
 }
 
 fn refusal<T>(reason: &str) -> G2gError {
-    g2g_core::g2g_error!(
-        g2g_core::log::Target::category(short_type_name::<T>()),
-        "{reason}"
-    );
-    G2gError::CapsMismatch
+    let target = Target::category(short_type_name::<T>());
+    caps_mismatch(&target, LogLevel::Error, reason)
 }
 
 // the key-uri and fairplay-key-uri placeholder for the hex KID, one URI per key under key rotation
@@ -740,14 +738,14 @@ impl HlsSink {
         };
         if self.fmp4.timelines().len() != 1 {
             g2g_core::g2g_error!(
-                g2g_core::log::Target::category(short_type_name::<Self>()),
+                Target::category(short_type_name::<Self>()),
                 "part-target needs a CMAF track file: set cmaf=true on the mp4mux feeding it"
             );
             return Err(G2gError::CapsMismatch);
         }
         if duration_ns > self.part_target_ms.saturating_mul(1_000_000) {
             g2g_core::g2g_error!(
-                g2g_core::log::Target::category(short_type_name::<Self>()),
+                Target::category(short_type_name::<Self>()),
                 "a {duration_ns} ns chunk is longer than part-target: set mp4mux chunk-duration at or below it"
             );
             return Err(G2gError::CapsMismatch);
@@ -1006,7 +1004,7 @@ impl AsyncElement for HlsSink {
         if self.part_target_ms > 0 {
             if segment_format != SegmentFormat::Fmp4 || !self.single_media_file.is_empty() {
                 g2g_core::g2g_error!(
-                    g2g_core::log::Target::category(short_type_name::<Self>()),
+                    Target::category(short_type_name::<Self>()),
                     "part-target writes CMAF parts, so it takes fMP4 input and no single-media-file"
                 );
                 return Err(G2gError::CapsMismatch);

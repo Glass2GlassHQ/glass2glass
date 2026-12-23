@@ -7,10 +7,11 @@ use core::ops::Range;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use g2g_core::log::Target;
-use g2g_core::{g2g_error, G2gError};
+use g2g_core::log::{LogLevel, Target};
+use g2g_core::G2gError;
 
 use crate::annexb::{h265_nal_type, read_ff_extended, split_annexb, ANNEX_B_START_CODE};
+use crate::capsmismatch::caps_mismatch;
 use crate::h265greytile::{grey_tile_slice, SliceOfPicture};
 use crate::h265parse::{
     read_h265_slice_segment_header, H265SliceParameterSets, H265SliceSegmentHeader, H265TileGrid,
@@ -228,8 +229,7 @@ fn is_picture_hash(nal: &[u8]) -> bool {
 }
 
 fn malformed(reason: &str) -> G2gError {
-    g2g_error!(Target::category(LOG_CATEGORY), "{reason}");
-    G2gError::CapsMismatch
+    caps_mismatch(&Target::category(LOG_CATEGORY), LogLevel::Error, reason)
 }
 
 #[cfg(test)]

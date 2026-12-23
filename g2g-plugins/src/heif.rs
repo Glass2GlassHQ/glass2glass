@@ -9,7 +9,7 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
-use g2g_core::log::Target;
+use g2g_core::log::{LogLevel, Target};
 use g2g_core::meta::Orientation;
 use g2g_core::{
     g2g_error, g2g_warn, AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
@@ -22,6 +22,7 @@ use crate::annexb::{
     parse_hvcc, prepend_param_sets, split_annexb,
 };
 use crate::bereader::{be_u16, be_u24, be_u32, take_be_u16, take_be_u32};
+use crate::capsmismatch::caps_mismatch;
 use crate::fmp4::{
     clap_rectangle, nclx_colorimetry, pasp_pixel_aspect, Sample, TrackHeader, TrackKind,
 };
@@ -803,10 +804,8 @@ fn image_item_file(
 
 // item 1 is the grid, and the hidden items after it are its tiles in raster order
 fn grid_file(input: &ImageInput, grid: TileGrid, tiles: &[Vec<u8>]) -> Result<Vec<u8>, G2gError> {
-    let refused = |reason: &str| {
-        g2g_error!(Target::category("heifmux"), "{reason}");
-        G2gError::CapsMismatch
-    };
+    let refused =
+        |reason: &str| caps_mismatch(&Target::category("heifmux"), LogLevel::Error, reason);
     if tiles.len() != grid.tile_count() as usize {
         return Err(refused(&alloc::format!(
             "the stream ended after {} of {} tiles",

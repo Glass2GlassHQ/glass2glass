@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::log::Target;
+use g2g_core::log::{LogLevel, Target};
 use g2g_core::runtime::{ElementSeekRoute, SeekController};
 use g2g_core::{
     pcm_from_gst_format, pcm_gst_format, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding,
@@ -25,6 +25,7 @@ use g2g_core::{
 };
 
 use crate::avidemux::{audio_caps, pcm_alternatives};
+use crate::capsmismatch::caps_mismatch;
 use crate::demuxseek::{DemuxSeek, TailRead};
 use crate::mkvdemux::{prores_stream_from_str, prores_stream_str};
 use crate::mxf::{
@@ -484,8 +485,7 @@ const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
 const LOG_CATEGORY: &str = "mxfdemux";
 
 fn malformed(reason: &str) -> G2gError {
-    g2g_core::g2g_error!(Target::category(LOG_CATEGORY), "{reason}");
-    G2gError::CapsMismatch
+    caps_mismatch(&Target::category(LOG_CATEGORY), LogLevel::Error, reason)
 }
 
 // the tight picture inside a stored uncompressed one, `None` for compressed essence

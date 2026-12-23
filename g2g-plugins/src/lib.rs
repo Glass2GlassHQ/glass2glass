@@ -415,6 +415,7 @@ pub mod volume;
 pub mod vp8parse;
 pub mod vp9parse;
 // Shared integer source-over blend used by the compositor and CPU overlays.
+mod capsmismatch;
 mod mathf;
 mod paint;
 mod xmlutil;
@@ -2043,8 +2044,6 @@ pub mod pngdec;
 #[cfg(feature = "png")]
 pub mod pngenc;
 
-#[cfg(any(feature = "openexr", feature = "svg"))]
-mod capsmismatch;
 #[cfg(feature = "openexr")]
 pub mod openexrdec;
 #[cfg(feature = "svg")]

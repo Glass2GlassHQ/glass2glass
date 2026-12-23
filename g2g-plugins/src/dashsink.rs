@@ -14,7 +14,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use g2g_core::log::{short_type_name, LogName, LogSource};
+use g2g_core::log::{short_type_name, LogLevel, LogName, LogSource};
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use g2g_core::{
     g2g_error, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
@@ -22,6 +22,7 @@ use g2g_core::{
     PropError, PropKind, PropValue, PropertySpec,
 };
 
+use crate::capsmismatch::caps_mismatch;
 use crate::cenc::{parse_pssh, parse_sinf, PLAYREADY_SYSTEM_ID, WIDEVINE_SYSTEM_ID};
 use crate::dashlowlatency::{share_availability_time_offset, ChunkedTrack, ListedSegment};
 use crate::dashsplice::{MediaTime, SpliceEvent, SpliceSchedule, SCTE35_INBAND_SCHEME};
@@ -775,11 +776,9 @@ impl DashSink {
         for (index, (trak, timeline)) in traks.iter().zip(timelines).enumerate() {
             let entries = sample_entries(trak).ok_or(G2gError::CapsMismatch)?;
             let mdhd = find_path(trak, &[b"mdia", b"mdhd"]).ok_or(G2gError::CapsMismatch)?;
-            let content_protections =
-                self.content_protections(moov, entries).map_err(|reason| {
-                    g2g_error!(self, "input {input}: {reason}");
-                    G2gError::CapsMismatch
-                })?;
+            let content_protections = self
+                .content_protections(moov, entries)
+                .map_err(|reason| self.input_refusal(input, reason))?;
             let lang = crate::fmp4::read_mdhd(mdhd)?.language;
             let (id, entry, spatial_region, dependency_id) = if index == lead {
                 (lead_id.clone(), lead_entry.clone(), picture, None)
@@ -917,8 +916,8 @@ impl DashSink {
     }
 
     fn input_refusal(&self, input: usize, reason: &str) -> G2gError {
-        g2g_error!(self, "input {input}: {reason}");
-        G2gError::CapsMismatch
+        let reason = format_args!("input {input}: {reason}");
+        caps_mismatch(self, LogLevel::Error, reason)
     }
 
     // mp4mux writes one traf per moof, and a moof of several tracks cannot be split between Representations

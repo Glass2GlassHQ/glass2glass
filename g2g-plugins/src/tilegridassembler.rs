@@ -79,16 +79,17 @@ mod assembler {
     use alloc::vec::Vec;
 
     use g2g_core::frame::Frame;
-    use g2g_core::log::{short_type_name, Target};
+    use g2g_core::log::{short_type_name, LogLevel, Target};
     use g2g_core::memory::SystemSlice;
     use g2g_core::meta::{FrameMeta, Propagation, Transform};
     use g2g_core::{
-        g2g_error, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
-        ElementMetadata, G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-        PipelinePacket, Rate, RawVideoFormat,
+        AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata,
+        G2gError, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate,
+        RawVideoFormat,
     };
 
     use super::{GridTile, TileGrid};
+    use crate::capsmismatch::caps_mismatch;
     use crate::pixel::{even_dims_required, frame_byte_size, tight_plane};
     use crate::videocrop::FORMATS;
     use crate::videofx::push_control;
@@ -129,8 +130,8 @@ mod assembler {
         }
 
         fn malformed(&self, reason: &str) -> G2gError {
-            g2g_error!(Target::category(short_type_name::<Self>()), "{reason}");
-            G2gError::CapsMismatch
+            let category = short_type_name::<Self>();
+            caps_mismatch(&Target::category(category), LogLevel::Error, reason)
         }
 
         // the frame's tile, checked against the configured tile caps and the tiles before it

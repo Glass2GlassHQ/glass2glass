@@ -10,11 +10,33 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "metadata")]
 use g2g_core::{meta::PlaneLayout, G2gError};
+use g2g_core::{PropError, PropValue};
 
 #[cfg(feature = "analytics")]
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
 #[cfg(feature = "metadata")]
 use crate::{pixel::chroma_420_size, yuvmatrix::YuvRgbMatrix};
+
+pub(crate) fn rgba_from_argb(argb: u32) -> [u8; 4] {
+    argb.rotate_left(8).to_be_bytes()
+}
+
+pub(crate) fn argb_from_rgba(rgba: [u8; 4]) -> u32 {
+    u32::from_be_bytes(rgba).rotate_right(8)
+}
+
+/// A packed `0xAARRGGBB` colour property as the `[R, G, B, A]` the blend takes.
+pub(crate) fn color_property(value: &PropValue) -> Result<[u8; 4], PropError> {
+    let argb = value.as_uint().ok_or(PropError::Type)?;
+    u32::try_from(argb)
+        .map(rgba_from_argb)
+        .map_err(|_| PropError::Value)
+}
+
+/// The inverse of [`color_property`], for `get_property`.
+pub(crate) fn color_value(rgba: [u8; 4]) -> PropValue {
+    PropValue::Uint(argb_from_rgba(rgba).into())
+}
 
 /// Source-over blend of one RGBA `src` pixel onto `canvas` at byte offset `d`,
 /// modulating the source alpha by `galpha` (0..=255). Integer math; keeps an
@@ -407,6 +429,17 @@ pub(crate) fn blend_layer_into_nv12(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_color_property_is_argb_of_32_bits() {
+        let half_red = [255, 0, 1, 128];
+        assert_eq!(color_value(half_red), PropValue::Uint(0x80FF_0001));
+        assert_eq!(color_property(&color_value(half_red)), Ok(half_red));
+        assert_eq!(
+            color_property(&PropValue::Uint(1 << 32)),
+            Err(PropError::Value)
+        );
+    }
 
     #[test]
     fn a_rect_hanging_off_the_corner_paints_only_inside() {

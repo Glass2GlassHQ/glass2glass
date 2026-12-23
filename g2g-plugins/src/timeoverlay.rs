@@ -49,7 +49,7 @@ use g2g_core::{
 };
 
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
-use crate::paint::Canvas;
+use crate::paint::{color_property, color_value, Canvas};
 use crate::xmlutil::{civil_signed, days_from_civil};
 
 const FORMATS: [RawVideoFormat; 2] = [RawVideoFormat::Rgba8, RawVideoFormat::Bgra8];
@@ -523,15 +523,7 @@ impl OverlayCore {
             "ypad" => self.style.ypad = value.as_uint().ok_or(PropError::Type)? as u32,
             // 0xAARRGGBB packed color, the gst textoverlay convention. Stored
             // as [R, G, B, A].
-            "color" => {
-                let argb = value.as_uint().ok_or(PropError::Type)? as u32;
-                self.style.color = [
-                    (argb >> 16) as u8,
-                    (argb >> 8) as u8,
-                    argb as u8,
-                    (argb >> 24) as u8,
-                ];
-            }
+            "color" => self.style.color = color_property(&value)?,
             "shaded-background" => self.style.shaded = value.as_bool().ok_or(PropError::Type)?,
             _ => return Err(PropError::Unknown),
         }
@@ -561,12 +553,7 @@ impl OverlayCore {
             ),
             "xpad" => PropValue::Uint(s.xpad as u64),
             "ypad" => PropValue::Uint(s.ypad as u64),
-            "color" => {
-                let [r, g, b, a] = s.color;
-                PropValue::Uint(
-                    ((a as u64) << 24) | ((r as u64) << 16) | ((g as u64) << 8) | b as u64,
-                )
-            }
+            "color" => color_value(s.color),
             "shaded-background" => PropValue::Bool(s.shaded),
             _ => return None,
         })

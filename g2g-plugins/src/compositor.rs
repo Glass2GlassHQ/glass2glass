@@ -53,7 +53,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::padprop::split_pad_name;
-use crate::paint::{blend_px, blend_u8, source_px};
+use crate::paint::{blend_px, blend_u8, color_property, color_value, source_px};
 use crate::pixel::{chroma_420_size, frame_byte_size, planar_planes, tight_plane};
 use crate::videoscale::{axis_samples, bilerp, map_axis};
 use crate::yuvmatrix::YuvRgbMatrix;
@@ -468,28 +468,10 @@ pub(crate) fn framerate_property(value: &PropValue) -> Result<u32, PropError> {
     framerate_q16_from_fraction(num as u32, den as u32).ok_or(PropError::Value)
 }
 
-/// A packed `0xAARRGGBB` colour property as the `[R, G, B, A]` the blend takes.
-pub(crate) fn color_property(value: &PropValue) -> Result<[u8; 4], PropError> {
-    let argb =
-        u32::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)?;
-    Ok([
-        (argb >> 16) as u8,
-        (argb >> 8) as u8,
-        argb as u8,
-        (argb >> 24) as u8,
-    ])
-}
-
 /// One output frame period in nanoseconds from a nominal framerate (Q16). Zero
 /// for a zero framerate (nothing to pace to).
 pub(crate) fn frame_period_ns(framerate_q16: u32) -> u64 {
     framerate_q16_period_ns(framerate_q16).unwrap_or(0)
-}
-
-/// The inverse of [`color_property`], for `get_property`.
-pub(crate) fn color_value(rgba: [u8; 4]) -> PropValue {
-    let [r, g, b, a] = rgba;
-    PropValue::Uint(((a as u64) << 24) | ((r as u64) << 16) | ((g as u64) << 8) | b as u64)
 }
 
 /// Paint order: z-order ascending, ties by input index (input 0 backmost).

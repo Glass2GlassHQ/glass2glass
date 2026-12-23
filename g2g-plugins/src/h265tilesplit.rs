@@ -12,17 +12,18 @@ use alloc::vec::Vec;
 
 use g2g_core::fanout::{MultiOutputElement, MultiOutputSink};
 use g2g_core::frame::Frame;
-use g2g_core::log::{short_type_name, Target};
+use g2g_core::log::{short_type_name, LogLevel, Target};
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    g2g_error, BitstreamAlignment, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
-    ElementMetadata, G2gError, MemoryDomain, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, Rate, VideoCodec,
+    BitstreamAlignment, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata,
+    G2gError, MemoryDomain, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
+    VideoCodec,
 };
 
 use crate::annexb::{
     h265_nal_type, nal_units_contain_keyframe, split_annexb, BitReader, ANNEX_B_START_CODE,
 };
+use crate::capsmismatch::caps_mismatch;
 use crate::h265parse::{read_h265_slice_segment_start, H265SliceParameterSets, H265TileGrid};
 use crate::outputselector::push_to_every_port;
 use crate::typefind::container_video_caps;
@@ -197,8 +198,8 @@ impl H265TileSplit {
     }
 
     fn malformed(&self, reason: &str) -> G2gError {
-        g2g_error!(Target::category(short_type_name::<Self>()), "{reason}");
-        G2gError::CapsMismatch
+        let category = short_type_name::<Self>();
+        caps_mismatch(&Target::category(category), LogLevel::Error, reason)
     }
 
     async fn split(&mut self, frame: Frame, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {

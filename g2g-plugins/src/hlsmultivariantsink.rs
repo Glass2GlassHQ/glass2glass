@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use std::fs;
 use std::path::Path;
 
-use g2g_core::log::{short_type_name, LogName, LogSource};
+use g2g_core::log::{short_type_name, LogLevel, LogName, LogSource};
 use g2g_core::{
     g2g_error, AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, G2gError, MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind,
@@ -22,6 +22,7 @@ use g2g_core::{
 use crate::aacparse::adts_header;
 use crate::annexb::prepend_param_sets;
 use crate::audioframe::{ac3_header, eac3_access_unit, mpa_header, MpaLayer};
+use crate::capsmismatch::caps_mismatch;
 use crate::dolbyvision::{keyframe_colorimetry, DolbyVisionConfig, SupplementalCodec};
 use crate::filesink::path_io_err;
 use crate::fmp4::{nclx_colorimetry, parse_all_tracks, TrackKind};
@@ -428,10 +429,7 @@ impl HlsMultivariantSink {
 
     // RFC 8216 4.3.4.1.1: every group a variant names holds renditions, and names are unique in a group
     fn check_settings(&self) -> Result<(), G2gError> {
-        let refuse = |reason: String| {
-            g2g_error!(self, "{reason}");
-            G2gError::CapsMismatch
-        };
+        let refuse = |reason: String| caps_mismatch(self, LogLevel::Error, reason);
         if self.settings.iter().all(|s| s.rendition.is_some()) {
             return Err(refuse(String::from("no input is a variant")));
         }

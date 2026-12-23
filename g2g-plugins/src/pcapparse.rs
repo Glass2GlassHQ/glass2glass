@@ -19,15 +19,16 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
-use g2g_core::log::{short_type_name, Target};
+use g2g_core::log::{short_type_name, LogLevel, Target};
 use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::{
-    g2g_error, AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
     ElementMetadata, FrameTiming, G2gError, OutputSink, PadCaps, PadDirection, PadTemplate,
     PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
 use crate::bytestream::{DeclaredSourceCaps, CAPS_PROPERTY};
+use crate::capsmismatch::caps_mismatch;
 use crate::demuxseek::segment_from;
 use crate::fifobuffer::FifoBuffer;
 
@@ -250,8 +251,8 @@ impl PcapParse {
     }
 
     fn refuse(reason: &str) -> G2gError {
-        g2g_error!(Target::category(short_type_name::<Self>()), "{reason}");
-        G2gError::CapsMismatch
+        let category = short_type_name::<Self>();
+        caps_mismatch(&Target::category(category), LogLevel::Error, reason)
     }
 
     // the next record's capture time and bytes, `None` until it has arrived whole

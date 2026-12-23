@@ -35,6 +35,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::annexb::BitReader;
+use crate::paint::{argb_from_rgba, rgba_from_argb};
 
 /// Largest display or region edge accepted. DVB display sizes are 16-bit fields,
 /// so this bounds a crafted geometry well above the 1920x1080 real streams use.
@@ -220,15 +221,15 @@ impl Clut {
     /// CLUT id no definition segment has filled in.
     fn default_for(id: u8) -> Self {
         let mut clut2 = [0u32; 4];
-        clut2[1] = rgba(255, 255, 255, 255);
-        clut2[2] = rgba(0, 0, 0, 255);
-        clut2[3] = rgba(127, 127, 127, 255);
+        clut2[1] = argb_from_rgba([255, 255, 255, 255]);
+        clut2[2] = argb_from_rgba([0, 0, 0, 255]);
+        clut2[3] = argb_from_rgba([127, 127, 127, 255]);
 
         let mut clut4 = [0u32; 16];
         for (i, e) in clut4.iter_mut().enumerate().skip(1) {
             let v = if i < 8 { 255 } else { 127 };
             let bit = |m: usize| if i & m != 0 { v } else { 0 };
-            *e = rgba(bit(1), bit(2), bit(4), 255);
+            *e = argb_from_rgba([bit(1), bit(2), bit(4), 255]);
         }
 
         let mut clut8 = [0u32; 256];
@@ -252,7 +253,7 @@ impl Clut {
                     _ => (bit(1, 43, 85), bit(2, 43, 85), bit(4, 43, 85), 255),
                 }
             };
-            *e = rgba(r, g, b, a);
+            *e = argb_from_rgba([r, g, b, a]);
         }
 
         Self {
@@ -271,11 +272,6 @@ impl Clut {
             _ => self.clut8[code as usize],
         }
     }
-}
-
-/// Pack a colour as `0xAARRGGBB`, the form [`Page::canvas`] unpacks to RGBA bytes.
-fn rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
-    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
 }
 
 /// BT.601 limited-range Y'CbCr to RGB. DVB subtitles carry no colorimetry and
@@ -458,12 +454,7 @@ impl DvbSubDecoder {
                     }
                     let code = region.pixels[(row * region.width + col) as usize];
                     let px = clut.lookup(region.depth, code);
-                    let src = [
-                        (px >> 16) as u8,
-                        (px >> 8) as u8,
-                        px as u8,
-                        (px >> 24) as u8,
-                    ];
+                    let src = rgba_from_argb(px);
                     if src[3] == 0 {
                         continue;
                     }
@@ -652,7 +643,7 @@ impl DvbSubDecoder {
                 (y, cr, cb, transparency)
             };
             let (r, g, b) = ycbcr_to_rgb(y, cr, cb);
-            let colour = rgba(r, g, b, 255 - transparency);
+            let colour = argb_from_rgba([r, g, b, 255 - transparency]);
             // The flags say which depths this entry belongs to; the shallowest
             // claimed wins, as in the reference decoder.
             if depths & 0x80 != 0 {

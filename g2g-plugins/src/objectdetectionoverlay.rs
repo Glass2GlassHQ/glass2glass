@@ -13,9 +13,8 @@ use g2g_core::{
 use crate::analyticsoverlay::{
     caption_bar_origin, palette_color, pixel_rect, score_text, AnalyticsShapes, PaintedDetection,
 };
-use crate::compositor::{color_property, color_value};
 use crate::drawnoverlay::{DrawnOverlay, DrawnPicture, OverlayDrawing};
-use crate::paint::{text_size, Canvas};
+use crate::paint::{color_property, color_value, text_size, Canvas};
 
 const OUTLINE_THICKNESS: i32 = 2;
 const WHITE: [u8; 4] = [u8::MAX; 4];

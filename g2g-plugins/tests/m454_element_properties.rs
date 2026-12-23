@@ -360,6 +360,32 @@ fn textoverlay_color_packs_argb() {
     assert_eq!(e.get_property("color"), Some(PropValue::Uint(0xFFFF_0000)));
 }
 
+#[test]
+fn textoverlay_refuses_a_color_over_32_bits() {
+    use g2g_core::PropError;
+    use g2g_plugins::textoverlay::TextOverlay;
+    let mut e = TextOverlay::new();
+    let default_color = e.get_property("color");
+    assert_eq!(
+        e.set_property("color", PropValue::Uint(1 << 32)),
+        Err(PropError::Value)
+    );
+    assert_eq!(e.get_property("color"), default_color);
+}
+
+#[test]
+fn timeoverlay_refuses_a_color_over_32_bits() {
+    use g2g_core::PropError;
+    use g2g_plugins::timeoverlay::TimeOverlay;
+    let mut e = TimeOverlay::new();
+    let default_color = e.get_property("color");
+    assert_eq!(
+        e.set_property("color", PropValue::Uint(1 << 32)),
+        Err(PropError::Value)
+    );
+    assert_eq!(e.get_property("color"), default_color);
+}
+
 /// The shared placement / styling half of both timestamp overlays, plus
 /// `timeoverlay`'s own `time-mode`.
 #[test]
