@@ -59,7 +59,13 @@ pub(crate) fn packed_byte_size(width: u32, height: u32, samples: usize) -> Resul
 }
 
 /// Packed RGBA8 byte size of a decoded image, the common still-decoder output.
-#[cfg(any(feature = "png", feature = "webp", feature = "gif", test))]
+#[cfg(any(
+    feature = "png",
+    feature = "webp",
+    feature = "gif",
+    feature = "svg",
+    test
+))]
 pub(crate) fn rgba_byte_size(width: u32, height: u32) -> Result<usize, G2gError> {
     packed_byte_size(width, height, 4)
 }
@@ -76,7 +82,7 @@ pub(crate) struct StillImageOutput {
 }
 
 impl StillImageOutput {
-    #[cfg(any(feature = "png", feature = "webp", feature = "gif"))]
+    #[cfg(any(feature = "png", feature = "webp", feature = "gif", feature = "svg"))]
     pub(crate) async fn push_rgba(
         &mut self,
         out: &mut dyn OutputSink,

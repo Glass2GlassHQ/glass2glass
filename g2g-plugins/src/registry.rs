@@ -2911,6 +2911,11 @@ fn register_autoplug_candidates(reg: &mut Registry) {
         "gifdec",
         |_| Box::new(crate::gifdec::GifDec::new()),
     ));
+    #[cfg(feature = "svg")]
+    reg.register(ElementFactory::of::<crate::rsvgdec::RsvgDec>(
+        "rsvgdec",
+        |_| Box::new(crate::rsvgdec::RsvgDec::new()),
+    ));
     #[cfg(feature = "webp")]
     reg.register(ElementFactory::of::<WebPDec>("webpdec", |_| {
         Box::new(WebPDec::new())
@@ -3756,6 +3761,8 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "qroverlay" => "qroverlay";
         "debugqroverlay" => "qroverlay";
         "zxing" => "zxing";
+        "rsvgdec" => "svg";
+        "rsvgoverlay" => "svg";
         "dav1ddec" => "dav1d";
         "rav1ddec" => "rav1d";
         "dav2ddec" => "dav2d";
@@ -4201,6 +4208,16 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::of::<crate::qroverlay::DebugQrOverlay>(
         "debugqroverlay",
         || Box::new(crate::qroverlay::DebugQrOverlay::new()),
+    ));
+    #[cfg(feature = "svg")]
+    reg.register_launch(LaunchFactory::of::<crate::rsvgdec::RsvgDec>(
+        "rsvgdec",
+        || Box::new(crate::rsvgdec::RsvgDec::new()),
+    ));
+    #[cfg(feature = "svg")]
+    reg.register_launch(LaunchFactory::of::<crate::rsvgoverlay::RsvgOverlay>(
+        "rsvgoverlay",
+        || Box::new(crate::rsvgoverlay::RsvgOverlay::new()),
     ));
     #[cfg(feature = "zxing")]
     reg.register_launch(LaunchFactory::of::<crate::zxing::Zxing>("zxing", || {

@@ -46,6 +46,27 @@ unchanged picture. A code is made again only when its text or placement changes.
 Text that is too long for a QR code, or a `size` under one pixel per module,
 logs a warning and draws nothing.
 
+## rsvgdec and rsvgoverlay
+
+Both draw SVG with the pure-Rust `resvg` crate, behind the `svg` feature.
+`rsvgdec` turns each document of an `image/svg+xml` stream into an RGBA picture of
+the document's size. `rsvgoverlay` is a `DrawnOverlay` with gst's properties: it
+draws the document in `data` or `location` at a position and size in pixels or
+relative to the picture, and draws it again only when a property or the picture
+size changes.
+
+A document is untrusted. A picture it points at by path or URL is not read, only a
+PNG, JPEG, GIF or WebP in a data URL is drawn. These limits are checked before
+memory is allocated, and a document over one fails:
+
+- 64 MiB of text, also with its entities written out, and a million elements
+- 256 nested elements, parsed and drawn on a thread with a 64 MiB stack
+- 16384 pixels a side and 256 MiB of RGBA for the picture
+- 1 GiB for the layers that opacity, filters, masks and patterns need at one time
+
+A document can hold 256 MiB of data URL pictures in total, counted again for each
+`use`. The ones after that are not drawn.
+
 ## textoverlay
 
 `textoverlay::TextOverlay` is the `textoverlay` and `subtitleoverlay` analog. It

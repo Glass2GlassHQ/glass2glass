@@ -32,7 +32,7 @@ pub trait OverlayDrawing: core::fmt::Debug + Send + 'static {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError>;
     fn get_property(&self, name: &str) -> Option<PropValue>;
-    fn set_instance_name(&mut self, name: String);
+    fn set_instance_name(&mut self, _name: String) {}
     fn draw(&mut self, frame: &Frame, picture: &DrawnPicture) -> Option<OverlayCompositionMeta>;
 }
 

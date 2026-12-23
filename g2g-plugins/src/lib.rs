@@ -559,7 +559,7 @@ pub mod clockoverlay;
 #[cfg(feature = "colordetect")]
 pub mod colordetect;
 pub mod coloreffects;
-#[cfg(feature = "qroverlay")]
+#[cfg(any(feature = "qroverlay", feature = "svg"))]
 pub mod drawnoverlay;
 pub mod losslesscompress;
 // GStreamer Data Protocol payloading, wire-compatible with gst's gdppay and gdpdepay
@@ -2040,6 +2040,15 @@ pub mod mjpegenc;
 pub mod pngdec;
 #[cfg(feature = "png")]
 pub mod pngenc;
+
+#[cfg(feature = "svg")]
+mod capsmismatch;
+#[cfg(feature = "svg")]
+pub mod rsvgdec;
+#[cfg(feature = "svg")]
+pub mod rsvgoverlay;
+#[cfg(feature = "svg")]
+pub(crate) mod svgimage;
 
 #[cfg(feature = "gif")]
 pub mod gifdec;

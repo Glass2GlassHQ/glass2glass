@@ -489,7 +489,7 @@ unless it says otherwise.
   `uriplaylistbin`, which reach `rganalysis` as one track.
 - **Video parsers:** `jifmux`, `h264timestamper` / `h265timestamper`.
 - **Video codecs:** `openh264enc` / `openh264dec`, `svtav1enc`,
-  `openexrdec`, `rsvgdec`,
+  `openexrdec`,
   `vp8alphadecodebin` / `vp9alphadecodebin` and `decodebin` on WebM video
   with alpha.
 - **Lossless compression:** compress and decompress frames on a worker pool so
@@ -505,8 +505,9 @@ unless it says otherwise.
   fonts and flashing of a pen, window borders, vertical and right-to-left print
   directions, and full justification.
 - **`pcapparse`:** IPv6 packets and pcapng files.
-- **Overlays:** `rsvgoverlay`,
-  `objectdetectionoverlay` (vs `analyticsoverlay`).
+- **SVG:** an SVG picture in a data URL, and a limit on the memory of long paths and
+  texts that `use` or a marker repeats, in `rsvgdec` and `rsvgoverlay`.
+- **Overlays:** `objectdetectionoverlay` (vs `analyticsoverlay`).
 - **Video transforms:** `lcms`, and a field structure on each frame (one field,
   repeated field, top field first), which `fieldanalysis` sets for telecine and
   `ivtc`, `interlace` and `deinterlace` read.

@@ -202,6 +202,7 @@ pub(crate) fn intra_only(codec: VideoCodec) -> bool {
             | VideoCodec::Tiff
             | VideoCodec::Exr
             | VideoCodec::Bmp
+            | VideoCodec::Svg
     )
 }
 

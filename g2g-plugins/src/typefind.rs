@@ -416,6 +416,16 @@ pub(crate) fn riff_form(header: &[u8]) -> Option<[u8; 4]> {
         .ok()
 }
 
+fn opens_svg(header: &[u8]) -> bool {
+    const ROOT: &[u8] = b"<svg";
+    let text = header.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(header);
+    let text = text.trim_ascii_start();
+    let has_prolog = [&b"<?xml"[..], b"<!--", b"<!DOCTYPE"]
+        .iter()
+        .any(|opening| text.starts_with(opening));
+    text.starts_with(ROOT) || (has_prolog && text.windows(ROOT.len()).any(|bytes| bytes == ROOT))
+}
+
 /// Guess a still-image codec from a file's magic bytes, or `None` if it is not
 /// one we decode. A still image is a one-frame `CompressedVideo` stream here, so
 /// `filesrc location=x.png ! decodebin` plugs the matching image decoder.
@@ -438,6 +448,9 @@ fn sniff_still_image(header: &[u8]) -> Option<VideoCodec> {
     }
     if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
         return Some(VideoCodec::Gif);
+    }
+    if opens_svg(header) {
+        return Some(VideoCodec::Svg);
     }
     // Netpbm: `P1`..`P6` then whitespace or a comment, so `PNG` / `PS` do not match.
     if header.len() >= 3
