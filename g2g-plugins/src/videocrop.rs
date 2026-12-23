@@ -33,13 +33,13 @@ use alloc::vec::Vec;
 use crate::pixel::{
     chroma_420_size, even_dims_required, frame_byte_size, planar_planes, tight_plane,
 };
+use crate::videofx::{self, resized_caps, FrameOutput, RawStream};
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome, Dim,
-    ElementMetadata, G2gError, Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec, PushOutcome, Rate,
-    RawVideoFormat, Reconfigure,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
+    Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect,
+    PropError, PropKind, PropValue, PropertySpec, RawVideoFormat,
 };
 
 #[cfg(feature = "metadata")]
@@ -84,10 +84,8 @@ pub struct VideoCrop {
     #[cfg(feature = "metadata")]
     use_afd: bool,
     /// Configured input stream, updated by a mid-stream `CapsChanged`.
-    input: Option<Caps>,
-    configured: bool,
-    last_caps: Option<Caps>,
-    emitted: u64,
+    input: Option<RawStream>,
+    output: FrameOutput,
 }
 
 impl VideoCrop {
@@ -102,9 +100,7 @@ impl VideoCrop {
             #[cfg(feature = "metadata")]
             use_afd: false,
             input: None,
-            configured: false,
-            last_caps: None,
-            emitted: 0,
+            output: FrameOutput::default(),
         }
     }
 
@@ -113,59 +109,9 @@ impl VideoCrop {
         (self.top, self.bottom, self.left, self.right)
     }
 
-    fn accept_input(&self, caps: &Caps) -> Result<(RawVideoFormat, u32, u32), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok((*format, *w, *h))
-    }
-
+    #[cfg(feature = "metadata")]
     fn uses_afd(&self) -> bool {
-        #[cfg(feature = "metadata")]
-        {
-            self.use_afd && self.insets() == (0, 0, 0, 0)
-        }
-        #[cfg(not(feature = "metadata"))]
-        {
-            false
-        }
-    }
-
-    fn output_caps(&self, input: &Caps, width: Dim, height: Dim) -> Caps {
-        let Caps::RawVideo {
-            format,
-            framerate,
-            interlace,
-            colorimetry,
-            pixel_aspect,
-            ..
-        } = input
-        else {
-            unreachable!("only raw video caps reach videocrop's output");
-        };
-        let (interlace, colorimetry, pixel_aspect) = if self.uses_afd() {
-            (*interlace, *colorimetry, *pixel_aspect)
-        } else {
-            (Interlace::Any, Colorimetry::UNKNOWN, PixelAspect::Any)
-        };
-        Caps::RawVideo {
-            format: *format,
-            width,
-            height,
-            framerate: framerate.clone(),
-            interlace,
-            colorimetry,
-            pixel_aspect,
-        }
+        self.use_afd && self.insets() == (0, 0, 0, 0)
     }
 
     /// The insets must leave a non-empty frame (`left + right < in_w`,
@@ -275,16 +221,6 @@ fn chroma_aligned(
     Ok((x, y, w, h))
 }
 
-/// Whether the pre-send check held the packet just pushed back rather than
-/// enqueuing it, to hand this element a downstream `AbsorbOrientation` (see
-/// [`VideoCrop::handles_orientation`]). The packet has to be pushed again.
-fn held_back(outcome: PushOutcome) -> bool {
-    matches!(
-        outcome,
-        PushOutcome::Reconfigure(Reconfigure::AbsorbOrientation(_))
-    )
-}
-
 impl AsyncElement for VideoCrop {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -304,25 +240,11 @@ impl AsyncElement for VideoCrop {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        for format in FORMATS {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
+        videofx::intercept_formats(upstream_caps, &FORMATS)
     }
 
     /// Native `DerivedOutput`: any supported raw input maps to the same format
-    /// at the input geometry minus the edge insets, framerate preserved. A
+    /// at the input geometry minus the edge insets, the rest preserved. A
     /// 4:2:0 format with an odd inset, or insets that consume the whole frame,
     /// collapses to the empty set so the solve fails loud.
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
@@ -336,7 +258,7 @@ impl AsyncElement for VideoCrop {
                 ..
             } if FORMATS.contains(format) && even_insets_ok(*format) => {
                 match (shrink(width, lr), shrink(height, tb)) {
-                    (Some(w), Some(h)) => CapsSet::one(self.output_caps(input, w, h)),
+                    (Some(w), Some(h)) => CapsSet::one(resized_caps(input, w, h)),
                     _ => CapsSet::from_alternatives(Vec::new()),
                 }
             }
@@ -345,10 +267,9 @@ impl AsyncElement for VideoCrop {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let (format, w, h) = self.accept_input(absolute_caps)?;
-        self.validate_insets(format, w, h)?;
-        self.input = Some(absolute_caps.clone());
-        self.configured = true;
+        let input = RawStream::accept(absolute_caps, &FORMATS)?;
+        self.validate_insets(input.format, input.width, input.height)?;
+        self.input = Some(input);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -358,92 +279,40 @@ impl AsyncElement for VideoCrop {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
+            let input = self.input.clone().ok_or(G2gError::NotConfigured)?;
+            let PipelinePacket::DataFrame(frame) = packet else {
+                return self.output.forward(packet, out).await;
+            };
+            let (format, in_w, in_h) = (input.format, input.width, input.height);
+            let src = frame
+                .domain
+                .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+            if src.len() < frame_byte_size(format, in_w, in_h) {
+                return Err(G2gError::CapsMismatch);
             }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let Some(
-                        input @ Caps::RawVideo {
-                            format,
-                            width: Dim::Fixed(in_w),
-                            height: Dim::Fixed(in_h),
-                            pixel_aspect,
-                            interlace,
-                            ..
-                        },
-                    ) = &self.input
-                    else {
-                        return Err(G2gError::NotConfigured);
-                    };
-                    let (format, in_w, in_h) = (*format, *in_w, *in_h);
-                    let src = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if src.len() < frame_byte_size(format, in_w, in_h) {
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    let (x, y, w, h) =
-                        self.frame_rect(&frame, format, (in_w, in_h), *pixel_aspect, *interlace)?;
-                    let cropped = crop(
-                        src,
-                        format,
-                        (in_w as usize, in_h as usize),
-                        (x as usize, y as usize, w as usize, h as usize),
-                    );
-
-                    let new_caps = self.output_caps(input, Dim::Fixed(w), Dim::Fixed(h));
-                    if self.last_caps.as_ref() != Some(&new_caps) {
-                        let outcome = out
-                            .push(PipelinePacket::CapsChanged(new_caps.clone()))
-                            .await?;
-                        if held_back(outcome) {
-                            out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                                .await?;
-                        }
-                        self.last_caps = Some(new_caps);
-                    }
-                    let out_frame = Frame {
-                        domain: MemoryDomain::System(SystemSlice::from_boxed(cropped)),
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    // `c` is the runner arm's forward *output* caps (it already
-                    // called configure_pipeline for our input). Forward it and
-                    // record last_caps to suppress the data path's duplicate
-                    // emit; do NOT accept_input, which would clobber the input
-                    // with our own (cropped) output and corrupt the next frame.
-                    let outcome = out.push(PipelinePacket::CapsChanged(c.clone())).await?;
-                    if held_back(outcome) {
-                        out.push(PipelinePacket::CapsChanged(c.clone())).await?;
-                    }
-                    self.last_caps = Some(c);
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    let outcome = out.push(PipelinePacket::Flush).await?;
-                    if held_back(outcome) {
-                        out.push(PipelinePacket::Flush).await?;
-                    }
-                }
-                // Segment is control: forward unchanged.
-                PipelinePacket::Segment(seg) => {
-                    let outcome = out.push(PipelinePacket::Segment(seg)).await?;
-                    if held_back(outcome) {
-                        out.push(PipelinePacket::Segment(seg)).await?;
-                    }
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
+            let (x, y, width, height) = self.frame_rect(
+                &frame,
+                format,
+                (in_w, in_h),
+                input.pixel_aspect,
+                input.interlace,
+            )?;
+            let cropped = crop(
+                src,
+                format,
+                (in_w as usize, in_h as usize),
+                (x as usize, y as usize, width as usize, height as usize),
+            );
+            let caps = RawStream {
+                width,
+                height,
+                ..input
             }
-            Ok(())
+            .caps();
+            let domain = MemoryDomain::System(SystemSlice::from_boxed(cropped));
+            self.output
+                .send_frame(caps, domain, frame.timing, out)
+                .await
         })
     }
 
@@ -525,17 +394,7 @@ static VIDEOCROP_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for VideoCrop {
     fn pad_templates() -> Vec<PadTemplate> {
-        let any_geometry = |format| Caps::RawVideo {
-            format,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        };
-        let set = CapsSet::from_alternatives(FORMATS.map(any_geometry).to_vec());
-        Vec::from([PadTemplate::sink(set.clone()), PadTemplate::source(set)])
+        videofx::pad_templates_for(&FORMATS)
     }
 }
 
@@ -644,6 +503,7 @@ pub(crate) fn crop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::Rate;
 
     fn rgba_caps(w: u32, h: u32) -> Caps {
         Caps::RawVideo {

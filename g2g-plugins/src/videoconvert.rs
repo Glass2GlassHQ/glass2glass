@@ -29,9 +29,9 @@ use crate::pixel::{
     carries_yuv, chroma_420_offsets, chroma_420_size, frame_byte_size, planar_planes, row_bytes,
     tight_plane,
 };
+use crate::videofx::{self, FrameOutput, RawStream};
 use crate::yuvmatrix::YuvRgbMatrix;
 use g2g_core::caps_parse::parse_raw_format;
-use g2g_core::frame::Frame;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, CapsTransform, ColorRange, Colorimetry,
@@ -95,7 +95,7 @@ pub struct VideoConvert {
     /// capsfilter), the gst caps-driven idiom.
     target: Option<RawVideoFormat>,
     /// The configured input stream, updated by a mid-stream `CapsChanged`.
-    input: Option<InputStream>,
+    input: Option<RawStream>,
     /// Output format resolved from the negotiated output caps, set by
     /// `configure_output`. Used in auto mode; `None` until then so `process`
     /// falls back to the property and runners that don't deliver output caps
@@ -104,25 +104,9 @@ pub struct VideoConvert {
     /// Colorimetry of the negotiated output caps: what an RGB input is encoded
     /// with, since the input caps then name no YUV matrix.
     output_colorimetry: Colorimetry,
-    configured: bool,
-    last_caps: Option<Caps>,
-    emitted: u64,
+    output: FrameOutput,
     /// Working planes of the general conversion, reused across frames.
     hub: HubScratch,
-}
-
-/// Format, geometry, framerate and colorimetry of the stream a convert is
-/// configured for. The framerate is carried through to the output caps unchanged
-/// (a convert does not retime), so downstream sees a fixed rate rather than
-/// `Rate::Any` (which a fixating peer, e.g. a compositor input, would reject).
-#[derive(Clone, Debug)]
-struct InputStream {
-    format: RawVideoFormat,
-    width: u32,
-    height: u32,
-    framerate: Rate,
-    colorimetry: Colorimetry,
-    pixel_aspect: g2g_core::PixelAspect,
 }
 
 impl VideoConvert {
@@ -144,9 +128,7 @@ impl VideoConvert {
             input: None,
             resolved: None,
             output_colorimetry: Colorimetry::UNKNOWN,
-            configured: false,
-            last_caps: None,
-            emitted: 0,
+            output: FrameOutput::default(),
             hub: HubScratch::default(),
         }
     }
@@ -211,34 +193,12 @@ impl VideoConvert {
 
     /// Validate a raw-video caps as a convertible input and return the stream it
     /// describes.
-    fn accept_input(&self, caps: &Caps) -> Result<InputStream, G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            colorimetry,
-            pixel_aspect,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        let target = self.target.unwrap_or(*format);
-        let supported = [*format, target]
-            .iter()
-            .all(|format| self.formats.contains(format));
-        if !supported || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
+    fn accept_input(&self, caps: &Caps) -> Result<RawStream, G2gError> {
+        let input = RawStream::accept(caps, self.formats)?;
+        match self.target {
+            Some(target) if !self.formats.contains(&target) => Err(G2gError::CapsMismatch),
+            _ => Ok(input),
         }
-        Ok(InputStream {
-            format: *format,
-            width: *w,
-            height: *h,
-            framerate: framerate.clone(),
-            colorimetry: *colorimetry,
-            pixel_aspect: *pixel_aspect,
-        })
     }
 }
 
@@ -258,21 +218,7 @@ impl AsyncElement for VideoConvert {
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         // any supported raw format at any geometry; per-format alternatives
         // intersected in declaration order.
-        for &format in self.formats {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
+        videofx::intercept_formats(upstream_caps, self.formats)
     }
 
     // M759: a format-only convert preserves geometry, so normalized meta rides
@@ -322,7 +268,6 @@ impl AsyncElement for VideoConvert {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         self.input = Some(self.accept_input(absolute_caps)?);
-        self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -352,19 +297,10 @@ impl AsyncElement for VideoConvert {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
+            let input = self.input.clone().ok_or(G2gError::NotConfigured)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let InputStream {
-                        format,
-                        width: w,
-                        height: h,
-                        framerate,
-                        pixel_aspect,
-                        ..
-                    } = self.input.clone().ok_or(G2gError::NotConfigured)?;
+                    let (format, w, h) = (input.format, input.width, input.height);
                     let bytes = frame
                         .domain
                         .require_system_bytes(g2g_core::log::short_type_name::<Self>())?;
@@ -470,64 +406,18 @@ impl AsyncElement for VideoConvert {
                         MemoryDomain::System(SystemSlice::from_boxed(converted))
                     };
 
-                    // A convert changes format/geometry but not rate: carry the
-                    // input framerate so a fixating downstream peer (e.g. a
-                    // compositor input) does not reject a `Rate::Any`.
-                    let new_caps = Caps::RawVideo {
+                    let caps = RawStream {
                         format: out_fmt,
-                        width: Dim::Fixed(w),
-                        height: Dim::Fixed(h),
-                        framerate,
-                        interlace: g2g_core::Interlace::Any,
                         colorimetry: self.emitted_colorimetry(out_fmt),
-                        pixel_aspect,
-                    };
-                    if self.last_caps.as_ref() != Some(&new_caps) {
-                        out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                            .await?;
-                        self.last_caps = Some(new_caps);
+                        ..input
                     }
-                    let out_frame = Frame {
-                        domain: out_domain,
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
+                    .caps();
+                    self.output
+                        .send_frame(caps, out_domain, frame.timing, out)
+                        .await
                 }
-                PipelinePacket::CapsChanged(c) => {
-                    // The runner's transform arm always calls `configure_pipeline`
-                    // (input) then `configure_output` (output) immediately before
-                    // pushing this packet, whose caps `c` is the arm's pre-fixed
-                    // forward *output* (`forward_caps`), not a new input. Forward
-                    // it so a strict downstream sees the converted format before
-                    // the first frame, and record `last_caps` to suppress the
-                    // duplicate emit from the data path. Do NOT call
-                    // `accept_input` here: `c` is our output (e.g. NV12), and
-                    // adopting it as the input would make the next RGBA frame a
-                    // bogus NV12->NV12 passthrough (the stacked-convert bug). The
-                    // real input is already set by `configure_pipeline`. Both our
-                    // input and output are `Caps::RawVideo`, so unlike a decoder
-                    // we cannot disambiguate the two by variant; we rely on the
-                    // arm's ordering instead.
-                    out.push(PipelinePacket::CapsChanged(c.clone())).await?;
-                    self.last_caps = Some(c);
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                // Segment is control: forward unchanged.
-                PipelinePacket::Segment(seg) => {
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
+                other => self.output.forward(other, out).await,
             }
-            Ok(())
         })
     }
 

@@ -14,11 +14,13 @@
 //! parse instead of asking for 40 GB.
 //!
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::{
-    Caps, Dim, FrameTiming, G2gError, OutputSink, PipelinePacket, Rate, RawVideoFormat,
+    Caps, CapsConstraint, CapsSet, Dim, FrameTiming, G2gError, OutputSink, PipelinePacket,
+    PixelAspect, Rate, RawVideoFormat, VideoCodec,
 };
 
 /// Widest / tallest still image decoded. Above 8K in both axes, so no real
@@ -70,6 +72,40 @@ pub(crate) fn rgba_byte_size(width: u32, height: u32) -> Result<usize, G2gError>
     packed_byte_size(width, height, 4)
 }
 
+/// What a still's file does not carry: the fields of its input caps that the
+/// decoded picture has too.
+#[derive(Clone, Debug)]
+struct StreamFields {
+    framerate: Rate,
+    pixel_aspect: PixelAspect,
+}
+
+/// The constraint of a decoder from the still format `codec` to `format`.
+pub(crate) fn still_decoder_constraint(
+    codec: VideoCodec,
+    format: RawVideoFormat,
+) -> CapsConstraint<'static> {
+    CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
+        Caps::CompressedVideo {
+            codec: input_codec,
+            width,
+            height,
+            framerate,
+            pixel_aspect,
+            ..
+        } if *input_codec == codec => CapsSet::one(Caps::RawVideo {
+            format,
+            width: width.clone(),
+            height: height.clone(),
+            framerate: framerate.clone(),
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: *pixel_aspect,
+        }),
+        _ => CapsSet::from_alternatives(Vec::new()),
+    }))
+}
+
 /// The downstream half every still-image decoder shares: each decoded image is
 /// a packed RGB(A) system frame, preceded by a `CapsChanged` whenever the
 /// geometry or format differs from the last one emitted (a still's real size
@@ -77,11 +113,33 @@ pub(crate) fn rgba_byte_size(width: u32, height: u32) -> Result<usize, G2gError>
 /// change size mid-stream).
 #[derive(Debug, Default)]
 pub(crate) struct StillImageOutput {
+    stream: Option<StreamFields>,
     caps: Option<Caps>,
     sequence: u64,
 }
 
 impl StillImageOutput {
+    /// Take the input caps, which must be the still format `codec`.
+    pub(crate) fn configure(&mut self, caps: &Caps, codec: VideoCodec) -> Result<(), G2gError> {
+        let Caps::CompressedVideo {
+            codec: input_codec,
+            framerate,
+            pixel_aspect,
+            ..
+        } = caps
+        else {
+            return Err(G2gError::CapsMismatch);
+        };
+        if *input_codec != codec {
+            return Err(G2gError::CapsMismatch);
+        }
+        self.stream = Some(StreamFields {
+            framerate: framerate.clone(),
+            pixel_aspect: *pixel_aspect,
+        });
+        Ok(())
+    }
+
     #[cfg(any(feature = "png", feature = "webp", feature = "gif", feature = "svg"))]
     pub(crate) async fn push_rgba(
         &mut self,
@@ -89,18 +147,10 @@ impl StillImageOutput {
         pixels: Vec<u8>,
         width: u32,
         height: u32,
-        framerate: &Rate,
         timing: FrameTiming,
     ) -> Result<(), G2gError> {
-        self.push(
-            out,
-            pixels,
-            RawVideoFormat::Rgba8,
-            (width, height),
-            framerate,
-            timing,
-        )
-        .await
+        self.push(out, pixels, RawVideoFormat::Rgba8, (width, height), timing)
+            .await
     }
 
     pub(crate) async fn push(
@@ -109,18 +159,21 @@ impl StillImageOutput {
         pixels: Vec<u8>,
         format: RawVideoFormat,
         dims: (u32, u32),
-        framerate: &Rate,
         timing: FrameTiming,
     ) -> Result<(), G2gError> {
         let (width, height) = dims;
+        let StreamFields {
+            framerate,
+            pixel_aspect,
+        } = self.stream.clone().ok_or(G2gError::NotConfigured)?;
         let caps = Caps::RawVideo {
             format,
             width: Dim::Fixed(width),
             height: Dim::Fixed(height),
-            framerate: framerate.clone(),
+            framerate,
             interlace: g2g_core::Interlace::Any,
             colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
+            pixel_aspect,
         };
         self.push_with_caps(out, pixels, caps, timing).await
     }

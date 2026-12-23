@@ -17,11 +17,12 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate, RawVideoFormat,
+    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
+    PadTemplate, PadTemplates, PipelinePacket, RawVideoFormat,
 };
 
 use crate::pixel::{frame_byte_size, luma_at};
+use crate::videofx::{self, RawStream};
 
 const FORMATS: [RawVideoFormat; 3] = [
     RawVideoFormat::I420,
@@ -46,8 +47,7 @@ pub struct SceneChange {
     previous: Option<Box<[u8]>>,
     changes: u64,
     last_score: f64,
-    input: Option<(RawVideoFormat, u32, u32, Rate)>,
-    configured: bool,
+    input: Option<RawStream>,
 }
 
 impl Default for SceneChange {
@@ -65,7 +65,6 @@ impl SceneChange {
             changes: 0,
             last_score: 0.0,
             input: None,
-            configured: false,
         }
     }
 
@@ -77,23 +76,6 @@ impl SceneChange {
     /// Mean absolute luma difference of the last pair, 0..255.
     pub fn last_score(&self) -> f64 {
         self.last_score
-    }
-
-    fn accept(caps: &Caps) -> Result<(RawVideoFormat, u32, u32, Rate), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok((*format, *w, *h, framerate.clone()))
     }
 
     fn score(format: RawVideoFormat, w: u32, h: u32, a: &[u8], b: &[u8]) -> f64 {
@@ -140,22 +122,16 @@ impl AsyncElement for SceneChange {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        Self::accept(upstream_caps)?;
+        RawStream::accept(upstream_caps, &FORMATS)?;
         Ok(upstream_caps.clone())
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::RawVideo { format, .. } if FORMATS.contains(format) => {
-                CapsSet::one(input.clone())
-            }
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        videofx::same_caps_constraint_for(&FORMATS)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.input = Some(Self::accept(absolute_caps)?);
-        self.configured = true;
+        self.input = Some(RawStream::accept(absolute_caps, &FORMATS)?);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -176,9 +152,8 @@ impl AsyncElement for SceneChange {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let Some((format, w, h, _)) = self.input else {
-                        return Err(G2gError::NotConfigured);
-                    };
+                    let input = self.input.as_ref().ok_or(G2gError::NotConfigured)?;
+                    let (format, w, h) = (input.format, input.width, input.height);
                     let src = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -227,7 +202,7 @@ impl AsyncElement for SceneChange {
 
 impl PadTemplates for SceneChange {
     fn pad_templates() -> Vec<PadTemplate> {
-        crate::videofx::pad_templates_for(&FORMATS)
+        videofx::pad_templates_for(&FORMATS)
     }
 }
 

@@ -704,13 +704,18 @@ impl AsyncElement for MediaCodecDec {
             }
 
             // `Any` when the stream declared no rate, never a guess.
-            let (out_framerate, out_pixel_aspect) = match &self.input_caps {
+            let (out_framerate, out_pixel_aspect, out_colorimetry) = match &self.input_caps {
                 Some(Caps::CompressedVideo {
                     framerate,
                     pixel_aspect,
+                    colorimetry,
                     ..
-                }) => (framerate.clone(), *pixel_aspect),
-                _ => (Rate::Any, g2g_core::PixelAspect::Any),
+                }) => (framerate.clone(), *pixel_aspect, *colorimetry),
+                _ => (
+                    Rate::Any,
+                    g2g_core::PixelAspect::Any,
+                    g2g_core::Colorimetry::UNKNOWN,
+                ),
             };
             for d in decoded {
                 let (new_caps, domain) = match d {
@@ -719,7 +724,13 @@ impl AsyncElement for MediaCodecDec {
                         width,
                         height,
                     } => (
-                        nv12_caps(width, height, out_framerate.clone(), out_pixel_aspect),
+                        nv12_caps(
+                            width,
+                            height,
+                            out_framerate.clone(),
+                            out_pixel_aspect,
+                            out_colorimetry,
+                        ),
                         MemoryDomain::System(SystemSlice::from_boxed(nv12)),
                     ),
                     // Zero-copy GPU path: convert the decoded AHardwareBuffer to an
@@ -834,14 +845,20 @@ fn image_to_nv12(img: &Image) -> Option<DecodedFrame> {
     })
 }
 
-fn nv12_caps(w: u32, h: u32, framerate: Rate, pixel_aspect: g2g_core::PixelAspect) -> Caps {
+fn nv12_caps(
+    w: u32,
+    h: u32,
+    framerate: Rate,
+    pixel_aspect: g2g_core::PixelAspect,
+    colorimetry: g2g_core::Colorimetry,
+) -> Caps {
     Caps::RawVideo {
         format: RawVideoFormat::Nv12,
         width: Dim::Fixed(w),
         height: Dim::Fixed(h),
         framerate,
         interlace: g2g_core::Interlace::Any,
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        colorimetry,
         pixel_aspect,
     }
 }
@@ -874,6 +891,7 @@ fn derive_output_caps(codec: VideoCodec, rgba: bool, input: &Caps) -> CapsSet {
             height,
             framerate,
             pixel_aspect,
+            colorimetry,
             ..
         } if *c == codec => CapsSet::one(Caps::RawVideo {
             format,
@@ -881,7 +899,11 @@ fn derive_output_caps(codec: VideoCodec, rgba: bool, input: &Caps) -> CapsSet {
             height: height.clone(),
             framerate: framerate.clone(),
             interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: if rgba {
+                g2g_core::Colorimetry::UNKNOWN
+            } else {
+                *colorimetry
+            },
             pixel_aspect: *pixel_aspect,
         }),
         _ => CapsSet::from_alternatives(Vec::new()),

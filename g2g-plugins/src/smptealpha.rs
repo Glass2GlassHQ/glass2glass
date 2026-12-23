@@ -16,7 +16,7 @@ use g2g_core::{
 };
 
 use crate::videoconvert::convert;
-use crate::videofx::{self, any_geometry, FilterState, PixelFilter};
+use crate::videofx::{self, any_geometry, FilterState, PixelFilter, RawStream};
 use crate::wipe::{
     Wipe, WipeTransition, BORDER_PROPERTY, DEPTH_PROPERTY, INVERT_PROPERTY, TYPE_PROPERTY,
 };
@@ -93,8 +93,8 @@ impl PixelFilter for SmpteAlpha {
         &mut self.state
     }
 
-    fn output_caps(&self, input: &Caps) -> Caps {
-        caps_with_alpha(input)
+    fn output_caps(&self, input: &RawStream) -> Result<Caps, G2gError> {
+        Ok(caps_with_alpha(&input.caps()))
     }
 
     fn apply_resized(

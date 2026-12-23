@@ -31,7 +31,7 @@ use g2g_core::{
 
 use crate::pixel::even_dims_required;
 use crate::videocrop::{crop, FORMATS};
-use crate::videofx::{self, FilterState, PixelFilter};
+use crate::videofx::{self, resized_caps, FilterState, PixelFilter};
 
 /// GStreamer's default `0/1`: no target ratio, so no cropping.
 const DEFAULT_ASPECT_NUMERATOR: i32 = 0;
@@ -206,7 +206,7 @@ impl AsyncElement for AspectRatioCrop {
         videofx::intercept_caps::<Self>(upstream_caps)
     }
 
-    /// Native `DerivedOutput`: the format and framerate survive, the geometry
+    /// Native `DerivedOutput`: every field but the geometry survives, which
     /// loses the insets the target ratio calls for. Only a fixed input geometry
     /// determines them, which is what the solver hands over.
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
@@ -216,19 +216,10 @@ impl AsyncElement for AspectRatioCrop {
                 format,
                 width: Dim::Fixed(w),
                 height: Dim::Fixed(h),
-                framerate,
                 ..
             } if FORMATS.contains(format) => {
                 let (out_w, out_h) = cropped_dims(aspect, *format, *w, *h);
-                CapsSet::one(Caps::RawVideo {
-                    format: *format,
-                    width: Dim::Fixed(out_w),
-                    height: Dim::Fixed(out_h),
-                    framerate: framerate.clone(),
-                    interlace: g2g_core::Interlace::Any,
-                    colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                    pixel_aspect: g2g_core::PixelAspect::Any,
-                })
+                CapsSet::one(resized_caps(input, Dim::Fixed(out_w), Dim::Fixed(out_h)))
             }
             _ => CapsSet::from_alternatives(Vec::new()),
         }))

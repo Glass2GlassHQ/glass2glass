@@ -29,13 +29,11 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::pixel::{chroma_420_size, frame_byte_size, planar_planes};
-use g2g_core::frame::Frame;
-use g2g_core::memory::SystemSlice;
+use crate::videofx::{self, FilterState, PixelFilter, RawStream};
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsPreferences, CapsSet, CapsTransform, ConfigureOutcome,
-    Dim, ElementMetadata, FieldTransform, G2gError, MemoryDomain, OutputSink, PadTemplate,
-    PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
-    RawVideoFormat, RawVideoShape,
+    AsyncElement, Caps, CapsConstraint, CapsPreferences, CapsTransform, ConfigureOutcome, Dim,
+    ElementMetadata, FieldTransform, G2gError, OutputSink, PadTemplate, PadTemplates,
+    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, RawVideoFormat, RawVideoShape,
 };
 
 pub(crate) const FORMATS: [RawVideoFormat; 13] = [
@@ -88,11 +86,6 @@ pub struct VideoScale {
     /// (a downstream capsfilter), the gst caps-driven idiom.
     target_w: u32,
     target_h: u32,
-    /// Format and dims of the configured input stream, updated by a
-    /// mid-stream `CapsChanged`. Carries the framerate so the output caps
-    /// preserve it (scaling is spatial only).
-    input: Option<(RawVideoFormat, u32, u32, Rate)>,
-    input_pixel_aspect: g2g_core::PixelAspect,
     // the ratio negotiation fixed downstream, `Any` when the output keeps the display aspect
     output_pixel_aspect: g2g_core::PixelAspect,
     /// Output dims resolved from the negotiated output caps, set by
@@ -100,10 +93,8 @@ pub struct VideoScale {
     /// until then, so `process` falls back to the properties and runners that
     /// don't deliver output caps keep the property-driven behavior.
     resolved: Option<(u32, u32)>,
-    configured: bool,
-    last_caps: Option<Caps>,
-    emitted: u64,
     method: ScaleMethod,
+    state: FilterState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -135,14 +126,10 @@ impl VideoScale {
         Self {
             target_w: target_width,
             target_h: target_height,
-            input: None,
-            input_pixel_aspect: g2g_core::PixelAspect::Any,
             output_pixel_aspect: g2g_core::PixelAspect::Any,
             resolved: None,
-            configured: false,
-            last_caps: None,
-            emitted: 0,
             method: ScaleMethod::Bilinear,
+            state: FilterState::new(),
         }
     }
 
@@ -161,31 +148,73 @@ impl VideoScale {
         self.resolved.unwrap_or((self.target_w, self.target_h))
     }
 
-    /// Validate a raw-video caps as a scalable input and return its format,
-    /// dims, and framerate.
-    fn accept_input(&self, caps: &Caps) -> Result<(RawVideoFormat, u32, u32, Rate), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok((*format, *w, *h, framerate.clone()))
-    }
-
     /// The configured target geometry must be non-zero.
     fn validate_target(&self) -> Result<(), G2gError> {
         if self.target_w == 0 || self.target_h == 0 {
             return Err(G2gError::CapsMismatch);
         }
         Ok(())
+    }
+}
+
+impl PixelFilter for VideoScale {
+    const FORMATS: &'static [RawVideoFormat] = &FORMATS;
+
+    fn state(&self) -> &FilterState {
+        &self.state
+    }
+
+    fn state_mut(&mut self) -> &mut FilterState {
+        &mut self.state
+    }
+
+    fn output_caps(&self, input: &RawStream) -> Result<Caps, G2gError> {
+        // Effective output geometry: caps-resolved (auto) or the configured
+        // target. Auto without a delivered output caps (a runner that doesn't
+        // call configure_output) is unfixed.
+        let (width, height) = self.out_dims();
+        if width == 0 || height == 0 {
+            return Err(G2gError::NotConfigured);
+        }
+        let pixel_aspect = match self.output_pixel_aspect {
+            g2g_core::PixelAspect::Any => crate::display_aspect::scaled_pixel_aspect(
+                input.width,
+                input.height,
+                input.pixel_aspect,
+                width,
+                height,
+            ),
+            pinned => pinned,
+        };
+        Ok(RawStream {
+            width,
+            height,
+            pixel_aspect,
+            ..input.clone()
+        }
+        .caps())
+    }
+
+    // every frame goes through `apply_resized`
+    fn apply(&mut self, _format: RawVideoFormat, _w: u32, _h: u32, _pixels: &mut [u8]) {}
+
+    fn apply_resized(
+        &mut self,
+        format: RawVideoFormat,
+        w: u32,
+        h: u32,
+        src: &[u8],
+    ) -> Option<Box<[u8]>> {
+        let (out_w, out_h) = self.out_dims();
+        Some(scale(
+            src,
+            format,
+            self.method,
+            w as usize,
+            h as usize,
+            out_w as usize,
+            out_h as usize,
+        ))
     }
 }
 
@@ -211,21 +240,7 @@ impl AsyncElement for VideoScale {
         // input side only: any supported raw format at the upstream
         // geometry. The output geometry is the configured target, declared
         // through `caps_constraint_as_transform`.
-        for format in FORMATS {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
+        videofx::intercept_caps::<Self>(upstream_caps)
     }
 
     /// Native `DerivedFields`: any supported raw input maps to the same
@@ -272,18 +287,12 @@ impl AsyncElement for VideoScale {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let (format, w, h, rate) = self.accept_input(absolute_caps)?;
         // In auto mode the output geometry comes from `configure_output`, not the
         // properties, so only validate a property-pinned target here.
         if !self.is_auto() {
             self.validate_target()?;
         }
-        self.input = Some((format, w, h, rate));
-        if let Caps::RawVideo { pixel_aspect, .. } = absolute_caps {
-            self.input_pixel_aspect = *pixel_aspect;
-        }
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
+        videofx::configure(self, absolute_caps)
     }
 
     /// Take the output geometry from the negotiated output caps when the
@@ -313,101 +322,7 @@ impl AsyncElement for VideoScale {
         packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let (format, in_w, in_h, rate) = match &self.input {
-                        Some((f, w, h, r)) => (*f, *w, *h, r.clone()),
-                        None => return Err(G2gError::NotConfigured),
-                    };
-                    let src = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if src.len() < frame_byte_size(format, in_w, in_h) {
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    // Effective output geometry: caps-resolved (auto) or the
-                    // configured target. Auto without a delivered output caps
-                    // (a runner that doesn't call configure_output) is unfixed.
-                    let (out_w, out_h) = self.out_dims();
-                    if out_w == 0 || out_h == 0 {
-                        return Err(G2gError::NotConfigured);
-                    }
-                    let scaled = scale(
-                        src,
-                        format,
-                        self.method,
-                        in_w as usize,
-                        in_h as usize,
-                        out_w as usize,
-                        out_h as usize,
-                    );
-
-                    let pixel_aspect = match self.output_pixel_aspect {
-                        g2g_core::PixelAspect::Any => crate::display_aspect::scaled_pixel_aspect(
-                            in_w,
-                            in_h,
-                            self.input_pixel_aspect,
-                            out_w,
-                            out_h,
-                        ),
-                        pinned => pinned,
-                    };
-                    let new_caps = Caps::RawVideo {
-                        format,
-                        width: Dim::Fixed(out_w),
-                        height: Dim::Fixed(out_h),
-                        framerate: rate,
-                        interlace: g2g_core::Interlace::Any,
-                        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                        pixel_aspect,
-                    };
-                    if self.last_caps.as_ref() != Some(&new_caps) {
-                        out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                            .await?;
-                        self.last_caps = Some(new_caps);
-                    }
-                    let out_frame = Frame {
-                        domain: MemoryDomain::System(SystemSlice::from_boxed(scaled)),
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    // The runner's transform arm always calls `configure_pipeline`
-                    // (input) then `configure_output` (output) immediately before
-                    // pushing this packet, whose caps `c` is the arm's pre-fixed
-                    // forward *output* (`forward_caps`), not a new input. Forward
-                    // it and record `last_caps` to suppress the duplicate emit
-                    // from the data path. Do NOT call `accept_input`: `c` carries
-                    // our output geometry, and adopting it as the input would make
-                    // the next frame scale from the wrong source dims (the stacked
-                    // auto-transform bug). The real input is already set by
-                    // `configure_pipeline`.
-                    out.push(PipelinePacket::CapsChanged(c.clone())).await?;
-                    self.last_caps = Some(c);
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                // Segment is control: forward unchanged.
-                PipelinePacket::Segment(seg) => {
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
+        videofx::drive(self, packet, out)
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -465,17 +380,7 @@ impl PadTemplates for VideoScale {
     /// Static superset: any supported raw format in at any geometry; the
     /// same formats out, narrowed to the configured target dims.
     fn pad_templates() -> Vec<PadTemplate> {
-        let any_geometry = |format| Caps::RawVideo {
-            format,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        };
-        let set = CapsSet::from_alternatives(FORMATS.map(any_geometry).to_vec());
-        Vec::from([PadTemplate::sink(set.clone()), PadTemplate::source(set)])
+        videofx::pad_templates::<Self>()
     }
 }
 
@@ -824,6 +729,7 @@ fn resample_plane16(
 mod tests {
     use super::*;
     use g2g_core::PassthroughFields;
+    use g2g_core::Rate;
 
     fn rgba_caps(w: u32, h: u32) -> Caps {
         Caps::RawVideo {

@@ -11,15 +11,15 @@ use core::future::Future;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
-    PropertySpec, Rate, RawVideoFormat,
+    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
+    PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    RawVideoFormat,
 };
 
 use crate::pixel::{frame_byte_size, luma_at};
+use crate::videofx::{self, RawStream};
 
 const FORMATS: [RawVideoFormat; 3] = [
     RawVideoFormat::I420,
@@ -39,8 +39,7 @@ pub struct VideoAnalyse {
     message: bool,
     luma_average: f64,
     luma_variance: f64,
-    input: Option<(RawVideoFormat, u32, u32, Rate)>,
-    configured: bool,
+    input: Option<RawStream>,
 }
 
 impl Default for VideoAnalyse {
@@ -56,7 +55,6 @@ impl VideoAnalyse {
             luma_average: 0.0,
             luma_variance: 0.0,
             input: None,
-            configured: false,
         }
     }
 
@@ -68,23 +66,6 @@ impl VideoAnalyse {
     /// Brightness variance of the last measured frame.
     pub fn luma_variance(&self) -> f64 {
         self.luma_variance
-    }
-
-    fn accept(caps: &Caps) -> Result<(RawVideoFormat, u32, u32, Rate), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok((*format, *w, *h, framerate.clone()))
     }
 
     fn measure(&mut self, format: RawVideoFormat, w: u32, h: u32, src: &[u8]) {
@@ -122,22 +103,16 @@ impl AsyncElement for VideoAnalyse {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        Self::accept(upstream_caps)?;
+        RawStream::accept(upstream_caps, &FORMATS)?;
         Ok(upstream_caps.clone())
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::RawVideo { format, .. } if FORMATS.contains(format) => {
-                CapsSet::one(input.clone())
-            }
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        videofx::same_caps_constraint_for(&FORMATS)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.input = Some(Self::accept(absolute_caps)?);
-        self.configured = true;
+        self.input = Some(RawStream::accept(absolute_caps, &FORMATS)?);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -159,7 +134,8 @@ impl AsyncElement for VideoAnalyse {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
                     if self.message {
-                        if let Some((format, w, h, _)) = self.input.clone() {
+                        if let Some(input) = &self.input {
+                            let (format, w, h) = (input.format, input.width, input.height);
                             if let Some(src) = frame.domain.as_system_slice() {
                                 if src.len() >= frame_byte_size(format, w, h) {
                                     self.measure(format, w, h, src);
@@ -170,7 +146,7 @@ impl AsyncElement for VideoAnalyse {
                     out.push(PipelinePacket::DataFrame(frame)).await?;
                 }
                 PipelinePacket::CapsChanged(c) => {
-                    if let Ok(input) = Self::accept(&c) {
+                    if let Ok(input) = RawStream::accept(&c, &FORMATS) {
                         self.input = Some(input);
                     }
                     out.push(PipelinePacket::CapsChanged(c)).await?;
@@ -209,6 +185,6 @@ static ANALYSE_PROPS: &[PropertySpec] =
 
 impl PadTemplates for VideoAnalyse {
     fn pad_templates() -> alloc::vec::Vec<PadTemplate> {
-        crate::videofx::pad_templates_for(&FORMATS)
+        videofx::pad_templates_for(&FORMATS)
     }
 }

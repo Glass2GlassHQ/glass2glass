@@ -46,8 +46,8 @@ use crate::mathf::{exp, powf};
 use crate::pixel::{
     carries_yuv, chroma_420_offsets, chroma_420_size, frame_byte_size, rgba_rb_offsets,
 };
+use crate::videofx::{self, FrameOutput, RawStream};
 use crate::yuvmatrix::{YuvRgbMatrix, SAMPLE_MAX};
-use g2g_core::frame::Frame;
 use g2g_core::memory::{DomainSet, MemoryDomainKind, SystemSlice};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, CapsTransform, ColorPrimaries, ColorRange,
@@ -99,7 +99,7 @@ pub struct Colorspace {
     /// The `colorimetry` property: the output colorimetry, whatever downstream
     /// negotiated. `None` takes it from the negotiated output caps.
     forced: Option<Colorimetry>,
-    input: Option<InputStream>,
+    input: Option<RawStream>,
     /// Colorimetry of the negotiated output caps, the target when `forced` is
     /// unset.
     negotiated: Colorimetry,
@@ -110,22 +110,7 @@ pub struct Colorspace {
     /// is what the tone map compresses down to reference white.
     hdr_peak_nits: u32,
     plan: Option<Plan>,
-    configured: bool,
-    last_caps: Option<Caps>,
-    emitted: u64,
-}
-
-/// Format, geometry, framerate and colorimetry of the stream being converted.
-/// The framerate rides through unchanged (this does not retime), so downstream
-/// sees a fixed rate rather than a `Rate::Any` a fixating peer would reject.
-#[derive(Clone, Debug)]
-struct InputStream {
-    format: RawVideoFormat,
-    width: u32,
-    height: u32,
-    framerate: Rate,
-    colorimetry: Colorimetry,
-    pixel_aspect: g2g_core::PixelAspect,
+    output: FrameOutput,
 }
 
 impl Colorspace {
@@ -139,9 +124,7 @@ impl Colorspace {
             target: Colorimetry::UNKNOWN,
             hdr_peak_nits: DEFAULT_HDR_PEAK_NITS,
             plan: None,
-            configured: false,
-            last_caps: None,
-            emitted: 0,
+            output: FrameOutput::default(),
         }
     }
 
@@ -172,33 +155,6 @@ impl Colorspace {
         self.plan = Some(Plan::build(source, target, f64::from(self.hdr_peak_nits))?);
         self.target = target;
         Ok(())
-    }
-
-    /// Validate a raw-video caps as a convertible input.
-    fn accept_input(caps: &Caps) -> Result<InputStream, G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            colorimetry,
-            pixel_aspect,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok(InputStream {
-            format: *format,
-            width: *w,
-            height: *h,
-            framerate: framerate.clone(),
-            colorimetry: *colorimetry,
-            pixel_aspect: *pixel_aspect,
-        })
     }
 }
 
@@ -957,21 +913,7 @@ impl AsyncElement for Colorspace {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        for format in FORMATS {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
+        videofx::intercept_formats(upstream_caps, &FORMATS)
     }
 
     /// The format and geometry pass through, so every field the solver knows
@@ -993,9 +935,8 @@ impl AsyncElement for Colorspace {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.input = Some(Self::accept_input(absolute_caps)?);
+        self.input = Some(RawStream::accept(absolute_caps, &FORMATS)?);
         self.rebuild_plan()?;
-        self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -1031,19 +972,10 @@ impl AsyncElement for Colorspace {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
+            let input = self.input.clone().ok_or(G2gError::NotConfigured)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let InputStream {
-                        format,
-                        width,
-                        height,
-                        framerate,
-                        pixel_aspect,
-                        ..
-                    } = self.input.clone().ok_or(G2gError::NotConfigured)?;
+                    let (format, width, height) = (input.format, input.width, input.height);
                     let bytes = frame
                         .domain
                         .require_system_bytes(g2g_core::log::short_type_name::<Self>())?;
@@ -1060,53 +992,18 @@ impl AsyncElement for Colorspace {
                         None => return Err(G2gError::NotConfigured),
                     };
 
-                    let new_caps = Caps::RawVideo {
-                        format,
-                        width: Dim::Fixed(width),
-                        height: Dim::Fixed(height),
-                        framerate,
-                        interlace: g2g_core::Interlace::Any,
+                    let caps = RawStream {
                         colorimetry: self.target,
-                        pixel_aspect,
-                    };
-                    if self.last_caps.as_ref() != Some(&new_caps) {
-                        out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                            .await?;
-                        self.last_caps = Some(new_caps);
+                        ..input
                     }
-                    let out_frame = Frame {
-                        domain: MemoryDomain::System(SystemSlice::from_boxed(converted)),
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
+                    .caps();
+                    let domain = MemoryDomain::System(SystemSlice::from_boxed(converted));
+                    self.output
+                        .send_frame(caps, domain, frame.timing, out)
+                        .await
                 }
-                PipelinePacket::CapsChanged(caps) => {
-                    // The runner's transform arm calls `configure_pipeline`
-                    // (input) then `configure_output` (output) immediately
-                    // before pushing this, whose caps is the arm's pre-fixed
-                    // forward *output*, not a new input. Forward it and record
-                    // it so the data path does not repeat it. Do not adopt it
-                    // as the input: both sides are `Caps::RawVideo`, so only
-                    // that ordering tells them apart.
-                    out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                    self.last_caps = Some(caps);
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Segment(segment) => {
-                    out.push(PipelinePacket::Segment(segment)).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
+                other => self.output.forward(other, out).await,
             }
-            Ok(())
         })
     }
 

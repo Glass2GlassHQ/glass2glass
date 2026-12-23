@@ -15,15 +15,14 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
-use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
-    MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Rate, RawVideoFormat,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec, RawVideoFormat,
 };
 
 use crate::pixel::rgba_rb_offsets;
+use crate::videofx::{self, resized_caps, FilterState, PixelFilter, RawStream};
 
 const FORMATS: [RawVideoFormat; 2] = [RawVideoFormat::Rgba8, RawVideoFormat::Bgra8];
 
@@ -72,10 +71,7 @@ pub struct VideoBox {
     left: i32,
     right: i32,
     fill: Fill,
-    input: Option<(RawVideoFormat, u32, u32, Rate)>,
-    configured: bool,
-    last_caps: Option<Caps>,
-    emitted: u64,
+    state: FilterState,
 }
 
 impl Default for VideoBox {
@@ -93,10 +89,7 @@ impl VideoBox {
             left: 0,
             right: 0,
             fill: Fill::Black,
-            input: None,
-            configured: false,
-            last_caps: None,
-            emitted: 0,
+            state: FilterState::new(),
         }
     }
 
@@ -118,23 +111,6 @@ impl VideoBox {
         self
     }
 
-    fn accept_input(&self, caps: &Caps) -> Result<(RawVideoFormat, u32, u32, Rate), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok((*format, *w, *h, framerate.clone()))
-    }
-
     /// Output geometry on an `in_w x in_h` frame, or `None` if the crop would
     /// consume the whole frame (a positive edge sum `>=` the extent).
     fn out_dims(&self, in_w: u32, in_h: u32) -> Option<(u32, u32)> {
@@ -145,6 +121,46 @@ impl VideoBox {
         } else {
             None
         }
+    }
+}
+
+impl PixelFilter for VideoBox {
+    const FORMATS: &'static [RawVideoFormat] = &FORMATS;
+
+    fn state(&self) -> &FilterState {
+        &self.state
+    }
+
+    fn state_mut(&mut self) -> &mut FilterState {
+        &mut self.state
+    }
+
+    fn output_caps(&self, input: &RawStream) -> Result<Caps, G2gError> {
+        let (width, height) = self
+            .out_dims(input.width, input.height)
+            .ok_or(G2gError::CapsMismatch)?;
+        Ok(RawStream {
+            width,
+            height,
+            ..input.clone()
+        }
+        .caps())
+    }
+
+    // every frame goes through `apply_resized`
+    fn apply(&mut self, _format: RawVideoFormat, _w: u32, _h: u32, _pixels: &mut [u8]) {}
+
+    fn apply_resized(
+        &mut self,
+        format: RawVideoFormat,
+        w: u32,
+        h: u32,
+        src: &[u8],
+    ) -> Option<Box<[u8]>> {
+        let (out_w, out_h) = self.out_dims(w, h)?;
+        Some(build_boxed(
+            format, src, w, h, self.left, self.top, out_w, out_h, self.fill,
+        ))
     }
 }
 
@@ -161,24 +177,10 @@ impl AsyncElement for VideoBox {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        for format in FORMATS {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
+        videofx::intercept_caps::<Self>(upstream_caps)
     }
 
-    /// Native `DerivedOutput`: same format and framerate, geometry adjusted by
+    /// Native `DerivedOutput`: the input caps with the geometry adjusted by
     /// the signed edge counts (shrunk by a crop, grown by a border). A crop that
     /// consumes the whole frame collapses to the empty set.
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
@@ -188,18 +190,9 @@ impl AsyncElement for VideoBox {
                 format,
                 width,
                 height,
-                framerate,
                 ..
             } if FORMATS.contains(format) => match (adjust(width, lr), adjust(height, tb)) {
-                (Some(w), Some(h)) => CapsSet::one(Caps::RawVideo {
-                    format: *format,
-                    width: w,
-                    height: h,
-                    framerate: framerate.clone(),
-                    interlace: g2g_core::Interlace::Any,
-                    colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                    pixel_aspect: g2g_core::PixelAspect::Any,
-                }),
+                (Some(w), Some(h)) => CapsSet::one(resized_caps(input, w, h)),
                 _ => CapsSet::from_alternatives(Vec::new()),
             },
             _ => CapsSet::from_alternatives(Vec::new()),
@@ -207,12 +200,9 @@ impl AsyncElement for VideoBox {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let (format, w, h, rate) = self.accept_input(absolute_caps)?;
         // Reject a crop that leaves nothing.
-        self.out_dims(w, h).ok_or(G2gError::CapsMismatch)?;
-        self.input = Some((format, w, h, rate));
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
+        self.output_caps(&RawStream::accept(absolute_caps, &FORMATS)?)?;
+        videofx::configure(self, absolute_caps)
     }
 
     fn process<'a>(
@@ -220,82 +210,7 @@ impl AsyncElement for VideoBox {
         packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let (format, in_w, in_h, rate) = match &self.input {
-                        Some((f, w, h, r)) => (*f, *w, *h, r.clone()),
-                        None => return Err(G2gError::NotConfigured),
-                    };
-                    let src = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let bytes = (in_w as usize) * (in_h as usize) * 4;
-                    if src.len() < bytes {
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    let (out_w, out_h) = self.out_dims(in_w, in_h).ok_or(G2gError::CapsMismatch)?;
-                    let boxed = build_boxed(
-                        format,
-                        &src[..bytes],
-                        in_w,
-                        in_h,
-                        self.left,
-                        self.top,
-                        out_w,
-                        out_h,
-                        self.fill,
-                    );
-
-                    let new_caps = Caps::RawVideo {
-                        format,
-                        width: Dim::Fixed(out_w),
-                        height: Dim::Fixed(out_h),
-                        framerate: rate,
-                        interlace: g2g_core::Interlace::Any,
-                        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                        pixel_aspect: g2g_core::PixelAspect::Any,
-                    };
-                    if self.last_caps.as_ref() != Some(&new_caps) {
-                        out.push(PipelinePacket::CapsChanged(new_caps.clone()))
-                            .await?;
-                        self.last_caps = Some(new_caps);
-                    }
-                    let out_frame = Frame {
-                        domain: MemoryDomain::System(SystemSlice::from_boxed(boxed)),
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    // `c` is the runner arm's forward *output* caps (it already
-                    // called configure_pipeline for our input). Forward it and
-                    // record last_caps to suppress the data path's duplicate
-                    // emit; do NOT accept_input, which would clobber the input
-                    // with our own (boxed) output and corrupt the next frame.
-                    out.push(PipelinePacket::CapsChanged(c.clone())).await?;
-                    self.last_caps = Some(c);
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Segment(seg) => {
-                    out.push(PipelinePacket::Segment(seg)).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
+        videofx::drive(self, packet, out)
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -459,23 +374,14 @@ fn build_boxed(
 
 impl PadTemplates for VideoBox {
     fn pad_templates() -> Vec<PadTemplate> {
-        let any_geometry = |format| Caps::RawVideo {
-            format,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        };
-        let set = CapsSet::from_alternatives(FORMATS.map(any_geometry).to_vec());
-        Vec::from([PadTemplate::sink(set.clone()), PadTemplate::source(set)])
+        videofx::pad_templates::<Self>()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::Rate;
 
     #[test]
     // Pixel offsets below are written as (row * width + col) * channels; keep

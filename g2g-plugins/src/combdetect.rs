@@ -16,7 +16,7 @@ use g2g_core::{
     Interlace, OutputSink, PadTemplate, PadTemplates, PipelinePacket, RawVideoFormat,
 };
 
-use crate::videofx::{self, FilterState, PixelFilter};
+use crate::videofx::{self, FilterState, PixelFilter, RawStream};
 
 pub(crate) const COMB_FORMATS: [RawVideoFormat; 4] = [
     RawVideoFormat::I420,
@@ -112,8 +112,8 @@ impl PixelFilter for CombDetect {
         &mut self.state
     }
 
-    fn output_caps(&self, input: &Caps) -> Caps {
-        progressive_caps(input)
+    fn output_caps(&self, input: &RawStream) -> Result<Caps, G2gError> {
+        Ok(progressive_caps(&input.caps()))
     }
 
     fn apply(&mut self, _format: RawVideoFormat, w: u32, h: u32, pixels: &mut [u8]) {

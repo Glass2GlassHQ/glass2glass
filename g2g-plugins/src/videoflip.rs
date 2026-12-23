@@ -27,7 +27,9 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::display_aspect::transpose_pixel_aspect;
 use crate::pixel::{frame_byte_size, planar_planes, tight_plane};
+use crate::videofx::{self, resized_caps, RawStream};
 use alloc::string::String;
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, LogName, LogSource};
@@ -37,9 +39,9 @@ use g2g_core::meta::OrientationSet;
 use g2g_core::tensor::TensorView;
 use g2g_core::{g2g_info, g2g_trace};
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError,
     MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, PushOutcome, Rate, RawVideoFormat, Reconfigure,
+    PropValue, PropertySpec, PushOutcome, RawVideoFormat, Reconfigure,
 };
 
 const FORMATS: [RawVideoFormat; 12] = [
@@ -67,10 +69,8 @@ const FORMATS: [RawVideoFormat; 12] = [
 #[derive(Debug)]
 pub struct VideoFlip {
     method: Orientation,
-    /// Format, dims, and framerate of the configured input stream, updated by
-    /// a mid-stream `CapsChanged`.
-    input: Option<(RawVideoFormat, u32, u32, Rate)>,
-    configured: bool,
+    /// The configured input stream.
+    input: Option<RawStream>,
     last_caps: Option<Caps>,
     emitted: u64,
     /// The orientations a downstream `Reconfigure::AbsorbOrientation` named,
@@ -87,7 +87,6 @@ impl VideoFlip {
         Self {
             method,
             input: None,
-            configured: false,
             last_caps: None,
             emitted: 0,
             absorbed_orientations: OrientationSet::EMPTY,
@@ -104,32 +103,20 @@ impl VideoFlip {
         self.absorbed_orientations.contains(self.method)
     }
 
-    fn accept_input(&self, caps: &Caps) -> Result<(RawVideoFormat, u32, u32, Rate), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(w),
-            height: Dim::Fixed(h),
-            framerate,
-            ..
-        } = caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if !FORMATS.contains(format) || *w == 0 || *h == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
+    fn accept_input(&self, caps: &Caps) -> Result<RawStream, G2gError> {
+        let input = RawStream::accept(caps, &FORMATS)?;
         // A 90-degree rotation transposes the frame, swapping the horizontal and
         // vertical chroma subsampling. That is fine for symmetric subsampling
         // (4:2:0, 4:4:4) but a transposed 4:2:2 is not a representable I422 layout,
         // so reject an asymmetric format under a dimension-swapping method.
         if self.method.swaps_dims() {
-            if let Some((hs, vs)) = format.chroma_shift() {
+            if let Some((hs, vs)) = input.format.chroma_shift() {
                 if hs != vs {
                     return Err(G2gError::CapsMismatch);
                 }
             }
         }
-        Ok((*format, *w, *h, framerate.clone()))
+        Ok(input)
     }
 
     /// Output geometry for the configured method: the quarter rotations and the
@@ -144,17 +131,21 @@ impl VideoFlip {
     }
 
     /// The caps this element emits for an input stream, under the mode it is in.
-    fn output_caps(&self, format: RawVideoFormat, w: u32, h: u32, rate: &Rate) -> Caps {
-        let (out_w, out_h) = self.output_dims(w, h);
-        Caps::RawVideo {
-            format,
-            width: Dim::Fixed(out_w),
-            height: Dim::Fixed(out_h),
-            framerate: rate.clone(),
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
+    fn output_caps(&self, input: &RawStream) -> Caps {
+        let (width, height) = self.output_dims(input.width, input.height);
+        let transposed = self.method.swaps_dims() && !self.describes();
+        let pixel_aspect = if transposed {
+            transpose_pixel_aspect(input.pixel_aspect)
+        } else {
+            input.pixel_aspect
+        };
+        RawStream {
+            width,
+            height,
+            pixel_aspect,
+            ..input.clone()
         }
+        .caps()
     }
 
     /// The descriptor-mode output for `frame`: the very same buffer, in the
@@ -295,8 +286,8 @@ impl VideoFlip {
         // The shape announced before the switch was the rotated one, which no
         // frame will now carry: a display sink configured on it would open a
         // window at the wrong size and rebuild it on the first frame.
-        if let Some((format, w, h, rate)) = self.input.clone() {
-            let caps = self.output_caps(format, w, h, &rate);
+        if let Some(input) = &self.input {
+            let caps = self.output_caps(input);
             if self.last_caps.as_ref() != Some(&caps) {
                 out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
             }
@@ -328,25 +319,11 @@ impl AsyncElement for VideoFlip {
         Self: 'a;
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        for format in FORMATS {
-            let candidate = Caps::RawVideo {
-                format,
-                width: Dim::Any,
-                height: Dim::Any,
-                framerate: Rate::Any,
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            };
-            if let Ok(narrowed) = upstream_caps.intersect(&candidate) {
-                return Ok(narrowed);
-            }
-        }
-        Err(G2gError::CapsMismatch)
+        videofx::intercept_formats(upstream_caps, &FORMATS)
     }
 
     /// Native `DerivedOutput`: any supported raw input maps to the same format
-    /// and framerate, with width and height swapped for the 90-degree
+    /// and colour, with width and height swapped for the 90-degree
     /// rotations and preserved otherwise. The 4:2:2 transpose check is deferred
     /// to configure.
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
@@ -356,40 +333,34 @@ impl AsyncElement for VideoFlip {
                 format,
                 width,
                 height,
-                framerate,
+                pixel_aspect,
                 ..
             } if FORMATS.contains(format) => {
-                let (out_w, out_h) = if swaps {
-                    (height.clone(), width.clone())
-                } else {
-                    (width.clone(), height.clone())
-                };
-                CapsSet::one(Caps::RawVideo {
-                    format: *format,
-                    width: out_w,
-                    height: out_h,
-                    framerate: framerate.clone(),
-                    interlace: g2g_core::Interlace::Any,
-                    colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                    pixel_aspect: g2g_core::PixelAspect::Any,
-                })
+                if !swaps {
+                    return CapsSet::one(input.clone());
+                }
+                let turned = transpose_pixel_aspect(*pixel_aspect);
+                let mut output = resized_caps(input, height.clone(), width.clone());
+                if let Caps::RawVideo { pixel_aspect, .. } = &mut output {
+                    *pixel_aspect = turned;
+                }
+                CapsSet::one(output)
             }
             _ => CapsSet::from_alternatives(Vec::new()),
         }))
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let (format, w, h, rate) = self.accept_input(absolute_caps)?;
-        self.input = Some((format, w, h, rate));
-        self.configured = true;
+        let input = self.accept_input(absolute_caps)?;
         g2g_info!(
             self,
             "configured {:?} {}x{} {:?}",
-            format,
-            w,
-            h,
+            input.format,
+            input.width,
+            input.height,
             self.method
         );
+        self.input = Some(input);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -407,22 +378,17 @@ impl AsyncElement for VideoFlip {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
+            let input = self.input.clone().ok_or(G2gError::NotConfigured)?;
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let (format, in_w, in_h, rate) = match &self.input {
-                        Some((f, w, h, r)) => (*f, *w, *h, r.clone()),
-                        None => return Err(G2gError::NotConfigured),
-                    };
+                    let (format, in_w, in_h) = (input.format, input.width, input.height);
 
                     // Announce the shape for the mode we are in. A sink's
                     // `AbsorbOrientation` lands on the first push this element
                     // makes, and the pre-send check holds that packet back, so
                     // the announcement is re-made under the mode it switched us
                     // to and no frame is ever rotated first.
-                    let new_caps = self.output_caps(format, in_w, in_h, &rate);
+                    let new_caps = self.output_caps(&input);
                     if self.last_caps.as_ref() != Some(&new_caps) {
                         let outcome = out
                             .push(PipelinePacket::CapsChanged(new_caps.clone()))
@@ -607,17 +573,7 @@ fn flip_method_to_str(m: Orientation) -> &'static str {
 
 impl PadTemplates for VideoFlip {
     fn pad_templates() -> Vec<PadTemplate> {
-        let any_geometry = |format| Caps::RawVideo {
-            format,
-            width: Dim::Any,
-            height: Dim::Any,
-            framerate: Rate::Any,
-            interlace: g2g_core::Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-        };
-        let set = CapsSet::from_alternatives(FORMATS.map(any_geometry).to_vec());
-        Vec::from([PadTemplate::sink(set.clone()), PadTemplate::source(set)])
+        videofx::pad_templates_for(&FORMATS)
     }
 }
 
@@ -760,6 +716,7 @@ fn flip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::{Dim, Rate};
 
     fn rgba_caps(w: u32, h: u32) -> Caps {
         Caps::RawVideo {

@@ -17,7 +17,7 @@ use g2g_core::{
 use resvg::tiny_skia::Transform;
 
 use crate::stillframe::MAX_ENCODED_BYTES;
-use crate::stillimage::StillImageOutput;
+use crate::stillimage::{still_decoder_constraint, StillImageOutput};
 use crate::videofx::any_geometry;
 
 const CLOSING_TAGS: [&[u8]; 2] = [b"</svg>", b"</svg:svg>"];
@@ -31,7 +31,6 @@ const CLOSING_TAGS: [&[u8]; 2] = [b"</svg>", b"</svg:svg>"];
 /// ```
 #[derive(Debug)]
 pub struct RsvgDec {
-    framerate: Option<Rate>,
     document: Vec<u8>,
     // parsed in vain, where a buffer ended at the closing tag of a nested element
     parsed_in_vain: usize,
@@ -48,7 +47,6 @@ impl Default for RsvgDec {
 impl RsvgDec {
     pub fn new() -> Self {
         Self {
-            framerate: None,
             document: Vec::new(),
             parsed_in_vain: 0,
             timing: FrameTiming::default(),
@@ -100,16 +98,8 @@ impl RsvgDec {
         let (width, height) = (rounded(tree.size().width()), rounded(tree.size().height()));
         let picture =
             crate::svgimage::render_premultiplied(tree, Transform::identity(), (width, height))?;
-        let framerate = self.framerate.as_ref().ok_or(G2gError::NotConfigured)?;
         self.output
-            .push_rgba(
-                out,
-                picture.take_demultiplied(),
-                width,
-                height,
-                framerate,
-                self.timing,
-            )
+            .push_rgba(out, picture.take_demultiplied(), width, height, self.timing)
             .await
     }
 }
@@ -138,36 +128,11 @@ impl AsyncElement for RsvgDec {
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::CompressedVideo {
-                codec: VideoCodec::Svg,
-                width,
-                height,
-                framerate,
-                ..
-            } => CapsSet::one(Caps::RawVideo {
-                format: RawVideoFormat::Rgba8,
-                width: width.clone(),
-                height: height.clone(),
-                framerate: framerate.clone(),
-                interlace: g2g_core::Interlace::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            }),
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        still_decoder_constraint(VideoCodec::Svg, RawVideoFormat::Rgba8)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let Caps::CompressedVideo {
-            codec: VideoCodec::Svg,
-            framerate,
-            ..
-        } = absolute_caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        self.framerate = Some(framerate.clone());
+        self.output.configure(absolute_caps, VideoCodec::Svg)?;
         Ok(ConfigureOutcome::Accepted)
     }
 

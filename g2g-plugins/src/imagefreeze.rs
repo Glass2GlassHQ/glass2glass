@@ -28,13 +28,14 @@ use alloc::vec::Vec;
 use g2g_core::caps::framerate_q16_from_fraction;
 use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsTransform, ConfigureOutcome, Dim, ElementMetadata,
-    FieldTransform, FrameTiming, G2gError, Interlace, OutputSink, PipelinePacket, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, RawVideoShape,
+    AsyncElement, Caps, CapsConstraint, CapsTransform, ConfigureOutcome, ElementMetadata,
+    FieldTransform, FrameTiming, G2gError, OutputSink, PipelinePacket, PropError, PropKind,
+    PropValue, PropertySpec, Rate, RawVideoShape,
 };
 
 use crate::compositor::frame_period_ns;
 use crate::numbuffers::{get_num_buffers, set_num_buffers};
+use crate::videofx::RawStream;
 
 /// gst `videotestsrc`-style still rate: the output framerate when the property
 /// is left alone.
@@ -56,7 +57,7 @@ pub struct ImageFreeze {
     /// Frames to emit before the run ends; `u64::MAX` is gst's `-1`
     /// (unlimited).
     num_buffers: u64,
-    input: Option<(RawVideoFormat, u32, u32)>,
+    input: Option<RawStream>,
     configured: bool,
     caps_sent: bool,
     /// Set once a frame has been taken as the still: every later input frame is
@@ -107,32 +108,19 @@ impl ImageFreeze {
         framerate_q16_from_fraction(numerator, denominator).unwrap_or(u32::MAX)
     }
 
-    fn accept_input(&self, caps: &Caps) -> Result<(RawVideoFormat, u32, u32), G2gError> {
-        let Caps::RawVideo {
-            format,
-            width: Dim::Fixed(width),
-            height: Dim::Fixed(height),
-            ..
-        } = caps
-        else {
+    fn accept_input(&self, caps: &Caps) -> Result<RawStream, G2gError> {
+        let Caps::RawVideo { format, .. } = caps else {
             return Err(G2gError::CapsMismatch);
         };
-        if *width == 0 || *height == 0 {
-            return Err(G2gError::CapsMismatch);
-        }
-        Ok((*format, *width, *height))
+        RawStream::accept(caps, &[*format])
     }
 
-    fn output_caps(&self, format: RawVideoFormat, width: u32, height: u32) -> Caps {
-        Caps::RawVideo {
-            format,
-            width: Dim::Fixed(width),
-            height: Dim::Fixed(height),
+    fn output_caps(&self, input: RawStream) -> Caps {
+        RawStream {
             framerate: Rate::Fixed(self.rate_q16()),
-            interlace: Interlace::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
+            ..input
         }
+        .caps()
     }
 }
 
@@ -205,14 +193,14 @@ impl AsyncElement for ImageFreeze {
                     if self.frozen {
                         return Ok(());
                     }
-                    let (format, width, height) = self.input.ok_or(G2gError::NotConfigured)?;
+                    let input = self.input.clone().ok_or(G2gError::NotConfigured)?;
                     self.frozen = true;
                     let mut domain = frame.domain;
                     // refcount the buffer once so each copy is a handle share,
                     // not a deep copy of the pixels.
                     domain.make_shareable();
                     if !self.caps_sent {
-                        let caps = self.output_caps(format, width, height);
+                        let caps = self.output_caps(input);
                         out.push(PipelinePacket::CapsChanged(caps)).await?;
                         self.caps_sent = true;
                     }
@@ -300,6 +288,7 @@ static IMAGEFREEZE_PROPS: &[PropertySpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use g2g_core::{Dim, Interlace, RawVideoFormat};
 
     fn caps(framerate: Rate) -> Caps {
         Caps::RawVideo {
@@ -344,10 +333,11 @@ mod tests {
             Some(PropValue::Fraction(30000, 1001)),
             "the fraction round-trips exactly, not through Q16"
         );
+        let input = element.accept_input(&caps(Rate::Any)).unwrap();
         let Caps::RawVideo {
             framerate: Rate::Fixed(q16),
             ..
-        } = element.output_caps(RawVideoFormat::Rgba8, 64, 32)
+        } = element.output_caps(input)
         else {
             panic!("raw video out");
         };
