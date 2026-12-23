@@ -39,6 +39,11 @@ const SOUND_ONLY_EDIT_RATE: Rational = Rational {
 };
 // gst's qtmux fills or cuts raw audio that drifts further than this from its timestamps
 const MAX_SOUND_DRIFT_NS: u64 = 40_000_000;
+const HOUR_NS: u64 = 3_600_000_000_000;
+// the pictures cut off silence that outlasts them, and a wrapped MPEG timestamp jumps by 26.5 hours
+const MAX_JUMP_BESIDE_PICTURE_NS: u64 = 24 * HOUR_NS;
+// nothing cuts off the silence of a file of sound
+const MAX_JUMP_OF_SOUND_ALONE_NS: u64 = HOUR_NS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PictureFormat {
@@ -84,60 +89,120 @@ impl InputFormat {
 }
 
 #[derive(Debug)]
+enum SoundRun {
+    // a sample count, so a long gap costs no memory
+    Silence(u64),
+    Samples(VecDeque<u8>),
+}
+
+#[derive(Debug)]
 struct SoundTrack {
     essence: SoundEssence,
     // held until the file's start time is known
     arrived: Vec<Frame>,
-    // samples waiting for their edit unit
-    pending: VecDeque<u8>,
+    // waiting for their edit unit
+    runs: VecDeque<SoundRun>,
+    pending_samples: u64,
     placed_samples: u64,
+    // how far this track's timestamps have jumped without a gap being written for it
+    jumped_ns: i128,
     ended: bool,
 }
 
 impl SoundTrack {
-    fn pending_samples(&self) -> u64 {
-        (self.pending.len() / self.essence.block_bytes()) as u64
+    fn new(essence: SoundEssence) -> Self {
+        Self {
+            essence,
+            arrived: Vec::new(),
+            runs: VecDeque::new(),
+            pending_samples: 0,
+            placed_samples: 0,
+            jumped_ns: 0,
+            ended: false,
+        }
     }
 
-    fn place(&mut self, bytes: &[u8], pts_ns: Option<u64>, start_ns: u64) {
-        let block = self.essence.block_bytes();
-        let samples_in = |ns: u64| {
-            let samples = u128::from(ns) * u128::from(self.essence.sample_rate);
-            ((samples + 500_000_000) / 1_000_000_000) as u64
-        };
+    fn samples_in(&self, ns: i128) -> i128 {
+        const SECOND_NS: i128 = 1_000_000_000;
+        (ns * i128::from(self.essence.sample_rate) + SECOND_NS / 2).div_euclid(SECOND_NS)
+    }
+
+    // how many samples after the last placed one `pts_ns` is, negative for an overlap
+    fn samples_ahead(&mut self, pts_ns: u64, start_ns: u64, max_jump_ns: u64) -> i128 {
+        let since_start_ns = i128::from(pts_ns) - i128::from(start_ns);
+        let placed = i128::from(self.placed_samples);
+        let ahead = self.samples_in(since_start_ns - self.jumped_ns) - placed;
+        if ahead.abs() <= self.samples_in(max_jump_ns.into()) {
+            return ahead;
+        }
+        let placed_ns = placed * 1_000_000_000 / i128::from(self.essence.sample_rate);
+        self.jumped_ns = since_start_ns - placed_ns;
+        g2g_warn!(
+            Target::category(short_type_name::<MxfMux>()),
+            "a sound timestamp jumps by {ahead} samples, its sound follows on without a gap"
+        );
+        0
+    }
+
+    fn place(&mut self, bytes: &[u8], pts_ns: Option<u64>, start_ns: u64, max_jump_ns: u64) {
+        let ahead = pts_ns.map_or(0, |pts_ns| {
+            self.samples_ahead(pts_ns, start_ns, max_jump_ns)
+        });
         // the first samples go exactly where their timestamp says
         let drift = match self.placed_samples {
             0 => 0,
-            _ => samples_in(MAX_SOUND_DRIFT_NS),
+            _ => self.samples_in(MAX_SOUND_DRIFT_NS.into()),
         };
-        let mut skipped = 0;
-        if let Some(pts_ns) = pts_ns {
-            let early = samples_in(start_ns.saturating_sub(pts_ns));
-            let at = samples_in(pts_ns.saturating_sub(start_ns));
-            if at > self.placed_samples + drift {
-                let silence = at - self.placed_samples;
-                self.pending
-                    .extend(core::iter::repeat_n(0, silence as usize * block));
-                self.placed_samples += silence;
-            } else if at + drift < self.placed_samples + early {
-                skipped = self.placed_samples + early - at;
-            }
+        let mut kept = bytes;
+        if ahead > drift {
+            self.queue(SoundRun::Silence(ahead as u64), ahead as u64);
+        } else if ahead < -drift {
+            let overlap_bytes = ahead.unsigned_abs() as usize * self.essence.block_bytes();
+            kept = &bytes[overlap_bytes.min(bytes.len())..];
         }
-        let skipped_bytes = bytes.len().min(skipped as usize * block);
-        let kept = &bytes[skipped_bytes..];
-        self.pending.extend(kept);
-        self.placed_samples += (kept.len() / block) as u64;
+        let samples = (kept.len() / self.essence.block_bytes()) as u64;
+        if samples > 0 {
+            self.queue(SoundRun::Samples(kept.iter().copied().collect()), samples);
+        }
+    }
+
+    fn queue(&mut self, run: SoundRun, samples: u64) {
+        self.runs.push_back(run);
+        self.pending_samples += samples;
+        self.placed_samples += samples;
     }
 
     // silence stands in for samples that never came
     fn take(&mut self, samples: u64) -> Vec<u8> {
-        let wanted = samples as usize * self.essence.block_bytes();
-        let mut bytes: Vec<u8> = self
-            .pending
-            .drain(..wanted.min(self.pending.len()))
-            .collect();
-        self.placed_samples += ((wanted - bytes.len()) / self.essence.block_bytes()) as u64;
-        bytes.resize(wanted, 0);
+        let block = self.essence.block_bytes();
+        let wanted_bytes = samples as usize * block;
+        let mut bytes = Vec::with_capacity(wanted_bytes);
+        while bytes.len() < wanted_bytes {
+            let left_bytes = wanted_bytes - bytes.len();
+            let left = (left_bytes / block) as u64;
+            match self.runs.front_mut() {
+                Some(SoundRun::Silence(run)) if *run > left => {
+                    *run -= left;
+                    bytes.resize(wanted_bytes, 0);
+                }
+                Some(SoundRun::Silence(run)) => {
+                    bytes.resize(bytes.len() + *run as usize * block, 0);
+                    self.runs.pop_front();
+                }
+                Some(SoundRun::Samples(run)) => {
+                    bytes.extend(run.drain(..left_bytes.min(run.len())));
+                    if run.is_empty() {
+                        self.runs.pop_front();
+                    }
+                }
+                None => {
+                    self.placed_samples += left;
+                    self.pending_samples += left;
+                    bytes.resize(wanted_bytes, 0);
+                }
+            }
+        }
+        self.pending_samples -= samples;
         bytes
     }
 }
@@ -217,13 +282,7 @@ impl MxfMux {
                     Route::Picture
                 }
                 InputFormat::Sound(essence) => {
-                    self.sounds.push(SoundTrack {
-                        essence,
-                        arrived: Vec::new(),
-                        pending: VecDeque::new(),
-                        placed_samples: 0,
-                        ended: false,
-                    });
+                    self.sounds.push(SoundTrack::new(essence));
                     Route::Sound(self.sounds.len() - 1)
                 }
             };
@@ -265,12 +324,16 @@ impl MxfMux {
         let Some(start_ns) = self.start_ns else {
             return Ok(());
         };
+        let max_jump_ns = match self.picture {
+            Some(_) => MAX_JUMP_BESIDE_PICTURE_NS,
+            None => MAX_JUMP_OF_SOUND_ALONE_NS,
+        };
         for sound in &mut self.sounds {
             for frame in core::mem::take(&mut sound.arrived) {
                 let bytes = frame
                     .domain
                     .require_system_slice(short_type_name::<Self>())?;
-                sound.place(bytes, frame.timing.pts(), start_ns);
+                sound.place(bytes, frame.timing.pts(), start_ns, max_jump_ns);
             }
         }
         Ok(())
@@ -347,14 +410,18 @@ impl MxfMux {
             .and_then(|picture| picture.frames.front());
         let due = next_picture.is_some_and(|frame| self.deadline.is_due(frame, now_ns));
         let full = |(sound, wanted): (&SoundTrack, &u64)| {
-            sound.ended || due || sound.pending_samples() >= *wanted
+            sound.ended || due || sound.pending_samples >= *wanted
         };
         let waits_for_picture = self.picture.is_some() && next_picture.is_none();
         if waits_for_picture || !self.sounds.iter().zip(&samples).all(full) {
             return None;
         }
         if self.picture.is_none() {
-            let most_left = self.sounds.iter().map(SoundTrack::pending_samples).max()?;
+            let most_left = self
+                .sounds
+                .iter()
+                .map(|sound| sound.pending_samples)
+                .max()?;
             if most_left == 0 {
                 return None;
             }
@@ -430,7 +497,7 @@ impl MxfMux {
         };
         let muxer = short_type_name::<Self>();
         for (index, sound) in self.sounds.iter().enumerate() {
-            let left = sound.pending_samples();
+            let left = sound.pending_samples;
             if left > 0 {
                 g2g_warn!(
                     Target::category(muxer),
@@ -692,13 +759,11 @@ mod tests {
     const START_NS: u64 = 1_000 * MS_NS;
 
     fn track() -> SoundTrack {
-        SoundTrack {
-            essence: SoundEssence::new(AudioFormat::PcmS16Le, 1, RATE).unwrap(),
-            arrived: Vec::new(),
-            pending: VecDeque::new(),
-            placed_samples: 0,
-            ended: false,
-        }
+        SoundTrack::new(SoundEssence::new(AudioFormat::PcmS16Le, 1, RATE).unwrap())
+    }
+
+    fn place(sound: &mut SoundTrack, bytes: &[u8], pts_ns: u64) {
+        sound.place(bytes, Some(pts_ns), START_NS, MAX_JUMP_BESIDE_PICTURE_NS);
     }
 
     fn ten_ms_of(sample: u8) -> Vec<u8> {
@@ -708,16 +773,16 @@ mod tests {
     #[test]
     fn sound_starts_where_its_timestamp_says() {
         let mut late = track();
-        late.place(&ten_ms_of(1), Some(START_NS + 5 * MS_NS), START_NS);
+        place(&mut late, &ten_ms_of(1), START_NS + 5 * MS_NS);
         assert_eq!(late.take(240), alloc::vec![0; 480]);
         assert_eq!(late.take(480), ten_ms_of(1));
 
         let mut early = track();
-        early.place(&ten_ms_of(1), Some(START_NS - 15 * MS_NS), START_NS);
-        assert_eq!(early.pending_samples(), 0);
-        early.place(&ten_ms_of(2), Some(START_NS - 5 * MS_NS), START_NS);
-        assert_eq!(early.pending_samples(), 240);
-        early.place(&ten_ms_of(3), Some(START_NS + 5 * MS_NS), START_NS);
+        place(&mut early, &ten_ms_of(1), START_NS - 15 * MS_NS);
+        assert_eq!(early.pending_samples, 0);
+        place(&mut early, &ten_ms_of(2), START_NS - 5 * MS_NS);
+        assert_eq!(early.pending_samples, 240);
+        place(&mut early, &ten_ms_of(3), START_NS + 5 * MS_NS);
         assert_eq!(early.take(240), alloc::vec![2; 480]);
         assert_eq!(early.take(480), ten_ms_of(3));
     }
@@ -725,18 +790,49 @@ mod tests {
     #[test]
     fn a_long_gap_is_filled_and_a_short_one_is_closed() {
         let mut sound = track();
-        sound.place(&ten_ms_of(1), Some(START_NS), START_NS);
-        sound.place(&ten_ms_of(2), Some(START_NS + 30 * MS_NS), START_NS);
-        assert_eq!(sound.pending_samples(), 960);
-        sound.place(&ten_ms_of(3), Some(START_NS + 100 * MS_NS), START_NS);
-        assert_eq!(sound.pending_samples(), 4800 + 480);
+        place(&mut sound, &ten_ms_of(1), START_NS);
+        place(&mut sound, &ten_ms_of(2), START_NS + 30 * MS_NS);
+        assert_eq!(sound.pending_samples, 960);
+        place(&mut sound, &ten_ms_of(3), START_NS + 100 * MS_NS);
+        assert_eq!(sound.pending_samples, 4800 + 480);
 
         // samples that come after silence was written for them are dropped
         let mut stalled = track();
         assert_eq!(stalled.take(4800).len(), 9600);
-        stalled.place(&ten_ms_of(1), Some(START_NS), START_NS);
-        assert_eq!(stalled.pending_samples(), 0);
-        stalled.place(&ten_ms_of(2), Some(START_NS + 100 * MS_NS), START_NS);
-        assert_eq!(stalled.pending_samples(), 480);
+        place(&mut stalled, &ten_ms_of(1), START_NS);
+        assert_eq!(stalled.pending_samples, 0);
+        place(&mut stalled, &ten_ms_of(2), START_NS + 100 * MS_NS);
+        assert_eq!(stalled.pending_samples, 480);
+    }
+
+    #[test]
+    fn a_long_gap_is_a_count_and_a_longer_jump_is_closed() {
+        const RATE_PER_HOUR: u64 = RATE as u64 * 3600;
+        let mut sound = track();
+        place(&mut sound, &ten_ms_of(1), START_NS);
+        place(&mut sound, &ten_ms_of(2), START_NS + 12 * HOUR_NS);
+        assert_eq!(sound.pending_samples, 12 * RATE_PER_HOUR + 480);
+        let held_bytes: usize = sound
+            .runs
+            .iter()
+            .map(|run| match run {
+                SoundRun::Silence(_) => 0,
+                SoundRun::Samples(bytes) => bytes.len(),
+            })
+            .sum();
+        assert_eq!(held_bytes, 2 * 960);
+
+        // one bad timestamp, then the good ones go on
+        let mut jumping = track();
+        for (sample, pts_ns) in [
+            (1, START_NS),
+            (2, START_NS + 72 * HOUR_NS),
+            (3, START_NS + 20 * MS_NS),
+        ] {
+            place(&mut jumping, &ten_ms_of(sample), pts_ns);
+        }
+        assert_eq!(jumping.pending_samples, 3 * 480);
+        let expected = [ten_ms_of(1), ten_ms_of(2), ten_ms_of(3)].concat();
+        assert_eq!(jumping.take(3 * 480), expected);
     }
 }

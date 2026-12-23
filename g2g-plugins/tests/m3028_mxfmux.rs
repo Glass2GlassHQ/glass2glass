@@ -5,10 +5,15 @@
 #![cfg(feature = "std")]
 
 use std::path::PathBuf;
+use std::task::{Context, Poll};
 
 use g2g_core::runtime::{parse_launch, run_graph};
-use g2g_core::PipelineClock;
+use g2g_core::{
+    AudioFormat, Caps, ChannelLayout, Frame, FrameTiming, G2gError, MultiInputElement, OutputSink,
+    PipelineClock, PipelinePacket, PushOutcome,
+};
 use g2g_plugins::mxfdemux::forwardable_tracks;
+use g2g_plugins::mxfmux::MxfMux;
 use g2g_plugins::registry::default_registry;
 
 const VIDEO: &str = "h264_640x480_bframes.h264";
@@ -209,4 +214,59 @@ async fn essences_without_a_mapping_are_refused() {
     let video = format!("filesrc location={} ! h264parse ! m. ", fixture(VIDEO));
     let two_pictures = format!("{video} {video} mxfmux name=m ! fakesink");
     assert!(run(&two_pictures).await.is_err());
+}
+
+#[derive(Default)]
+struct Written(Vec<u8>);
+
+impl OutputSink for Written {
+    fn poll_push(
+        &mut self,
+        _cx: &mut Context<'_>,
+        packet: &mut Option<PipelinePacket>,
+    ) -> Poll<Result<PushOutcome, G2gError>> {
+        if let Some(PipelinePacket::DataFrame(frame)) = packet.take() {
+            self.0.extend(frame.domain.as_system_slice().unwrap());
+        }
+        Poll::Ready(Ok(PushOutcome::Accepted))
+    }
+}
+
+#[tokio::test]
+async fn a_timestamp_days_ahead_writes_no_silence() {
+    const PIECE_NS: u64 = 100_000_000;
+    const PIECE_BYTES: usize = 4800 * 2;
+    const DAY_NS: u64 = 24 * 3600 * 1_000_000_000;
+    let mut mux = MxfMux::new(1);
+    let caps = Caps::Audio {
+        format: AudioFormat::PcmS16Le,
+        channels: 1,
+        sample_rate: 48_000,
+        channel_layout: ChannelLayout::UNSPECIFIED,
+    };
+    mux.configure_pipeline(0, &caps).unwrap();
+    let mut written = Written::default();
+    let timestamps = [0, PIECE_NS, 3 * DAY_NS, 3 * DAY_NS + PIECE_NS, 4 * PIECE_NS];
+    for (piece, pts_ns) in timestamps.into_iter().enumerate() {
+        let timing = FrameTiming {
+            pts_ns,
+            duration_ns: PIECE_NS,
+            ..FrameTiming::default()
+        };
+        let samples = vec![piece as u8 + 1; PIECE_BYTES];
+        let frame = Frame::from_system_bytes(samples, timing, piece as u64);
+        mux.process(0, PipelinePacket::DataFrame(frame), &mut written)
+            .await
+            .unwrap();
+    }
+    mux.process(0, PipelinePacket::Eos, &mut written)
+        .await
+        .unwrap();
+    let sound: Vec<u8> = klvs(&written.0)
+        .iter()
+        .filter(|(_, key, _)| *key == SOUND_KEY)
+        .flat_map(|(_, _, value)| value.to_vec())
+        .collect();
+    let expected: Vec<u8> = (1..=5).flat_map(|piece| vec![piece; PIECE_BYTES]).collect();
+    assert!(sound == expected, "{} bytes of sound", sound.len());
 }

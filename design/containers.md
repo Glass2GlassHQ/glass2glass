@@ -2412,7 +2412,10 @@ for its duration, so a picture track needs a frame rate in its caps. At
 30000/1001 the sample counts alternate as 1602, 1601, 1602, 1601, 1602. A file
 of sound has 25 edit units a second. The first picture's pts starts the file.
 Sound that starts later gets silence ahead of it, and samples from before it are
-dropped. A gap or overlap of over 40 ms is filled or cut. Sound that ends before
+dropped. A gap or overlap of over 40 ms is filled or cut. A timestamp that jumps
+further than an hour, or a day beside a picture track, is taken as a bad one: the
+track is resynchronized there, so its sound follows on with no silence, and a
+warning is logged. Sound that ends before
 the picture is padded, and sound past the last picture is dropped with a warning.
 A leading B-picture shown before the first stored picture moves sound early by
 its distance.
