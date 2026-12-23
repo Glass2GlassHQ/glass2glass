@@ -28,7 +28,7 @@ use stream_events::verdict::Difference::{
     WaitsForEos, WaitsForNextPicture, WritesEvents, WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
-use stream_events::verdict::Reason::{Deliberate, NewBug};
+use stream_events::verdict::Reason::Deliberate;
 use stream_events::verdict::{known, Known, Verdicts};
 
 // settings that give an element something to do, each checked beside its defaults
@@ -567,29 +567,22 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(IncludesCodingDelay),
     ),
     known(
-        "mfh264dec",
-        Scenario::Gap,
-        Only(&["h264-bframes", "h264-captions"]),
-        NewBug,
-    ),
-    known(
         "mfh264enc",
         Scenario::FlushingSeek,
         Every,
         Deliberate(KeepsHistory),
     ),
-    known("mfh264enc", Scenario::SegmentBack, Every, NewBug),
+    known(
+        "mfh264enc",
+        Scenario::SegmentBack,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
     known(
         "mfh264enc",
         Scenario::PlayAgainAfterEos,
         Every,
         Deliberate(KeepsHistory),
-    ),
-    known(
-        "mfh265dec",
-        Scenario::Gap,
-        Only(&["h265", "h265-captions"]),
-        NewBug,
     ),
 ];
 
