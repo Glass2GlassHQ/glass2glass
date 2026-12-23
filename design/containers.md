@@ -1313,9 +1313,18 @@ Opus audio packets as `Caps::Audio{Opus}` with the channel count refined from
 `OpusHead`. The container is auto-detectable through `typefind` "OggS" and
 `filesrc bytestream-format=auto`.
 
+A page's granule position names the end of the last packet on it. `StreamEmitter`
+counts packet durations up to it, and a position past the count is a gap: on a
+stream's first page the whole page starts later, as RFC 7845 4.5 allows, and on
+a later page the gap goes ahead of its last packet, as in gst's `oggdemux`. ffmpeg
+starts the next page at the position instead. A difference of up to a millisecond
+is a muxer's rounding and is passed over. The streams of a chained file after the
+first play on from the one before, wherever their positions start
+(`m3299_ogg_late_streams`).
+
 The VP8 mapping's `OVP80` stream-info header gives the coded size and frame
 rate, the header packets stay in the container, and each frame is timed by the
-count of shown frames before it, so an invisible frame takes no time. A Theora
+count of shown frames, so an invisible frame takes no time. A Theora
 stream's identification header gives the picture size and frame rate, and its
 three header packets go in band ahead of the frames, as Vorbis's do. Each
 packet is one frame period, and an empty packet, which repeats the previous

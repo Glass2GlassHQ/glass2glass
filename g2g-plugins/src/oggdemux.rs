@@ -73,12 +73,13 @@ use g2g_core::{
 };
 
 use crate::audioconvert::samples_to_ns;
-use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
 use crate::ogg::{
     last_granules, parse_theora_identification, parse_vp8_stream_info, theora_granule_frame_end,
     theora_keyframe, vp8_granule_frame_end, vp8_shows_frame, OggCodec, OggDemuxer,
-    OggLogicalStream,
+    OggLogicalStream, OggPacket, OggStreamInfo,
 };
+use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::opusparse::{packet_samples as opus_packet_samples, OPUS_RATE_HZ};
 use crate::outputselector::push_to_every_port;
 use crate::streamtags::{announced, send_held, tags_packet, HeldTags};
@@ -541,12 +542,12 @@ impl OggDemux {
         // chain: a chained file's physical streams play back to back on this
         // pad, in order.
         let chosen = self.selected_streams();
-        let mut batches: Vec<(usize, Vec<Vec<u8>>)> = Vec::new();
+        let mut batches: Vec<(usize, Vec<OggPacket>)> = Vec::new();
         for index in 0..self.demux.streams().len() {
             let taken = self
                 .demux
                 .stream_mut(index)
-                .map(|s| s.take_packets())
+                .map(|s| s.take_paged_packets())
                 .unwrap_or_default();
             if chosen.contains(&index) {
                 batches.push((index, taken));
@@ -559,7 +560,9 @@ impl OggDemux {
             if stream.chain() < self.emitter.chain() {
                 continue;
             }
+            let stream_chain = stream.chain();
             let ready = self.emitter.step(stream, packets);
+            let first_time_ns = ready.first_time_ns();
             // M862: a landing past the target cannot deliver the packets a
             // re-scan would, so nothing of this batch goes out (the codec
             // headers included: the re-seek sends them again) and the seek
@@ -576,6 +579,14 @@ impl OggDemux {
             }
             if let Some(seg) = ready.segment {
                 out.push(PipelinePacket::Segment(seg)).await?;
+            }
+            if let Some(start_ns) =
+                first_time_ns.filter(|_| stream_chain == 0 && !self.seek.is_seeking())
+            {
+                let opening = self.seek.opening_segment(start_ns);
+                if let Some(segment) = opening.filter(|segment| segment.start > 0) {
+                    out.push(PipelinePacket::Segment(segment)).await?;
+                }
             }
             if !ready.frames.is_empty() {
                 send_held(&mut self.held_tags, out).await?;
@@ -607,6 +618,16 @@ impl OggDemux {
     }
 }
 
+const MILLISECONDS_PER_SECOND: u32 = 1_000;
+
+// the rate an audio mapping's granule positions count at
+fn timeline_rate(info: OggStreamInfo) -> u32 {
+    match info.codec {
+        OggCodec::Opus => OPUS_RATE_HZ,
+        _ => info.sample_rate,
+    }
+}
+
 /// What one demux step produced for a logical bitstream: the refined caps (when
 /// they changed), the segment opening a chained physical stream, and the
 /// frames to forward, the in-band codec config first.
@@ -624,6 +645,13 @@ struct StreamReady {
     first_page_ns: Option<u64>,
 }
 
+impl StreamReady {
+    fn first_time_ns(&self) -> Option<u64> {
+        let mut timed = self.frames.iter().filter(|(_, _, config)| !config);
+        timed.next().map(|(_, timing, _)| timing.pts_ns)
+    }
+}
+
 /// The per-logical-bitstream half of the demux elements: caps announcement,
 /// in-band codec-config forwarding, and packet timing for each of the three
 /// mappings. [`OggDemux`] owns one for its selected stream, [`OggDemuxN`] one
@@ -632,12 +660,13 @@ struct StreamReady {
 struct StreamEmitter {
     /// Last caps announced, so an unchanged refinement is not re-emitted.
     last_caps: Option<Caps>,
-    /// Running stream-time (ns) of the next audio packet, accumulated from each
-    /// Opus packet's decoded duration (the demuxer carries no per-packet PTS).
-    /// FLAC and Vorbis time from `decoded_samples` instead.
-    pts_ns: u64,
+    // whether the first page placed the stream, which can start after the others
+    is_placed: bool,
+    // a chained stream plays on from the one before it, wherever its granule positions start
+    granule_origin: u64,
     /// Running count of decoded samples (per channel; 48 kHz incl. pre-skip for
-    /// Opus, the header rate otherwise) over the audio packets seen so far.
+    /// Opus, the header rate otherwise) over the audio packets seen so far and
+    /// the gaps the granule positions name between them.
     /// Compared against the end-of-stream granule position to trim the encoder
     /// padding off the final packet(s).
     decoded_samples: u64,
@@ -723,7 +752,6 @@ impl StreamEmitter {
     /// the Vorbis tables and the priming anchor carry over (same stream, same
     /// file).
     fn begin_resume(&mut self) {
-        self.pts_ns = 0;
         self.decoded_samples = 0;
         self.position_ns = 0;
         self.head_forwarded = false;
@@ -758,7 +786,7 @@ impl StreamEmitter {
 
     /// Turn this batch of `packets` from `stream` into the caps + frames to
     /// forward.
-    fn step(&mut self, stream: &OggLogicalStream, packets: Vec<Vec<u8>>) -> StreamReady {
+    fn step(&mut self, stream: &OggLogicalStream, packets: Vec<OggPacket>) -> StreamReady {
         let mut ready = StreamReady::default();
         let Some(info) = stream.info() else {
             return ready;
@@ -775,15 +803,12 @@ impl StreamEmitter {
             let Some((granule, prev)) = stream.resume_anchor() else {
                 return ready;
             };
-            let at = match codec {
-                OggCodec::Opus => samples_to_ns(granule, OPUS_RATE_HZ),
-                _ => samples_to_ns(granule, info.sample_rate),
-            };
+            let at = samples_to_ns(granule, timeline_rate(info));
             // The Vorbis timeline is the natural decode count less the initial
             // priming the anchor clips off the front, so add it back to get the
             // count the granule stands for.
             self.decoded_samples = granule.saturating_add(self.anchor_offset.unwrap_or(0));
-            self.pts_ns = at;
+            self.is_placed = true;
             self.position_ns = at.saturating_add(self.chain_offset_ns);
             // The first emitted packet laps against the packet the anchor page
             // ended on.
@@ -800,7 +825,7 @@ impl StreamEmitter {
         // Forward the codec config in-band once, before the first audio packet.
         // Codec config, not audio, so the decoder consumes it without emitting
         // PCM.
-        if !self.head_forwarded {
+        if !self.head_forwarded && !packets.is_empty() {
             let heads = in_band_headers(codec, stream);
             if !heads.is_empty() {
                 self.head_forwarded = true;
@@ -824,43 +849,45 @@ impl StreamEmitter {
             }
         }
         // Total decodable samples (incl. pre-skip); the tail beyond it is padding.
-        let end_granule = stream.end_granule();
-        let sample_rate = info.sample_rate;
+        let end_granule = stream
+            .end_granule()
+            .map(|end| end.saturating_sub(self.granule_origin));
+        let spans: Vec<u64> = packets
+            .iter()
+            .map(|packet| self.packet_samples(codec, &packet.data))
+            .collect();
         // Vorbis timeline anchor (M778): the first audio page's granule names
         // the timeline position after its last packet, so the excess of the
         // natural durations over it is initial priming, clipped off the front
         // (ffmpeg anchors the same way, as a negative first pts).
-        if codec == OggCodec::Vorbis && self.anchor_offset.is_none() {
-            if let (Some(t), Some((gp, n, eos))) =
-                (self.vorbis.as_ref(), stream.first_data_granule())
-            {
+        if codec == OggCodec::Vorbis && self.anchor_offset.is_none() && self.vorbis.is_some() {
+            if let Some((gp, count, eos)) = stream.first_data_granule() {
+                // the first packet counts half its block and decodes to nothing
+                let priming = spans.first().copied().unwrap_or(0);
+                let natural: u64 = spans.iter().take(count as usize).sum();
                 self.anchor_offset = if self.decoded_samples > 0 {
                     // Already streaming (a headerless mid-join): no anchor.
                     Some(0)
-                } else if eos {
-                    // The whole stream fits on one audio page, so that page's
-                    // granule is the end of the stream and says nothing about
-                    // the head: the only clip is the priming packet's own
-                    // `blocksize / 2`, which decodes to nothing (M971).
-                    let priming = packets
-                        .first()
-                        .and_then(|p| t.packet_blocksize(p))
-                        .unwrap_or(0);
-                    Some(u64::from(priming / 2))
+                } else if eos || gp >= natural.saturating_sub(priming) {
+                    // An end of stream page ends early for the padding, and a
+                    // stream that starts late ends its first page later.
+                    Some(priming)
                 } else {
-                    // Lapped natural durations over the first page's packets.
-                    let mut prev: Option<u32> = None;
-                    let mut cum = 0u64;
-                    for p in packets.iter().take(n as usize) {
-                        if let Some(c) = t.packet_blocksize(p) {
-                            cum = cum.saturating_add(u64::from((prev.unwrap_or(c) + c) / 4));
-                            prev = Some(c);
-                        }
-                    }
-                    Some(cum.saturating_sub(gp))
+                    Some(natural.saturating_sub(gp))
                 };
             }
         }
+        let clipped = self.anchor_offset.unwrap_or(0);
+        let ends = packets.iter().map(|packet| {
+            // a Vorbis stream whose setup scan failed has no durations to place
+            let granule = packet
+                .page_granule
+                .filter(|_| codec != OggCodec::Vorbis || self.vorbis.is_some())?;
+            granule.checked_add(clipped)
+        });
+        let ends = ends.collect();
+        let rounding = u64::from(timeline_rate(info) / MILLISECONDS_PER_SECOND);
+        let starts = self.packet_starts(self.decoded_samples, &spans, ends, rounding);
         let first_page_packets = stream
             .first_data_granule()
             .filter(|_| self.audio_packets_stepped == 0)
@@ -870,39 +897,12 @@ impl StreamEmitter {
             .audio_packets_stepped
             .saturating_add(packets.len() as u64);
         for (index, packet) in packets.into_iter().enumerate() {
-            let pkt_samples = match codec {
-                // Each Ogg-FLAC audio packet is one whole frame; its header
-                // carries the block size.
-                OggCodec::Flac => crate::flacparse::parse_frame_header(&packet)
-                    .map(|h| u64::from(h.block_size))
-                    .unwrap_or(0),
-                OggCodec::Opus => opus_packet_samples(&packet) as u64,
-                // Vorbis (M778): the lapped `(prev + cur) / 4` from the mode
-                // tables (the stream's first packet gets its nominal `bs / 2`
-                // while decoding to nothing; the anchor clips it off the front).
-                OggCodec::Vorbis => match self
-                    .vorbis
-                    .as_ref()
-                    .and_then(|t| t.packet_blocksize(&packet))
-                {
-                    Some(c) => {
-                        let s = u64::from((self.prev_blocksize.unwrap_or(c) + c) / 4);
-                        self.prev_blocksize = Some(c);
-                        s
-                    }
-                    None => 0,
-                },
-                _ => 0,
-            };
-            let decoded_before = self.decoded_samples;
-            self.decoded_samples = decoded_before.saturating_add(pkt_samples);
+            let pkt_samples = spans[index];
+            self.decoded_samples = starts[index].saturating_add(pkt_samples);
             // Anchored timeline position (M778): the Vorbis initial-priming
             // offset is clipped off the front; Opus / FLAC anchor at zero.
-            let off = self.anchor_offset.unwrap_or(0);
-            let anchored_before = decoded_before.saturating_sub(off);
-            let anchored_after = decoded_before
-                .saturating_add(pkt_samples)
-                .saturating_sub(off);
+            let anchored_before = starts[index].saturating_sub(clipped);
+            let anchored_after = self.decoded_samples.saturating_sub(clipped);
             // End-of-stream trim (Opus + Vorbis; FLAC carries no padding
             // convention): keep only the samples up to the final granule
             // position. A packet wholly past it is pure padding, so drop it; a
@@ -918,32 +918,16 @@ impl StreamEmitter {
             };
             // Sample-accurate at the header rate (per-packet rounding would
             // drift at non-48 kHz rates).
-            let ns = |s: u64| samples_to_ns(s, sample_rate);
-            let (pts_ns, duration_ns) = match codec {
-                OggCodec::Flac | OggCodec::Vorbis => {
-                    let pts = ns(anchored_before);
-                    (
-                        pts,
-                        ns(anchored_before.saturating_add(keep)).saturating_sub(pts),
-                    )
-                }
-                OggCodec::Opus => {
-                    let pts = self.pts_ns;
-                    self.pts_ns = pts.saturating_add(samples_to_ns(pkt_samples, OPUS_RATE_HZ));
-                    (pts, samples_to_ns(keep, OPUS_RATE_HZ))
-                }
-                _ => (0, 0),
-            };
+            let ns = |samples: u64| samples_to_ns(samples, timeline_rate(info));
+            let pts_ns = ns(anchored_before);
+            let duration_ns = ns(anchored_before.saturating_add(keep)).saturating_sub(pts_ns);
             // Where this chain's playable content ends on its own timeline: the
             // clamped decode position, less the pre-skip the decoder discards.
             // The next chain of a chained file starts there (M827).
             let playable = anchored_before
                 .saturating_add(keep)
                 .saturating_sub(u64::from(info.pre_skip));
-            self.playable_end_ns = match codec {
-                OggCodec::Opus => samples_to_ns(playable, OPUS_RATE_HZ),
-                _ => ns(playable),
-            };
+            self.playable_end_ns = ns(playable);
             // Chained physical streams share the output pad, so each chain's
             // timeline rides on the summed playable duration before it.
             let pts_ns = pts_ns.saturating_add(self.chain_offset_ns);
@@ -960,7 +944,7 @@ impl StreamEmitter {
                 first_page_ns = first_page_ns.saturating_add(duration_ns);
             }
             ready.frames.push((
-                packet,
+                packet.data,
                 FrameTiming {
                     pts_ns,
                     dts_ns: pts_ns,
@@ -974,11 +958,33 @@ impl StreamEmitter {
         ready
     }
 
+    fn packet_samples(&mut self, codec: OggCodec, packet: &[u8]) -> u64 {
+        match codec {
+            // Each Ogg-FLAC audio packet is one whole frame; its header
+            // carries the block size.
+            OggCodec::Flac => crate::flacparse::parse_frame_header(packet)
+                .map_or(0, |header| u64::from(header.block_size)),
+            OggCodec::Opus => opus_packet_samples(packet) as u64,
+            // Vorbis (M778): the lapped `(prev + cur) / 4` from the mode
+            // tables (the stream's first packet gets its nominal `bs / 2`
+            // while decoding to nothing; the anchor clips it off the front).
+            OggCodec::Vorbis => {
+                let timing = self.vorbis.as_ref();
+                let Some(current) = timing.and_then(|t| t.packet_blocksize(packet)) else {
+                    return 0;
+                };
+                let previous = self.prev_blocksize.replace(current).unwrap_or(current);
+                u64::from((previous + current) / 4)
+            }
+            _ => 0,
+        }
+    }
+
     // one frame per packet, timed by the count of shown frames before it, so an invisible (altref) frame takes no time
     fn step_vp8(
         &mut self,
         stream: &OggLogicalStream,
-        packets: Vec<Vec<u8>>,
+        packets: Vec<OggPacket>,
         ready: &mut StreamReady,
     ) {
         const INTERFRAME_BIT: u8 = 0x01;
@@ -988,13 +994,15 @@ impl StreamEmitter {
         let frames_to_ns = |frames: u64| {
             video_frames_to_ns(frames, vp8.framerate_numerator, vp8.framerate_denominator)
         };
-        for packet in packets {
+        let spans = packets
+            .iter()
+            .map(|packet| u64::from(vp8_shows_frame(&packet.data)));
+        let starts = self.video_starts(&packets, &spans.collect::<Vec<_>>(), vp8_granule_frame_end);
+        for (packet, shown_before) in packets.into_iter().zip(starts) {
+            let packet = packet.data;
             // the parser drops empty packets
             let frame_tag = packet[0];
-            let shown_before = self.shown_frames;
-            if vp8_shows_frame(&packet) {
-                self.shown_frames = shown_before.saturating_add(1);
-            }
+            self.shown_frames = shown_before.saturating_add(u64::from(vp8_shows_frame(&packet)));
             let start_ns = frames_to_ns(shown_before);
             let duration_ns = frames_to_ns(self.shown_frames).saturating_sub(start_ns);
             let pts_ns = start_ns.saturating_add(self.chain_offset_ns);
@@ -1014,14 +1022,71 @@ impl StreamEmitter {
         }
     }
 
+    fn video_starts(
+        &mut self,
+        packets: &[OggPacket],
+        spans: &[u64],
+        frame_end: impl Fn(u64) -> Option<u64>,
+    ) -> Vec<u64> {
+        let ends = packets
+            .iter()
+            .map(|packet| packet.page_granule.and_then(&frame_end));
+        self.packet_starts(self.shown_frames, spans, ends.collect(), 0)
+    }
+
+    // Where each packet starts, in the units of `spans`. `ends` has the end a page's granule position names for the last packet on it.
+    fn packet_starts(
+        &mut self,
+        mut position: u64,
+        spans: &[u64],
+        ends: Vec<Option<u64>>,
+        // muxers fed from a container with millisecond times round a granule position by up to one
+        rounding: u64,
+    ) -> Vec<u64> {
+        let gap_before = |position: u64, spans: &[u64], end: u64| {
+            let counted_end = spans
+                .iter()
+                .fold(position, |at, span| at.saturating_add(*span));
+            let gap = end.saturating_sub(counted_end);
+            Some(gap).filter(|gap| *gap > rounding).unwrap_or(0)
+        };
+        let first_page = ends
+            .iter()
+            .enumerate()
+            .find_map(|(last, end)| Some((last, (*end)?)));
+        if let Some((last, end)) = first_page.filter(|_| !self.is_placed) {
+            let late = gap_before(position, &spans[..=last], end);
+            match self.chain {
+                0 => position = position.saturating_add(late),
+                _ => self.granule_origin = late,
+            }
+        }
+        self.is_placed |= !spans.is_empty();
+        let mut starts = Vec::with_capacity(spans.len());
+        for (index, (span, end)) in spans.iter().zip(ends).enumerate() {
+            // gst's oggdemux puts a gap ahead of the last packet of the page that names it too
+            if let Some(end) = end {
+                let end = end.saturating_sub(self.granule_origin);
+                position =
+                    position.saturating_add(gap_before(position, &spans[index..=index], end));
+            }
+            starts.push(position);
+            position = position.saturating_add(*span);
+        }
+        starts
+    }
+
     // an empty packet repeats the last frame, so it takes its time but has nothing to decode
     fn step_theora(
         &mut self,
         stream: &OggLogicalStream,
-        packets: Vec<Vec<u8>>,
+        packets: Vec<OggPacket>,
         ready: &mut StreamReady,
     ) {
-        let Some(theora) = stream.head_header().and_then(parse_theora_identification) else {
+        let Some(header) = stream.head_header() else {
+            return;
+        };
+        let Some(theora) = parse_theora_identification(header) else {
             return;
         };
         let frames_to_ns = |frames: u64| {
@@ -1031,9 +1096,13 @@ impl StreamEmitter {
                 theora.framerate_denominator,
             )
         };
-        for packet in packets {
-            let start_ns = frames_to_ns(self.shown_frames);
-            self.shown_frames = self.shown_frames.saturating_add(1);
+        let spans = alloc::vec![1; packets.len()];
+        let frame_end = |granule: u64| theora_granule_frame_end(header, granule);
+        let starts = self.video_starts(&packets, &spans, frame_end);
+        for (packet, shown_before) in packets.into_iter().zip(starts) {
+            let packet = packet.data;
+            let start_ns = frames_to_ns(shown_before);
+            self.shown_frames = shown_before.saturating_add(1);
             let duration_ns = frames_to_ns(self.shown_frames).saturating_sub(start_ns);
             let pts_ns = start_ns.saturating_add(self.chain_offset_ns);
             self.playable_end_ns = start_ns.saturating_add(duration_ns);
@@ -1458,12 +1527,31 @@ pub struct OggDemuxN {
     emitted: u64,
     // a page's packets emit only once the whole page has parsed
     held_page_ns: Vec<Option<u64>>,
-    seek: DemuxSeek<(Vec<u8>, FrameTiming)>,
+    // the first chain opens with it, a later chain with a segment of its own
+    segment: SharedSegment,
+    // the runner's segment starts at 0, so a stream that does too sends none
+    starts_late: Option<bool>,
+    opening: OpeningUnits<OggUnit>,
+    seek: DemuxSeek<OggUnit>,
     guess: OggSeekGuess,
     tail: TailRead,
     // each logical stream's last granule, read from the tail of the file
     last_granules: Vec<(u32, u64)>,
+    // until the first unit shows where the stream starts, which the duration counts from
+    audio_end_ns: Option<u64>,
     duration_ns: Option<u64>,
+}
+
+#[derive(Debug)]
+struct OggUnit {
+    port: usize,
+    chain: u32,
+    payload: Vec<u8>,
+    timing: FrameTiming,
+    // the time of the first packet it goes ahead of, for config
+    opens_at_ns: u64,
+    // the decoder needs the in-band codec config whatever the seek target
+    config: bool,
 }
 
 fn video_frames_to_ns(frames: u64, numerator: u32, denominator: u32) -> u64 {
@@ -1504,17 +1592,18 @@ fn video_duration_ns(stream: &OggLogicalStream, last: u64) -> Option<u64> {
     (duration != u64::MAX).then_some(duration)
 }
 
-fn ogg_duration_ns(demux: &OggDemuxer, last_granules: &[(u32, u64)]) -> Option<u64> {
-    if demux.streams().iter().any(|stream| {
+fn has_audio(demux: &OggDemuxer) -> bool {
+    demux.streams().iter().any(|stream| {
         stream.info().is_some_and(|info| {
             matches!(
                 info.codec,
                 OggCodec::Opus | OggCodec::Vorbis | OggCodec::Flac
             )
         })
-    }) {
-        return audio_duration_ns(demux, last_granules);
-    }
+    })
+}
+
+fn longest_video_duration_ns(demux: &OggDemuxer, last_granules: &[(u32, u64)]) -> Option<u64> {
     demux
         .streams()
         .iter()
@@ -1528,7 +1617,7 @@ fn ogg_duration_ns(demux: &OggDemuxer, last_granules: &[(u32, u64)]) -> Option<u
 }
 
 // the end of the longest audio stream, from its last granule, as gst's oggdemux and ffmpeg read it
-fn audio_duration_ns(demux: &OggDemuxer, last_granules: &[(u32, u64)]) -> Option<u64> {
+fn audio_end_ns(demux: &OggDemuxer, last_granules: &[(u32, u64)]) -> Option<u64> {
     demux
         .streams()
         .iter()
@@ -1564,6 +1653,7 @@ impl OggDemuxN {
         let held_page_ns = alloc::vec![None; ports.len()];
         let held_tags = HeldTags::new(ports.len());
         let seek = DemuxSeek::for_ports(ports.len());
+        let segment = SharedSegment::new(ports.len());
         Self {
             demux: OggDemuxer::new(),
             ports,
@@ -1575,9 +1665,13 @@ impl OggDemuxN {
             held_tags,
             emitted: 0,
             held_page_ns,
+            segment,
+            starts_late: None,
+            opening: OpeningUnits::default(),
             seek,
             tail: TailRead::default(),
             last_granules: Vec::new(),
+            audio_end_ns: None,
             duration_ns: None,
             guess: OggSeekGuess::default(),
         }
@@ -1588,6 +1682,69 @@ impl OggDemuxN {
     pub fn with_bus(mut self, bus: BusHandle) -> Self {
         self.bus = Some(bus);
         self
+    }
+
+    async fn send_opening(
+        &mut self,
+        units: Vec<OggUnit>,
+        ended: bool,
+        out: &mut dyn MultiOutputSink,
+    ) -> Result<(), G2gError> {
+        let ports: Vec<u64> = (0..self.ports.len() as u64).collect();
+        let place = |unit: &OggUnit| UnitPlace {
+            track: unit.port as u64,
+            pts_ns: unit.timing.pts_ns,
+            dts_ns: unit.timing.dts_ns,
+        };
+        let places = units.iter().filter(|unit| !unit.config).map(place);
+        let places = places.collect();
+        for unit in self.opening.pass(units, &ports, places, ended) {
+            self.send(unit, out).await?;
+        }
+        if let Some(start_ns) = self.seek.stream_start_ns() {
+            if let Some(end_ns) = self.audio_end_ns.take() {
+                self.duration_ns = Some(end_ns.saturating_sub(start_ns));
+                self.seek.set_duration(self.duration_ns);
+            }
+        }
+        Ok(())
+    }
+
+    async fn send(&mut self, unit: OggUnit, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
+        let port = unit.port;
+        let video = is_video_codec(self.ports[port].codec);
+        let admitted = if unit.config {
+            Admitted::emit(unit)
+        } else {
+            let slot = self.ports[port].stream;
+            self.seek.note_track_unit(slot as u64, unit.timing.pts_ns);
+            let resync_point = unit.timing.keyframe || !video;
+            self.seek
+                .admit(port, unit.timing.pts_ns, resync_point, unit)
+        };
+        if let Some(seek_segment) = admitted.segment {
+            self.segment.restart_at(seek_segment);
+            for port in 0..self.ports.len() {
+                self.segment
+                    .send_before_unit(port, seek_segment.start, None, 0, out)
+                    .await?;
+            }
+        }
+        for unit in admitted {
+            let start_ns = self.opening.segment_start_ns(unit.opens_at_ns);
+            let starts_late = *self.starts_late.get_or_insert(start_ns > 0);
+            if unit.chain == 0 && starts_late && !self.seek.is_seeking() {
+                let pts_ns = unit.opens_at_ns;
+                self.segment
+                    .send_before_unit(port, start_ns, Some(pts_ns), 0, out)
+                    .await?;
+            }
+            self.held_tags.send(port, out).await?;
+            let frame = Frame::from_system_bytes(unit.payload, unit.timing, self.emitted);
+            self.emitted += 1;
+            out.push_to(port, PipelinePacket::DataFrame(frame)).await?;
+        }
+        Ok(())
     }
 
     fn resumable(&self) -> bool {
@@ -1741,6 +1898,10 @@ impl MultiOutputElement for OggDemuxN {
             .map(|_| ConfigureOutcome::Accepted)
     }
 
+    fn configure_liveness(&mut self, live: bool) {
+        self.opening.configure_liveness(live);
+    }
+
     fn seek_route(&self) -> Option<ElementSeekRoute> {
         Some(ElementSeekRoute::UpstreamBytes)
     }
@@ -1778,7 +1939,12 @@ impl MultiOutputElement for OggDemuxN {
                     self.guess.note_read(slice.len());
                     self.demux.push_data(slice);
                     if self.duration_ns.is_none() {
-                        self.duration_ns = ogg_duration_ns(&self.demux, &self.last_granules);
+                        self.duration_ns = if has_audio(&self.demux) {
+                            self.audio_end_ns = audio_end_ns(&self.demux, &self.last_granules);
+                            self.audio_end_ns
+                        } else {
+                            longest_video_duration_ns(&self.demux, &self.last_granules)
+                        };
                         self.seek.set_duration(self.duration_ns);
                     }
                 }
@@ -1788,6 +1954,7 @@ impl MultiOutputElement for OggDemuxN {
                 PipelinePacket::Flush => {
                     let ours = self.seek.dropping_input();
                     let forward = self.seek.on_flush();
+                    self.opening.flush();
                     self.guess.on_flush(ours);
                     if ours && self.seek.keeps_state() {
                         self.demux.resume_mid_stream();
@@ -1831,12 +1998,12 @@ impl MultiOutputElement for OggDemuxN {
             self.announce_tags();
             // Drain every logical bitstream first: one no port carries must not
             // accumulate packets for the length of the file.
-            let drained: Vec<(usize, Vec<Vec<u8>>)> = (0..self.demux.streams().len())
+            let drained: Vec<(usize, Vec<OggPacket>)> = (0..self.demux.streams().len())
                 .map(|i| {
                     let packets = self
                         .demux
                         .stream_mut(i)
-                        .map(|s| s.take_packets())
+                        .map(|s| s.take_paged_packets())
                         .unwrap_or_default();
                     (i, packets)
                 })
@@ -1844,6 +2011,7 @@ impl MultiOutputElement for OggDemuxN {
             // Route by slot, so a chained file's next physical stream continues
             // on the same ports (M827); a finished chain's leftovers are drained
             // above but no longer drive a port's timeline.
+            let mut units = Vec::new();
             for (index, packets) in drained {
                 let (chain, slot) = {
                     let stream = &self.demux.streams()[index];
@@ -1856,6 +2024,7 @@ impl MultiOutputElement for OggDemuxN {
                     continue;
                 }
                 let ready = self.emitters[port].step(&self.demux.streams()[index], packets);
+                let first_time_ns = ready.first_time_ns().unwrap_or(0);
                 // nothing of this batch goes out, the re-seek sends the codec headers again
                 if let Some(at) = ready
                     .resumed_at
@@ -1869,39 +2038,28 @@ impl MultiOutputElement for OggDemuxN {
                         .first_page_ns
                         .filter(|&page_ns| page_ns > 0 && page_ns <= MAX_HELD_PAGE_NS);
                 }
+                if ready.segment.is_some() {
+                    self.opening.stop_waiting();
+                    self.send_opening(core::mem::take(&mut units), true, out)
+                        .await?;
+                }
                 if let Some(caps) = ready.caps {
                     out.push_to(port, PipelinePacket::CapsChanged(caps)).await?;
                 }
                 if let Some(seg) = ready.segment {
                     out.push_to(port, PipelinePacket::Segment(seg)).await?;
                 }
-                if !ready.frames.is_empty() {
-                    self.held_tags.send(port, out).await?;
-                }
-                let video = is_video_codec(self.ports[port].codec);
-                for (payload, timing, config) in ready.frames {
-                    // the decoder needs the in-band codec config whatever the seek target
-                    let admitted = if config {
-                        Admitted::emit((payload, timing))
-                    } else {
-                        self.seek.note_track_unit(slot as u64, timing.pts_ns);
-                        let resync_point = timing.keyframe || !video;
-                        self.seek
-                            .admit(port, timing.pts_ns, resync_point, (payload, timing))
-                    };
-                    if let Some(seek_segment) = admitted.segment {
-                        for port in 0..self.ports.len() {
-                            out.push_to(port, PipelinePacket::Segment(seek_segment))
-                                .await?;
-                        }
-                    }
-                    for (payload, timing) in admitted {
-                        let frame = Frame::from_system_bytes(payload, timing, self.emitted);
-                        self.emitted += 1;
-                        out.push_to(port, PipelinePacket::DataFrame(frame)).await?;
-                    }
-                }
+                let frames = ready.frames.into_iter();
+                units.extend(frames.map(|(payload, timing, config)| OggUnit {
+                    opens_at_ns: if config { first_time_ns } else { timing.pts_ns },
+                    port,
+                    chain,
+                    payload,
+                    timing,
+                    config,
+                }));
             }
+            self.send_opening(units, ended, out).await?;
             if ended {
                 self.seek
                     .end_ports_and_wait_for_seek(self.ports.len(), out)

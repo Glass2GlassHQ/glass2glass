@@ -206,8 +206,12 @@ pub(crate) fn theora_granule_frame_end(header: &[u8], granule: u64) -> Option<u6
     let flags = crate::bereader::be_u16(header, 40)?;
     let shift = (flags >> 5) & 0x1f;
     let distance = granule & ((1 << shift) - 1);
-    // The pre-3.2.1 frame-index bias cancels when subtracting the first granule.
-    (granule >> shift).checked_add(distance)
+    let version = crate::bereader::be_u24(header, 7)?;
+    // libtheora before 3.2.1 counts the frames ahead of this one
+    let uncounted = u64::from(version < 0x03_02_01);
+    (granule >> shift)
+        .checked_add(distance)?
+        .checked_add(uncounted)
 }
 
 const THEORA_IDENTIFICATION_LEN: usize = 42;
@@ -258,6 +262,13 @@ pub struct OggStreamInfo {
     pub pre_skip: u16,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OggPacket {
+    pub(crate) data: Vec<u8>,
+    // set on the last packet a page completes, whose end the page's granule position names
+    pub(crate) page_granule: Option<u64>,
+}
+
 /// One logical bitstream of an Ogg file: its serial number, codec mapping,
 /// headers, granule anchors and demuxed packets. A grouped file carries several,
 /// interleaved page by page; [`OggDemuxer`] keeps one of these per serial.
@@ -298,7 +309,7 @@ pub struct OggLogicalStream {
     first_data: Option<(u64, u32, bool)>,
     /// Running count of audio packets or video frames that advance presentation.
     timeline_packets: u32,
-    completed: Vec<Vec<u8>>,
+    completed: Vec<OggPacket>,
     /// Mid-file landing in progress: set by `resume_mid_stream`, cleared
     /// by the first page carrying a granule position. While set, completed
     /// packets are dropped: a byte-seek can land inside a packet, and a page's
@@ -368,6 +379,11 @@ impl OggLogicalStream {
 
     /// Drain the elementary-stream packets demuxed so far.
     pub fn take_packets(&mut self) -> Vec<Vec<u8>> {
+        let packets = self.take_paged_packets().into_iter();
+        packets.map(|packet| packet.data).collect()
+    }
+
+    pub(crate) fn take_paged_packets(&mut self) -> Vec<OggPacket> {
         core::mem::take(&mut self.completed)
     }
 
@@ -660,6 +676,7 @@ impl OggLogicalStream {
             Vec::new()
         };
         let mut pos = table_end;
+        let completed_before = self.completed.len();
         // Packets completing on a landing page are dropped, the last one kept as
         // the anchor's lapping predecessor (M862).
         let mut dropped: Option<Vec<u8>> = None;
@@ -690,6 +707,9 @@ impl OggLogicalStream {
             self.resuming = false;
             self.resume_anchor = Some((gp, dropped.unwrap_or_default()));
         }
+        if let Some(last) = self.completed[completed_before..].last_mut() {
+            last.page_granule = Some(gp).filter(|gp| *gp != u64::MAX);
+        }
         // The first timestamped data page anchors the timeline.
         if self.first_data.is_none() && self.timeline_packets > 0 && gp != u64::MAX {
             self.first_data = Some((gp, self.timeline_packets, header_type & 0x04 != 0));
@@ -719,7 +739,7 @@ impl OggLogicalStream {
             } else {
                 self.packets_seen += 1;
                 self.timeline_packets = self.timeline_packets.saturating_add(1);
-                self.completed.push(packet);
+                self.complete(packet);
                 return;
             }
             self.packets_seen += 1;
@@ -757,7 +777,14 @@ impl OggLogicalStream {
         if self.info.map(|i| i.codec) != Some(OggCodec::Vp8) || vp8_shows_frame(&packet) {
             self.timeline_packets = self.timeline_packets.saturating_add(1);
         }
-        self.completed.push(packet);
+        self.complete(packet);
+    }
+
+    fn complete(&mut self, data: Vec<u8>) {
+        self.completed.push(OggPacket {
+            data,
+            page_granule: None,
+        });
     }
 }
 
