@@ -34,6 +34,7 @@ use alloc::vec::Vec;
 use g2g_core::caps::greatest_common_divisor;
 use g2g_core::{AudioFormat, G2gError, RawVideoFormat, TagList, VideoCodec};
 
+use crate::audioframe::AC3_MAX_FRAME_LEN;
 use crate::uncompressedvideo::{avi_raw_video, RawVideoStorage};
 
 use crate::riff::{
@@ -1311,7 +1312,8 @@ impl AviWriter {
                     return Err(G2gError::CapsMismatch);
                 }
                 let pcm_align = sample_frame_len(*format, *channels);
-                let align = pcm_align.unwrap_or(1);
+                let align =
+                    pcm_align.unwrap_or_else(|| compressed_block_align(*format, *sample_rate));
                 let byte_rate = match pcm_align {
                     Some(align) => *sample_rate as usize * align,
                     // A compressed stream's average rate is what it actually
@@ -1346,6 +1348,15 @@ impl AviWriter {
             return 0;
         }
         (bytes as u64 * NANOS_PER_SECOND / span_ns) as usize
+    }
+}
+
+// ffmpeg and gst take a chunk of an MP3 or AC-3 stream for as many frames as this fits into it
+fn compressed_block_align(format: AudioFormat, sample_rate: u32) -> usize {
+    match format {
+        AudioFormat::Mp3 => mp3_samples_per_frame(sample_rate) as usize,
+        AudioFormat::Ac3 => AC3_MAX_FRAME_LEN,
+        _ => 1,
     }
 }
 
@@ -1399,6 +1410,15 @@ fn samples_per_frame(period_ns: u64, sample_rate: u32) -> u32 {
     let samples = (period_ns as u128 * sample_rate as u128 + (NANOS_PER_SECOND as u128 / 2))
         / NANOS_PER_SECOND as u128;
     u32::try_from(samples).unwrap_or(u32::MAX).max(1)
+}
+
+fn mp3_samples_per_frame(sample_rate: u32) -> u32 {
+    const MPEG1_LOWEST_RATE_HZ: u32 = 32_000;
+    if sample_rate < MPEG1_LOWEST_RATE_HZ {
+        576
+    } else {
+        1152
+    }
 }
 
 #[cfg(test)]
