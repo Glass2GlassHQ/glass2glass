@@ -451,8 +451,8 @@ pub fn aligned_extent(extent: (u32, u32), granularity: (u32, u32)) -> (u32, u32)
 
 use crate::annexb::{h264_nal_type, h265_nal_layer_id, h265_nal_type, nal_units_any};
 
-use crate::displayorder::ReorderBuffer;
 pub use crate::displayorder::{H265DpbOccupancy, PictureMeta};
+use crate::displayorder::{ReorderBuffer, TimedPicture};
 use crate::h264dpb::{
     crop_rectangle, split_h264_pictures, FieldMark, H264DpbState, H264ParameterSetTable,
     H264Picture, H264SessionShape, RefPic, CHROMA_420_CROP_UNIT,
@@ -10150,7 +10150,8 @@ pub struct VulkanVideoPlayer {
     /// the cache under both this and `cache_capacity` (but never drops the frame
     /// just served).
     cache_byte_budget: usize,
-    /// Bytes one decoded RGBA frame occupies (`w * h * 4`), for the byte budget.
+    /// Bytes one decoded RGBA frame occupies (8-bit color as
+    /// `Rgba8`, 10-bit as `Rgba16Float`), for the byte budget.
     bytes_per_frame: usize,
     /// When set, a decode range caches every traversed picture, not just the
     /// target, so a later backward scrub within the same GOP is free (at the cost
@@ -10241,6 +10242,11 @@ impl VulkanVideoPlayer {
             }
             _ => return Err(VulkanVideoError::UnsupportedStream),
         };
+        let picture_format = match &session {
+            PlayerSession::H264(session) => session.picture_format,
+            PlayerSession::H265(session) => session.picture_format,
+        };
+        let rgba_pixel_bytes = 4 * format_bytes_per_sample(picture_format) as usize;
         let index = decoder.index_pictures(&stream)?;
         // Display order: POC is only comparable within a coded video sequence (it
         // resets at each IDR), so order by (GOP number, POC) with GOPs in decode
@@ -10269,7 +10275,7 @@ impl VulkanVideoPlayer {
             lru: alloc::collections::VecDeque::new(),
             cache_capacity: Self::DEFAULT_CACHE_CAPACITY,
             cache_byte_budget: Self::DEFAULT_CACHE_BYTE_BUDGET,
-            bytes_per_frame: (width as usize) * (height as usize) * 4,
+            bytes_per_frame: (width as usize) * (height as usize) * rgba_pixel_bytes,
             cache_traversed: false,
             decoded_up_to: None,
             decode_calls: 0,
@@ -11416,12 +11422,14 @@ pub struct VulkanVideoDec {
     /// The display-order reorder buffer for the system path (H.264 / H.265). Holds
     /// decoded frames until their display position is settled; emptied on `Eos`,
     /// a reconfig boundary, and `Flush`. Unused on the AV1 / GPU-texture paths.
-    reorder: ReorderBuffer<(FrameTiming, Nv12Frame)>,
+    reorder: ReorderBuffer<TimedPicture<Nv12Frame>>,
     /// The GPU-texture path's display-order buffer (H.264 / H.265): the same
     /// (coded-video-sequence, POC) reorder over `wgpu::Texture` payloads, fed
     /// synchronously by `decode_push_to_textures` (metas pair 1:1, no FIFO).
     /// AV1's texture path needs none: its display order is the op order.
-    reorder_tex: ReorderBuffer<(FrameTiming, wgpu::Texture)>,
+    reorder_tex: ReorderBuffer<TimedPicture<wgpu::Texture>>,
+    // of the last picture that codes fields, so a deinterlacer keeps its window through the others
+    latched_interlace: g2g_core::Interlace,
     /// The reorder depth the current stream asks for (`ensure_decoder` derives it
     /// from the parameter sets).
     reorder_hold: usize,
@@ -11580,6 +11588,7 @@ impl VulkanVideoDec {
             pending_meta: alloc::collections::VecDeque::new(),
             reorder: ReorderBuffer::new(),
             reorder_tex: ReorderBuffer::new(),
+            latched_interlace: g2g_core::Interlace::Any,
             reorder_hold: 0,
             low_latency: false,
             device_index: None,
@@ -11924,10 +11933,17 @@ impl VulkanVideoDec {
     /// timing, emitting a `CapsChanged` first when the geometry changes.
     async fn emit_one_nv12(
         &mut self,
-        src_timing: FrameTiming,
-        f: Nv12Frame,
+        shown: TimedPicture<Nv12Frame>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
+        let TimedPicture {
+            timing: src_timing,
+            interlace,
+            picture: f,
+        } = shown;
+        if interlace.is_interleaved() {
+            self.latched_interlace = interlace;
+        }
         let input = self.input_stamps.take(src_timing.pts_ns);
         if !input.segment_presents(src_timing.pts_ns) {
             g2g_core::g2g_log!(
@@ -11943,7 +11959,7 @@ impl VulkanVideoDec {
             width: Dim::Fixed(f.width),
             height: Dim::Fixed(f.height),
             framerate: self.framerate.clone(),
-            interlace: g2g_core::Interlace::Any,
+            interlace: self.latched_interlace,
             // The two planes leave the decoder unconverted, so the stream's own
             // colour description applies to these samples.
             colorimetry: self.stream_colorimetry,
@@ -11999,7 +12015,12 @@ impl VulkanVideoDec {
             // balance keeps one queued timing per in-flight picture, so a retired
             // frame always has one.
             let src_timing = self.pending_timings.pop_front().unwrap_or_default();
-            self.emit_one_nv12(src_timing, f, out).await?;
+            let shown = TimedPicture {
+                timing: src_timing,
+                interlace: g2g_core::Interlace::Any,
+                picture: f,
+            };
+            self.emit_one_nv12(shown, out).await?;
         }
         Ok(())
     }
@@ -12028,14 +12049,22 @@ impl VulkanVideoDec {
                     discards_prior_pictures: false,
                     dpb: None,
                     is_field_pair: false,
+                    interlace: g2g_core::Interlace::Any,
                 },
             ));
-            let release = self.reorder.push(&meta, (timing, f));
-            for (dropped_timing, _) in release.dropped {
-                self.input_stamps.take(dropped_timing.pts_ns);
+            let release = self.reorder.push(
+                &meta,
+                TimedPicture {
+                    timing,
+                    interlace: meta.interlace,
+                    picture: f,
+                },
+            );
+            for dropped in release.dropped {
+                self.input_stamps.take(dropped.timing.pts_ns);
             }
-            for (t, rf) in release.output {
-                self.emit_one_nv12(t, rf, out).await?;
+            for shown in release.output {
+                self.emit_one_nv12(shown, out).await?;
             }
         }
         Ok(())
@@ -12045,8 +12074,8 @@ impl VulkanVideoDec {
     /// stream or a reconfig boundary), then clear its CVS state.
     async fn drain_reorder(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let leftover = self.reorder.flush();
-        for (t, rf) in leftover {
-            self.emit_one_nv12(t, rf, out).await?;
+        for shown in leftover {
+            self.emit_one_nv12(shown, out).await?;
         }
         self.reorder.reset();
         Ok(())
@@ -12057,10 +12086,18 @@ impl VulkanVideoDec {
     /// old-geometry stragglers emit against their own caps).
     async fn emit_textures(
         &mut self,
-        textures: alloc::vec::Vec<(FrameTiming, wgpu::Texture)>,
+        textures: alloc::vec::Vec<TimedPicture<wgpu::Texture>>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        for (timing, tex) in textures {
+        for TimedPicture {
+            timing,
+            interlace,
+            picture: tex,
+        } in textures
+        {
+            if interlace.is_interleaved() {
+                self.latched_interlace = interlace;
+            }
             let input = self.input_stamps.take(timing.pts_ns);
             if !input.segment_presents(timing.pts_ns) {
                 g2g_core::g2g_log!(
@@ -12099,7 +12136,7 @@ impl VulkanVideoDec {
                 width: Dim::Fixed(w),
                 height: Dim::Fixed(h),
                 framerate: self.framerate.clone(),
-                interlace: g2g_core::Interlace::Any,
+                interlace: self.latched_interlace,
                 colorimetry,
                 pixel_aspect: self.input_pixel_aspect,
             };
@@ -12533,7 +12570,14 @@ impl AsyncElement for VulkanVideoDec {
                                 }
                             };
                             self.recovery.decoded();
-                            let paired = textures.into_iter().map(|t| (src_timing, t)).collect();
+                            let paired = textures
+                                .into_iter()
+                                .map(|picture| TimedPicture {
+                                    timing: src_timing,
+                                    interlace: g2g_core::Interlace::Any,
+                                    picture,
+                                })
+                                .collect();
                             self.emit_textures(paired, out).await?;
                         } else {
                             // H.264 / H.265: stream each AU through the DPB (state
@@ -12554,9 +12598,16 @@ impl AsyncElement for VulkanVideoDec {
                             let timings = self.frame_timings(&metas, src_timing);
                             let mut ready = alloc::vec::Vec::new();
                             for ((meta, tex), timing) in metas.iter().zip(textures).zip(timings) {
-                                let release = self.reorder_tex.push(meta, (timing, tex));
-                                for (dropped_timing, _) in release.dropped {
-                                    self.input_stamps.take(dropped_timing.pts_ns);
+                                let release = self.reorder_tex.push(
+                                    meta,
+                                    TimedPicture {
+                                        timing,
+                                        interlace: meta.interlace,
+                                        picture: tex,
+                                    },
+                                );
+                                for dropped in release.dropped {
+                                    self.input_stamps.take(dropped.timing.pts_ns);
                                 }
                                 ready.extend(release.output);
                             }
@@ -14331,7 +14382,7 @@ mod tests {
         reset.pic_order_cnt_lsb = RESET_FRAME_POC_LSB;
         let order = h264_picture_order(&mut poc, &reset, &sps);
         assert!(order.memory_reset);
-        let meta = h264_picture_meta(&reset, &order);
+        let meta = h264_picture_meta(&reset, &order, &sps);
         assert!(meta.is_keyframe, "it starts a new output group");
         assert!(
             !meta.discards_prior_pictures,
@@ -14349,11 +14400,11 @@ mod tests {
             ..TestSps::default()
         });
         let mut idr = idr_slice(&sps);
-        assert!(!h264_picture_meta(&idr, &plain_order()).discards_prior_pictures);
+        assert!(!h264_picture_meta(&idr, &plain_order(), &sps).discards_prior_pictures);
         let mut marking = idr.ref_pic_marking.expect("the IDR's marking was parsed");
         marking.no_output_of_prior_pics = true;
         idr.ref_pic_marking = Some(marking);
-        assert!(h264_picture_meta(&idr, &plain_order()).discards_prior_pictures);
+        assert!(h264_picture_meta(&idr, &plain_order(), &sps).discards_prior_pictures);
     }
 
     fn plain_order() -> H264PictureOrder {

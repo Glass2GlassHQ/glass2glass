@@ -70,8 +70,9 @@ use g2g_core::log::{short_type_name, Target};
 use g2g_core::memory::{CudaKeepAlive, DomainSet, GpuDevice, MemoryDomainKind, OwnedCudaBuffer};
 use g2g_core::{
     AllocationParams, AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
-    ElementMetadata, G2gError, HardwareError, MemoryDomain, OutputSink, PadTemplate, PadTemplates,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
+    ElementMetadata, G2gError, HardwareError, Interlace, MemoryDomain, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
+    RawVideoFormat, VideoCodec,
 };
 
 /// Number of decode surfaces the parser cycles through. Also the cap on the
@@ -124,6 +125,8 @@ pub struct NvDec {
     /// Caps of the last frame emitted; a decoded frame whose format / geometry
     /// differs (a mid-stream resolution or bit-depth change) re-announces.
     last_caps: Option<Caps>,
+    // of the last picture that codes fields, so a deinterlacer keeps its window through the others
+    latched_interlace: Interlace,
     /// Latest input caps, refined mid-stream with the parser's VUI colorimetry.
     input_caps: Option<Caps>,
     /// Frames the parser holds back before displaying (`CUVIDPARSERPARAMS::
@@ -213,6 +216,7 @@ struct ReadyFrame {
     buffer: OwnedCudaBuffer,
     pts_ns: u64,
     format: RawVideoFormat,
+    interlace: Interlace,
 }
 
 const VP9_REFERENCE_SLOTS: usize = 8;
@@ -402,6 +406,7 @@ impl NvDec {
             parameter_sets: LatestParameterSets::default(),
             resend_parameter_sets: false,
             last_caps: None,
+            latched_interlace: Interlace::Any,
             input_caps: None,
             max_display_delay: DEFAULT_MAX_DISPLAY_DELAY,
             num_output_surfaces: DEFAULT_NUM_OUTPUT_SURFACES,
@@ -585,7 +590,7 @@ impl NvDec {
             width: Dim::Fixed(w),
             height: Dim::Fixed(h),
             framerate: self.framerate.clone(),
-            interlace: g2g_core::Interlace::Any,
+            interlace: self.latched_interlace,
             colorimetry,
             pixel_aspect,
         }
@@ -863,6 +868,9 @@ impl NvDec {
                 continue;
             }
             self.input_stamps.send_segments_before(&input, out).await?;
+            if f.interlace.is_interleaved() {
+                self.latched_interlace = f.interlace;
+            }
             // Announce the frame's own format / geometry, so a mid-stream
             // resolution or bit-depth change re-announces before its first frame.
             let caps = self.frame_caps(f.format, f.buffer.width, f.buffer.height);
@@ -1392,7 +1400,12 @@ extern "C" fn handle_display(user: *mut core::ffi::c_void, disp: *mut ffi::Parse
     proc.unpaired_field = (d.repeat_first_field < 0) as i32;
     match map_picture(state, d.picture_index, &mut proc, d.timestamp as u64) {
         Ok(frame) => {
-            state.ready.push(frame);
+            let interlace = if d.progressive_frame == 0 {
+                crate::decoderinputs::woven_fields(d.top_field_first != 0)
+            } else {
+                Interlace::Any
+            };
+            state.ready.push(ReadyFrame { interlace, ..frame });
             1
         }
         Err(e) => fail(state, e),
@@ -1498,6 +1511,7 @@ impl PictureMapping {
             buffer,
             pts_ns,
             format: self.format,
+            interlace: Interlace::Any,
         }
     }
 }

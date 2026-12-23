@@ -5,10 +5,29 @@
 use alloc::collections::VecDeque;
 
 use g2g_core::meta::FrameMetaSet;
-use g2g_core::{G2gError, OutputSink, PipelinePacket, PushOutcome, Segment};
+use g2g_core::{G2gError, Interlace, OutputSink, PipelinePacket, PushOutcome, Segment};
 
 use crate::inputstamp::InputStamp;
 use crate::ptsmap::PendingByPts;
+
+#[cfg(any(
+    all(
+        any(target_os = "linux", target_os = "windows"),
+        any(feature = "vulkan-video", feature = "nvdec")
+    ),
+    all(
+        target_os = "windows",
+        any(feature = "d3d12-decode", feature = "mf-decode")
+    ),
+    all(target_os = "linux", feature = "v4l2")
+))]
+pub(crate) fn woven_fields(top_field_first: bool) -> Interlace {
+    if top_field_first {
+        Interlace::Interleaved
+    } else {
+        Interlace::InterleavedBottomFieldFirst
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 struct NumberedSegment {

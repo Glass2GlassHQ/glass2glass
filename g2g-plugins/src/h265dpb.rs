@@ -209,6 +209,7 @@ impl H265References {
                 && (hdr.no_output_of_prior_pics_flag || hdr.is_cra()),
             dpb: None,
             is_field_pair: false,
+            interlace: g2g_core::Interlace::Any,
         };
         (meta, order)
     }

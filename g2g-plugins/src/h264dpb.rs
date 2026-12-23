@@ -10,6 +10,7 @@ use crate::h264parse::{
 };
 use crate::streamrefused::StreamRefused;
 use g2g_core::meta::CropRectangle;
+use g2g_core::Interlace;
 
 /// The SPS fields a decode session and its DPB are sized from: a new SPS that
 /// differs in any of them needs a new session, any other change does not.
@@ -629,8 +630,13 @@ impl H264ParameterSetTable {
     }
 }
 
-pub(crate) fn h264_picture_meta(header: &H264SliceHeader, order: &H264PictureOrder) -> PictureMeta {
+pub(crate) fn h264_picture_meta(
+    header: &H264SliceHeader,
+    order: &H264PictureOrder,
+    sps: &H264Sps,
+) -> PictureMeta {
     let [top, bottom] = order.stored_field_order_counts;
+    let codes_fields = header.field_pic_flag || sps.mb_adaptive_frame_field_flag == 1;
     PictureMeta {
         is_keyframe: header.is_idr || order.memory_reset,
         is_random_access: header.is_idr,
@@ -645,6 +651,11 @@ pub(crate) fn h264_picture_meta(header: &H264SliceHeader, order: &H264PictureOrd
                 .is_some_and(|marking| marking.no_output_of_prior_pics),
         dpb: None,
         is_field_pair: false,
+        interlace: if codes_fields {
+            crate::decoderinputs::woven_fields(top <= bottom)
+        } else {
+            Interlace::Any
+        },
     }
 }
 
@@ -853,7 +864,7 @@ impl H264DpbState {
             h264_max_frame_num(&picture.sps),
             &slots.order,
         )?;
-        let meta = h264_picture_meta(header, &slots.order);
+        let meta = h264_picture_meta(header, &slots.order, &picture.sps);
         if !slots.completes_a_frame(header) {
             self.first_field = Some(FirstField {
                 slot: slots.target,

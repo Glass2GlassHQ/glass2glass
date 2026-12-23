@@ -2670,7 +2670,10 @@ values print as gst's `interlace-mode=interleaved`, the bottom-first one with
 per-picture interlaced and top-field-first flags. The first interlaced picture
 latches interleaved output caps for the rest of the stream, so telecine content
 cannot flap `CapsChanged`, and the field order follows the latest interlaced
-picture, as gst's avviddec renegotiates. This covers interlaced MPEG-2 over any
+picture, as gst's avviddec renegotiates. `vulkanvideodec`, `d3d12h264dec`,
+`nvdec` and `mfh264dec` latch the same way. The first two take the field order of a
+field pair or an MBAFF frame from its two picture order counts, NVDEC and Media
+Foundation report it with each picture. This covers interlaced MPEG-2 over any
 container and interlaced H.264 alike. y4m reads and writes `Ib`. The plugin ABI
 has no code for bottom-first yet, so those caps do not cross into a loaded
 plugin.
@@ -2696,7 +2699,8 @@ the MPEG-2 sequence extension.
 copies there. `auto` mode accepts any memory domain, because whether it weaves
 is known only once caps arrive. When it weaves a dma-buf frame on Linux, it
 maps the buffer and copies its planes tight, reading plane offsets and strides
-from the frame's `PlaneLayout`.
+from the frame's `PlaneLayout`. Interlaced frames in GPU memory pass through with a
+warning, still declared interleaved.
 
 ## interlace
 

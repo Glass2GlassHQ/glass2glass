@@ -963,6 +963,7 @@ const AV1_SHOWN_PICTURE: PictureMeta = PictureMeta {
     discards_prior_pictures: false,
     dpb: None,
     is_field_pair: false,
+    interlace: g2g_core::Interlace::Any,
 };
 
 // past every level of the AV1 specification, and ffmpeg's dxva limit

@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use g2g_core::{FrameTiming, Interlace};
+
 /// Per-coded-picture metadata for random access, built by
 /// `H264DpbDecoder::index_pictures` without decoding: whether the picture is a
 /// keyframe (an IDR, a valid seek point to decode forward from), its `frame_num`,
@@ -34,6 +36,15 @@ pub struct PictureMeta {
     pub dpb: Option<H265DpbOccupancy>,
     // an H.264 frame decoded from two field pictures, which can be in two access units
     pub is_field_pair: bool,
+    // `Any` for a picture that codes no fields
+    pub interlace: Interlace,
+}
+
+#[derive(Debug)]
+pub(crate) struct TimedPicture<T> {
+    pub(crate) timing: FrameTiming,
+    pub(crate) interlace: Interlace,
+    pub(crate) picture: T,
 }
 
 /// The reference pictures an H.265 DPB holds right after a picture decodes,
@@ -283,6 +294,7 @@ mod tests {
             discards_prior_pictures: false,
             dpb: None,
             is_field_pair: false,
+            interlace: Interlace::Any,
         }
     }
 

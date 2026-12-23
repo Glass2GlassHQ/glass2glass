@@ -14,7 +14,7 @@ use crate::av1dpb::{
 use crate::av1frameheader::Av1SequenceHeader;
 use crate::decoderecovery::DecodeErrorRecovery;
 use crate::decoderinputs::DecoderInputs;
-use crate::displayorder::{PictureMeta, ReorderBuffer};
+use crate::displayorder::{PictureMeta, ReorderBuffer, TimedPicture};
 use crate::h264dpb::{
     split_h264_pictures, H264ParameterSetTable, H264Picture, H264_DAMAGE_REFUSALS,
     MISSING_PARAMETER_SET,
@@ -276,7 +276,9 @@ pub struct HardwareDec<B: HardwareDecoder> {
     framerate: Rate,
     input_pixel_aspect: PixelAspect,
     stream: StreamProperties,
-    reorder: ReorderBuffer<(FrameTiming, B::Picture)>,
+    reorder: ReorderBuffer<TimedPicture<B::Picture>>,
+    // of the last picture that codes fields, so a deinterlacer keeps its window through the others
+    latched_interlace: Interlace,
     low_latency: bool,
     // of the last access unit, when its last picture was not shown
     unshown_unit: Option<(FrameTiming, InputStamp)>,
@@ -348,6 +350,7 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             },
             reorder: ReorderBuffer::new(),
             low_latency: false,
+            latched_interlace: Interlace::Any,
             unshown_unit: None,
             input_stamps: DecoderInputs::default(),
             held_pictures: HeldPictures::default(),
@@ -452,7 +455,14 @@ impl<B: HardwareDecoder> HardwareDec<B> {
                 self.input_stamps.insert(timing.pts_ns, stamp);
             }
             self.held_pictures.fed(timing.pts_ns);
-            let release = self.reorder.push(&meta, (timing, decoded));
+            let release = self.reorder.push(
+                &meta,
+                TimedPicture {
+                    timing,
+                    interlace: meta.interlace,
+                    picture: decoded,
+                },
+            );
             for _ in release.dropped {
                 let pts_ns = self
                     .held_pictures
@@ -488,11 +498,19 @@ impl<B: HardwareDecoder> HardwareDec<B> {
 
     async fn emit(
         &mut self,
-        pictures: Vec<(FrameTiming, B::Picture)>,
+        pictures: Vec<TimedPicture<B::Picture>>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         let decoder = self.decoder.as_mut().ok_or(G2gError::NotConfigured)?;
-        for (timing, picture) in pictures {
+        for TimedPicture {
+            timing,
+            interlace,
+            picture,
+        } in pictures
+        {
+            if interlace.is_interleaved() {
+                self.latched_interlace = interlace;
+            }
             let timing = FrameTiming {
                 pts_ns: self
                     .held_pictures
@@ -511,14 +529,15 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             }
             self.input_stamps.send_segments_before(&input, out).await?;
             let (width, height) = decoder.picture_extent(&picture);
-            let caps = raw_caps(
-                self.stream.format,
-                Dim::Fixed(width),
-                Dim::Fixed(height),
-                self.framerate.clone(),
-                self.stream.colorimetry,
-                self.input_pixel_aspect,
-            );
+            let caps = Caps::RawVideo {
+                format: self.stream.format,
+                width: Dim::Fixed(width),
+                height: Dim::Fixed(height),
+                framerate: self.framerate.clone(),
+                interlace: self.latched_interlace,
+                colorimetry: self.stream.colorimetry,
+                pixel_aspect: self.input_pixel_aspect,
+            };
             if self.last_caps.as_ref() != Some(&caps) {
                 out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
                 self.last_caps = Some(caps);

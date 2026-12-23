@@ -40,7 +40,8 @@ use alloc::vec::Vec;
 
 use windows::Win32::Foundation::REGDB_E_CLASSNOTREG;
 use windows::Win32::Media::MediaFoundation::{
-    CLSID_MSH264DecoderMFT, IMFMediaType, IMFTransform, MFCreateMediaType, MFMediaType_Video,
+    CLSID_MSH264DecoderMFT, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType,
+    MFMediaType_Video, MFSampleExtension_BottomFieldFirst, MFSampleExtension_Interlaced,
     MFShutdown, MFStartup, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     MFSTARTUP_FULL, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -104,6 +105,7 @@ struct DecodedPicture {
     width: u32,
     height: u32,
     pts_ns: u64,
+    interlace: Interlace,
 }
 
 /// Result of a single `ProcessOutput` attempt.
@@ -132,6 +134,8 @@ pub struct MfDecode {
     com_started: bool,
     configured: bool,
     last_caps: Option<Caps>,
+    // of the last picture that codes fields, so a deinterlacer keeps its window through the others
+    latched_interlace: Interlace,
     /// Most recent input caps received via
     /// `PipelinePacket::CapsChanged`. Used to validate the format on
     /// mid-stream changes and to debug-assert agreement between the
@@ -171,6 +175,7 @@ impl MfDecode {
             com_started: false,
             configured: false,
             last_caps: None,
+            latched_interlace: Interlace::Any,
             input_caps: None,
             input_stamps: DecoderInputs::default(),
             input_times: PendingByPts::default(),
@@ -261,6 +266,7 @@ impl MfDecode {
             width: st.layout.width,
             height: st.layout.height,
             pts_ns,
+            interlace: sample_interlace(&sample),
         }))
     }
 
@@ -468,6 +474,9 @@ impl AsyncElement for MfDecode {
                 ),
             };
             for d in decoded {
+                if d.interlace.is_interleaved() {
+                    self.latched_interlace = d.interlace;
+                }
                 let input = self.input_stamps.take(d.pts_ns);
                 self.held.output(d.pts_ns);
                 let pts_ns = self.input_times.take(d.pts_ns).unwrap_or(d.pts_ns);
@@ -484,6 +493,7 @@ impl AsyncElement for MfDecode {
                     d.width,
                     d.height,
                     out_framerate.clone(),
+                    self.latched_interlace,
                     out_colorimetry,
                     out_pixel_aspect,
                 );
@@ -785,10 +795,23 @@ fn pack_nv12(src: &[u8], layout: &Nv12Layout) -> Result<Box<[u8]>, G2gError> {
     Ok(dst)
 }
 
+fn sample_interlace(sample: &IMFSample) -> Interlace {
+    let has_flag = |attribute| {
+        // SAFETY: reading an attribute off a valid sample on the owning thread.
+        unsafe { sample.GetUINT32(attribute) }.is_ok_and(|value| value != 0)
+    };
+    if has_flag(&MFSampleExtension_Interlaced) {
+        crate::decoderinputs::woven_fields(!has_flag(&MFSampleExtension_BottomFieldFirst))
+    } else {
+        Interlace::Any
+    }
+}
+
 fn nv12_caps(
     w: u32,
     h: u32,
     framerate: Rate,
+    interlace: Interlace,
     colorimetry: g2g_core::Colorimetry,
     pixel_aspect: g2g_core::PixelAspect,
 ) -> Caps {
@@ -797,7 +820,7 @@ fn nv12_caps(
         width: Dim::Fixed(w),
         height: Dim::Fixed(h),
         framerate,
-        interlace: Interlace::Any,
+        interlace,
         colorimetry,
         pixel_aspect,
     }
@@ -863,6 +886,7 @@ mod tests {
                 640,
                 480,
                 Rate::Fixed(30 << 16),
+                Interlace::Any,
                 g2g_core::Colorimetry::BT709,
                 g2g_core::PixelAspect::Any
             ),

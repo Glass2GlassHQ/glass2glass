@@ -190,6 +190,13 @@ libraries installed.
   - H.264 custom scaling matrices on `v4l2slh264dec`
     (`V4L2_CID_STATELESS_H264_SCALING_MATRIX`).
   - AV1 and VP9 on `mediacodecdec`.
+  - Interlaced output caps on `vtdecode`.
+  - Interlaced output caps on the GPU H.264 decoders for frame pictures whose
+    picture timing SEI alone marks them interlaced (`pic_struct`, `ct_type`).
+  - Deinterlacing of frames in GPU memory, for `playbin` on a GPU decoder: `nvdec` can
+    do it in NVDEC's own deinterlacer.
+  - AV1 at 12 bits, in monochrome or in 4:4:4 on `VulkanVideoDec`, for a GPU whose
+    driver reports the profile.
   - HEVC 4:4:4 and 12-bit on `nvdec`.
 - **RTSP:**
   - retina joins an absolute `a=control:/path` onto the base URL. Report it

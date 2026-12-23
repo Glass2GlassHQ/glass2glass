@@ -1221,6 +1221,22 @@ the GPU the element would open, once per process on first use, and refuses every
 input when no Vulkan video device answers, as on a GPU whose Vulkan driver has no
 video queue.
 
+An AV1 session is created with the stream's own profile, chroma subsampling and bit
+depth. The driver is asked for the decode capabilities of that profile first, and a
+stream it does not support is refused. The output is NV12 or P010, so a profile the
+driver decodes to another format is refused too. An RTX 3090 supports 4:2:0 at 8 and
+10 bits only: it decodes a monochrome stream to flat gray in a 4:2:0 session.
+
+`H265ParameterSetTable::active` refuses H.265 parameter sets with a size or count
+outside the range of the specification, before `vulkanvideodec` or `d3d12h265dec`
+passes them to a driver.
+
+`vulkanvideodec` drops pictures up to the next keyframe after a damaged access unit and
+asks upstream for one, as `HardwareDec` does. The refusals that count as damage are
+listed per codec in `h264dpb.rs`, `h265dpb.rs` and `av1dpb.rs`, shared with the D3D12
+decoders. They include an AV1 frame that names an empty reference slot. Until the first
+decoder is built, a damaged access unit is skipped.
+
 The output is the stream's crop rectangle of the coded picture: the H.264 SPS
 frame crop or the H.265 SPS conformance window, so a 1080p H.264 stream coded at
 1920x1088 comes out 1920x1080. The session computes it once from the SPS as

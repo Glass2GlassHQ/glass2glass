@@ -861,6 +861,16 @@ impl AsyncElement for Deinterlace {
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
+                    let has_mappable_rows = frame.domain.as_system_slice().is_some()
+                        || frame.domain.kind() == MemoryDomainKind::DmaBuf;
+                    if self.active && self.mode == DeinterlaceMode::Auto && !has_mappable_rows {
+                        g2g_core::g2g_warn!(
+                            self,
+                            "passing interlaced frames through, {:?} memory is not deinterlaced",
+                            frame.domain.kind()
+                        );
+                        self.active = false;
+                    }
                     if !self.active {
                         // Passthrough: forward the frame untouched (any format,
                         // any memory domain), declaring caps first if needed.
