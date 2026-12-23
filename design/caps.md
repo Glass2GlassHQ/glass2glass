@@ -870,6 +870,10 @@ each overlay that has not flushed yet, at most 8 frames as at the start. An over
 flushed before input 0 keeps its canvases until input 0 has flushed, so the first ones are
 shown. An overlay that ended keeps its last canvas (`m3212_fan_in_flushes`).
 
+`smpte` and `streammux` queue each picture with its caps. New caps go out ahead of the first output
+picture that has them, so a change of size works when it comes on both inputs at the same picture
+(`m3236_smpte_new_caps`).
+
 `cea608mux` treats a new segment the same way: it finishes the pass that is ending with what
 the other field still sends, and only then starts its output timeline over. `ccinsert` sends
 the pictures it still holds at a new video segment, moves its cues to the new timeline, and

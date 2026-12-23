@@ -46,6 +46,12 @@ struct WaitingSegment {
     outgoing_frames_ahead: u64,
 }
 
+#[derive(Debug)]
+struct QueuedPicture {
+    frame: Frame,
+    caps: Caps,
+}
+
 /// # Example
 ///
 /// ```no_run
@@ -60,9 +66,12 @@ struct WaitingSegment {
 pub struct Smpte {
     wipe: Wipe,
     duration_ns: u64,
-    inputs: InputAggregator<Frame>,
+    inputs: InputAggregator<QueuedPicture>,
     joint_flush: JointFlush,
+    // of the next picture to arrive
     input_caps: [Option<Caps>; INPUTS],
+    // of the last picture mixed, the outgoing one is announced
+    mixed_caps: [Option<Caps>; INPUTS],
     clock: Option<OutputClock>,
     outgoing_queued: u64,
     outgoing_taken: u64,
@@ -85,6 +94,7 @@ impl Smpte {
             inputs: InputAggregator::new(INPUTS),
             joint_flush: JointFlush::new(INPUTS),
             input_caps: [None, None],
+            mixed_caps: [None, None],
             clock: None,
             outgoing_queued: 0,
             outgoing_taken: 0,
@@ -105,7 +115,7 @@ impl Smpte {
     }
 
     fn geometry(&self) -> Result<(u32, u32), G2gError> {
-        let [outgoing, incoming] = &self.input_caps;
+        let [outgoing, incoming] = &self.mixed_caps;
         let geometry = |caps: &Option<Caps>| match caps {
             Some(Caps::RawVideo {
                 width: Dim::Fixed(width),
@@ -127,7 +137,7 @@ impl Smpte {
         timing: FrameTiming,
         has_outgoing: bool,
     ) -> Result<(u64, f64), G2gError> {
-        let Some(Caps::RawVideo { framerate, .. }) = &self.input_caps[OUTGOING] else {
+        let Some(Caps::RawVideo { framerate, .. }) = &self.mixed_caps[OUTGOING] else {
             return Err(G2gError::NotConfigured);
         };
         let period_ns = match timing.duration_ns {
@@ -161,20 +171,14 @@ impl Smpte {
         Ok((pts_ns, position))
     }
 
-    fn clear_input(&mut self, input: usize) {
-        self.inputs.clear(input);
-        if input == OUTGOING {
-            self.outgoing_taken = self.outgoing_queued;
-        }
-    }
-
     async fn flush_input(
         &mut self,
         input: usize,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
-        self.clear_input(input);
+        self.inputs.clear(input);
         if input == OUTGOING {
+            self.outgoing_taken = self.outgoing_queued;
             self.waiting_segments.clear();
             self.clock = None;
             out.push(PipelinePacket::Flush).await?;
@@ -191,7 +195,10 @@ impl Smpte {
         match packet {
             PipelinePacket::DataFrame(frame) => {
                 self.outgoing_queued += u64::from(input == OUTGOING);
-                self.inputs.push(input, frame);
+                let caps = self.input_caps[input]
+                    .clone()
+                    .ok_or(G2gError::NotConfigured)?;
+                self.inputs.push(input, QueuedPicture { frame, caps });
                 self.emit_ready(out).await?;
             }
             PipelinePacket::Eos => {
@@ -200,10 +207,6 @@ impl Smpte {
             }
             PipelinePacket::CapsChanged(caps) => {
                 self.configure_pipeline(input, &caps)?;
-                if input == OUTGOING {
-                    self.send_due_segments(out).await?;
-                    out.push(PipelinePacket::CapsChanged(caps)).await?;
-                }
             }
             // output frames are timed on the outgoing input's segment
             PipelinePacket::Segment(segment) if input == OUTGOING => {
@@ -276,9 +279,16 @@ impl Smpte {
         while let Some(round) = self.inputs.take_round() {
             let mut domains = [None, None];
             let mut timing = None;
-            for (input, frame) in round {
+            for (input, QueuedPicture { frame, caps }) in round {
                 timing.get_or_insert(frame.timing);
                 domains[input] = Some(frame.domain);
+                if self.mixed_caps[input].as_ref() == Some(&caps) {
+                    continue;
+                }
+                self.mixed_caps[input] = Some(caps.clone());
+                if input == OUTGOING {
+                    out.push(PipelinePacket::CapsChanged(caps)).await?;
+                }
             }
             let Some(timing) = timing else {
                 return Ok(());
@@ -354,6 +364,11 @@ impl MultiInputElement for Smpte {
         Some(OUTGOING)
     }
 
+    // the pictures still queued go out under the caps they came with
+    fn forwards_caps_changes(&self) -> bool {
+        true
+    }
+
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
         upstream_caps
             .intersect(&any_geometry(RawVideoFormat::I420))
@@ -378,10 +393,9 @@ impl MultiInputElement for Smpte {
         else {
             return Err(G2gError::CapsMismatch);
         };
-        if self.input_caps[input].as_ref() != Some(absolute_caps) {
-            self.clear_input(input);
-            self.input_caps[input] = Some(absolute_caps.clone());
-        }
+        self.input_caps[input] = Some(absolute_caps.clone());
+        // downstream is negotiated with the first caps
+        self.mixed_caps[input].get_or_insert_with(|| absolute_caps.clone());
         Ok(ConfigureOutcome::Accepted)
     }
 

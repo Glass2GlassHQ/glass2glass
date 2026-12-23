@@ -258,12 +258,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(WritesOneFile),
     ),
-    known(
-        "smpte",
-        Scenario::CapsChange,
-        Every,
-        Deliberate(RefusesNewCaps),
-    ),
     known("smpte", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known("streammux", Scenario::Gap, Every, Deliberate(OwnTimeline)),
     known(
