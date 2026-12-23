@@ -360,8 +360,8 @@ pub struct Mp4MuxN {
     /// Per-track end (ns) of the last text cue written, so the run before the next
     /// one can be filled with an empty sample (see the gap note in `emit_au`).
     text_end_ns: Vec<u64>,
-    // the lateness every track shares, which the file leaves out
-    shared_lateness_ns: u64,
+    // the lateness every track shares, which the file leaves out, `None` before the first sample
+    shared_lateness_ns: Option<u64>,
     // the input timestamp at each track's decode time 0
     media_zero_ns: Vec<u64>,
     // where each track's first sample presents, `None` until it is written
@@ -816,7 +816,7 @@ impl Mp4MuxN {
             composition_delays: None,
             cdp_seq: alloc::vec![0; inputs],
             text_end_ns: alloc::vec![0; inputs],
-            shared_lateness_ns: 0,
+            shared_lateness_ns: None,
             track_delay_ns: alloc::vec![None; inputs],
             header_written: false,
             sequence: 0,
@@ -1269,10 +1269,11 @@ impl Mp4MuxN {
     }
 
     fn start_track(&mut self, input: usize, first_dts_ns: u64) {
+        let lateness_ns = self.shared_lateness_ns();
         let zero_ns = self
             .priming
             .media_zero_ns(input)
-            .saturating_add(self.shared_lateness_ns);
+            .saturating_add(*self.shared_lateness_ns.get_or_insert(lateness_ns));
         if matches!(self.kinds[input], Some(PadKind::Text(_))) {
             // an empty sample fills the time ahead of the first cue
             self.text_end_ns[input] = zero_ns;
@@ -3324,7 +3325,6 @@ impl MultiInputElement for Mp4MuxN {
                 if self.composition_delays.is_none() {
                     return Ok(());
                 }
-                self.shared_lateness_ns = self.shared_lateness_ns();
             }
             // Release AUs now safe to emit, in global PTS order.
             while let Some((track, frame)) = self
