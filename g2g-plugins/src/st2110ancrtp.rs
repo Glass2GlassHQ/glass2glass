@@ -41,7 +41,7 @@ use g2g_core::{
 };
 
 use crate::arrivalstamp::RtpArrivalTimeline;
-use crate::ccextract::push_cue_frames;
+use crate::ccextract::{push_decoded, OPEN_ENDED_PROPERTY};
 use crate::cea::{build_cdp, extract_cc_data, parse_cdp, CaptionDecoder, CcSource};
 use crate::filesink::io_err;
 use crate::st2110anc::{AncField, St2110AncDepacketizer, St2110AncPacketizer};
@@ -324,6 +324,7 @@ pub struct St2110AncSrc {
     address: String,
     port: u16,
     source: CcSource,
+    open_ended: bool,
     idle_timeout_ns: u64,
     socket: Option<UdpSocket>,
     clock_sync: Option<ClockSync>,
@@ -357,6 +358,7 @@ impl St2110AncSrc {
             address: String::from("0.0.0.0"),
             port: 5006,
             source,
+            open_ended: false,
             idle_timeout_ns: 0,
             socket: None,
             clock_sync: None,
@@ -401,13 +403,17 @@ impl SourceLoop for St2110AncSrc {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        &[IDLE_TIMEOUT_PROPERTY]
+        &[IDLE_TIMEOUT_PROPERTY, OPEN_ENDED_PROPERTY]
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "idle-timeout" => {
                 self.idle_timeout_ns = value.as_uint().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            "open-ended" => {
+                self.open_ended = value.as_bool().ok_or(PropError::Type)?;
                 Ok(())
             }
             _ => Err(PropError::Unknown),
@@ -417,6 +423,7 @@ impl SourceLoop for St2110AncSrc {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "idle-timeout" => Some(PropValue::Uint(self.idle_timeout_ns)),
+            "open-ended" => Some(PropValue::Bool(self.open_ended)),
             _ => None,
         }
     }
@@ -441,7 +448,7 @@ impl SourceLoop for St2110AncSrc {
         Box::pin(async move {
             let sock = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
             let depack = St2110AncDepacketizer::new();
-            let mut decoder = CaptionDecoder::new(self.source);
+            let mut decoder = CaptionDecoder::new(self.source).with_open_ended(self.open_ended);
             let clock = MediaClock::video();
             let mut timeline = RtpArrivalTimeline::new(self.clock_sync.clone());
             let mut last_pts = 0u64;
@@ -459,22 +466,19 @@ impl SourceLoop for St2110AncSrc {
                 // time upstream).
                 let pts_ns = timeline.pts_ns(anc_frame.rtp_timestamp, clock.rate_hz());
                 last_pts = pts_ns;
+                let mut triples = Vec::new();
                 for anc in &anc_frame.packets {
                     // Only CEA caption ANC packets carry a CDP.
-                    if anc.did != CAPTION_DID {
-                        continue;
-                    }
-                    if let Some(triples) = parse_cdp(&anc.user_data_bytes()) {
-                        decoder.push_triples(&triples, pts_ns);
+                    if anc.did == CAPTION_DID {
+                        triples.extend(parse_cdp(&anc.user_data_bytes()).unwrap_or_default());
                     }
                 }
-                let cues = decoder.take_cues();
-                push_cue_frames(out, cues, &mut caps_emitted, &mut sequence).await?;
+                decoder.push_triples(&triples, pts_ns);
+                push_decoded(out, &mut decoder, &mut caps_emitted, &mut sequence).await?;
             }
             // Finalize any still-shown caption at the last packet's time.
             decoder.flush(last_pts);
-            let cues = decoder.take_cues();
-            push_cue_frames(out, cues, &mut caps_emitted, &mut sequence).await?;
+            push_decoded(out, &mut decoder, &mut caps_emitted, &mut sequence).await?;
             out.push(PipelinePacket::Eos).await?;
             Ok(sequence)
         })

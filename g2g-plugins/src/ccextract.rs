@@ -74,14 +74,14 @@ pub struct CcExtract {
     last_segment: Option<Segment>,
 }
 
-const CCEXTRACT_PROPS: &[PropertySpec] = &[PropertySpec::new(
+pub(crate) const OPEN_ENDED_PROPERTY: PropertySpec = PropertySpec::new(
     "open-ended",
     PropKind::Bool,
     "send a caption when it appears, without a duration, and an empty one when it is erased, \
      which an overlay on a live stream needs. A subtitle writer needs the default, one with \
      its duration once it is erased",
 )
-.with_default("false")];
+.with_default("false");
 #[derive(Debug)]
 struct TimedTriples {
     pts_ns: u64,
@@ -191,20 +191,24 @@ impl CcExtract {
             self.decoder.push_triples(&picture.triples, picture.pts_ns);
         }
     }
+}
 
-    async fn push_decoded(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let cues = self.decoder.take_cues();
-        push_cue_frames(out, cues, &mut self.caps_emitted, &mut self.sequence).await?;
-        if let Some(pts_ns) = self.decoder.decoded_through_ns() {
-            // the next picture can change the caption, so only this one's time is covered
-            out.push(PipelinePacket::Gap {
-                pts_ns,
-                duration_ns: 1,
-            })
-            .await?;
-        }
-        Ok(())
+pub(crate) async fn push_decoded(
+    out: &mut dyn OutputSink,
+    decoder: &mut CaptionDecoder,
+    caps_emitted: &mut bool,
+    sequence: &mut u64,
+) -> Result<(), G2gError> {
+    push_cue_frames(out, decoder.take_cues(), caps_emitted, sequence).await?;
+    if let Some(pts_ns) = decoder.decoded_through_ns() {
+        // the next picture can change the caption, so only this one's time is covered
+        out.push(PipelinePacket::Gap {
+            pts_ns,
+            duration_ns: 1,
+        })
+        .await?;
     }
+    Ok(())
 }
 
 /// Emit a run of finished caption cues as `Caps::Text{Utf8}` `DataFrame`s, one per
@@ -299,7 +303,7 @@ impl AsyncElement for CcExtract {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        CCEXTRACT_PROPS
+        &[OPEN_ENDED_PROPERTY]
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
@@ -354,7 +358,13 @@ impl AsyncElement for CcExtract {
                         let shown = self.order.as_mut().map(PresentationOrder::finish_timeline);
                         self.decode(shown.unwrap_or_default());
                         self.decoder.end_shown_caption(self.last_pts);
-                        self.push_decoded(out).await?;
+                        push_decoded(
+                            out,
+                            &mut self.decoder,
+                            &mut self.caps_emitted,
+                            &mut self.sequence,
+                        )
+                        .await?;
                         self.decoder.restart_timeline();
                         self.last_pts = 0;
                     }
@@ -381,7 +391,13 @@ impl AsyncElement for CcExtract {
                     out.push(other).await?;
                 }
             }
-            self.push_decoded(out).await
+            push_decoded(
+                out,
+                &mut self.decoder,
+                &mut self.caps_emitted,
+                &mut self.sequence,
+            )
+            .await
         })
     }
 }

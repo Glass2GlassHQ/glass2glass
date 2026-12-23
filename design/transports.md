@@ -1939,7 +1939,9 @@ ST 334-2) carried in a DID 0x61 ANC packet, and sends the RFC 8331 RTP timestamp
 at the frame's PTP time. `St2110AncSrc` depacketizes -40 back into triples and,
 through the shared `CaptionDecoder`, the decode core factored out of `CcExtract` that
 drives the same CEA-608 and 708 state machines from triples mined from SEI or carried
-in a CDP, emits timed `Caps::Text{Utf8}` cues. So captions travel end to end over
+in a CDP, emits timed `Caps::Text{Utf8}` cues. With `open-ended=true`, as on `ccextract`,
+a cue goes out with the packet its caption appears in, and a `Gap` follows each packet
+(`push_decoded`). So captions travel end to end over
 2110 and stay frame-aligned on a common grandmaster.
 
 ### Uncompressed video

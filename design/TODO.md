@@ -278,8 +278,6 @@ libraries installed.
   their `Segment`.
 - `teletextdec` without `open-ended`: one cue for a page the broadcaster repeats, not one
   cue for each repetition.
-- The ST 2110-40 caption source sends a caption once it is erased: send it when it
-  appears, as `ccextract open-ended=true` does.
 - Properties that can change while a source runs (`SourceLoop::running_properties`)
   in the other sources, only `dashsrc` has one.
 - ROUTE: FEC repair packets.
