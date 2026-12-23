@@ -37,6 +37,23 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M3152: `httpsrc`, `httpclientsink`, HLS and DASH give up on a server that stalls, after a `timeout`.
 - M3151: HLS plays on over new PIDs and a timestamp wrap at a discontinuity.
 - M3150: `flactag` and `vorbistag` keep the file's own comments.
+- M3145: SCTE-35 cues move with the frames in `uriplaylistbin` and in a restarted `fallbacksrc` source.
+- M3144: a restarted `fallbacksrc` source starts its next life once every port has finished the last one.
+- M3143: `fallbacksrc restart-on-eos=true` plays AVI, WAV, AIFF, AU, Y4M and IVF files again after their end.
+- M3142: `mxfdemux` skips empty sound elements, `matroskademux` stream selection sends the new track's header, and a corrupt MP4 box size fails.
+- M3141: the MP4 demuxers index PCM tracks by chunk.
+- M3140: `flvdemux` applies each new codec config from the tag where it changes.
+- M3139: `mp4src` sends decode times and reads samples in the moov, and the single-track MP4 readers apply `trex` defaults.
+- M3138: a seek with a stop plays every frame up to the stop on every port.
+- M3137: `mxfmux` writes its header once every sound input has sent a frame or ended.
+- M3136: `mp4mux` keeps gaps in its input.
+- M3135: `matroskademux` flags keyframes, and an MP4 with an empty track plays.
+- M3134: `alphacombine` and `smpte` follow a segment that starts again.
+- M3133: `gifenc` shows each picture until the next one and always ends the file, and `gifdec` starts at zero after a flush.
+- M3132: `interlace` starts its pattern again at a new segment.
+- M3131: `deinterlace`, `videorate` and `interlace` keep frame metadata, with captions sent once.
+- M3130: `videorate` changes only the frame rate of the caps, and `drop-only` goes on after a segment that starts again.
+- M3129: `mfh264enc` and `mfh265enc` encode again after a flush or the end of the stream, and send every picture ahead of a new size.
 - M3128: `mfaacdec` follows a new ADTS configuration.
 - M3127: the audio encoders keep a gap in their input.
 - M3126: the audio sinks take the speakers from the caps' channel layout.
