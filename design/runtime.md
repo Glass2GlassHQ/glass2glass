@@ -578,6 +578,9 @@ continuous running-time line. The byte-stream demuxers serve one through
 `DemuxSeek` as gst's demuxers do in pull mode: they byte-seek their source without
 forwarding its `Flush`, and the `Segment` at the target carries running time on from
 the last pts out (`demuxseek::segment_after_seek`, which `Mp4Src` shares).
+A seek's rate goes into the `Segment` at the target. Sinks schedule by it, and audio needs
+a `scaletempo` behind its decoder to keep up (`m3060_demuxer_seek_rate`). A reverse seek
+plays forward at the normal rate with a warning.
 A seek's `Set` stop goes into the `Segment` at the target, and the first unit past
 it byte-seeks the source to its published length, so the source flushes and sends
 `Eos` and the demuxer ends through its usual `Eos` path. A source with no length

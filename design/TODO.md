@@ -268,7 +268,10 @@ libraries installed.
   `credential_process`, and the container credentials of ECS and EKS.
 - `matroskademux`: an audio track with a `CodecDelay` whose first block comes after the
   start of the file gets a `Segment` that plays it from running time 0, ahead of the pictures.
-- The demuxers that seek through `DemuxSeek` apply the rate of a seek to their `Segment`.
+- The demuxers that seek through `DemuxSeek`: refuse a reverse seek, or play it one group of
+  pictures at a time as `Mp4Src` does. They play it forward, with a warning.
+- The demuxers that seek through `DemuxSeek`: a `TRICKMODE` seek sets `key_units_only` on
+  their `Segment`.
 - `teletextdec` without `open-ended`: one cue for a page the broadcaster repeats, not one
   cue for each repetition.
 - The ST 2110-40 caption source sends a caption once it is erased: send it when it

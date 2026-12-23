@@ -278,6 +278,7 @@ pub(crate) struct DemuxSeek<U> {
     seek_flushes: bool,
     // the stop edge of the seek in flight, counted from the stream start as its start is
     seek_stop: (SeekType, u64),
+    seek_rate: f64,
     // whether the last seek taken was a SEGMENT seek, which ends in segment-done instead of Eos
     segment_mode: bool,
     // the last segment out, the runner's opening one until this sends its own, and the latest pts out under it
@@ -302,6 +303,7 @@ impl<U> Default for DemuxSeek<U> {
             segment: StreamSegment::Unsent,
             seek_flushes: true,
             seek_stop: (SeekType::None, 0),
+            seek_rate: 1.0,
             segment_mode: false,
             sent_segment: Segment::new(),
             position_ns: None,
@@ -393,6 +395,16 @@ impl<U> DemuxSeek<U> {
             .take_seek(|seek| edges_from_stream_start(seek, duration_ns))?;
         self.seek_flushes = seek.is_flush();
         self.seek_stop = (seek.stop_type, seek.stop);
+        self.seek_rate = if seek.is_reverse() {
+            g2g_core::g2g_warn!(
+                Target::category(LOG_CATEGORY),
+                "a byte-stream demuxer cannot play in reverse, the seek at rate {} plays forward",
+                seek.rate
+            );
+            1.0
+        } else {
+            seek.rate
+        };
         self.segment_mode = seek.flags.contains(SeekFlags::SEGMENT);
         Some(seek)
     }
@@ -475,6 +487,7 @@ impl<U> DemuxSeek<U> {
         let start_ns = start_ns.min(pts_ns);
         self.stream_start_ns = Some(stream_start_ns);
         let lowered = Segment {
+            rate: sent.rate,
             stop: sent.stop,
             ..segment_from(start_ns, stream_start_ns)
         };
@@ -841,6 +854,7 @@ impl<U> DemuxSeek<U> {
             } else {
                 SeekFlags::NONE
             },
+            rate: self.seek_rate,
             stop_type,
             stop,
             ..Seek::flush_to(target_ns)
