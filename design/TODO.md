@@ -389,6 +389,10 @@ libraries installed.
   primaries labels of a picture descriptor into the caps in `mxfdemux`.
 - **MXF essences:** 10-bit and 4:4:4 YCbCr uncompressed pictures, pictures stored
   as separate fields, and Avid's uncompressed RGBA OP-Atom in `mxfdemux`.
+- MJPEG in MP4 as `mp4v` (object type 0x6C) is skipped by the MP4 demuxers. ffmpeg and gst
+  play it. A test expects it as unsupported.
+- `matroskademux`: read `PixelCrop`, without it a cropped picture is shown whole.
+- `avimux`: write a gap inside the sound.
 
 ## Codecs
 
@@ -413,6 +417,11 @@ libraries installed.
   `mpegh` feature on Windows and macOS.
 - **Pure-Rust / wasm decode** to drop the ffmpeg FFI: VP8 / VP9 decode and a
   pure-Rust Opus path (see the roadmap for why both are blocked).
+- `vtenc`, `mediacodecenc` and `webcodecsencode` open a new encoder on repeated caps.
+- `h266parse` cuts too many units out of H.266 with several layers (conformance streams
+  `OPI_B_3` and `VPS_A_3`).
+- `pnmdec`: an ASCII picture whose last number is cut by a buffer end gets a wrong last sample.
+- `av2parse` loses the last unit when other bytes come after it (from reading the code).
 
 ## Colorimetry
 
@@ -426,6 +435,8 @@ libraries installed.
 - Write the VUI sample aspect from `openh264enc` once the `openh264` crate can
   set `bAspectRatioPresent`, and carry the caps ratio through
   `mediacodecenc` and `webcodecsencode` into their bitstreams.
+- `aspectratiocrop` ignores the pixel aspect ratio. gst crops 64x48 with 16:15 pixels to
+  46x48 for 1/1, g2g to 48x48.
 
 ## Transforms and effects
 
@@ -434,6 +445,9 @@ libraries installed.
   shaping if cosmic-text ever grows writing modes.
 - Add a carrier for non-default channel orders when a source needs an
   interleave order outside the per-count `ChannelLayout` convention.
+- `analyticsjoin` and `st2038combiner` queue video without a limit.
+- `lamemp3enc` behind 5.1 sound fails without a caps filter, since `audioconvert` does not
+  mix down for it.
 
 ## Metadata (FrameMeta / AnalyticsMeta)
 
