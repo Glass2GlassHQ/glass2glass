@@ -10,7 +10,7 @@
 //! The sink owns a unix control socket and a shared-memory area, copies each
 //! frame's bytes into a block of that area, and tells every connected client
 //! where the block is. A block is reused once every client that was told about
-//! it has acknowledged it. The source maps the announced area read-only, copies
+//! it has acknowledged it. The source opens the announced area read-only, copies
 //! each announced block into a fresh `Frame`, and acknowledges at once. That
 //! copy is what keeps the sink's area from filling behind a slow downstream: a
 //! zero-copy lend would have to hold the acknowledgement until the frame is
@@ -28,7 +28,8 @@
 //! Two deviations from the gst elements, both noted on the properties: gst's
 //! `buffer-time` blocks until the oldest unacknowledged buffer is within that
 //! much stream time of the new one and never drops, while here it bounds the
-//! wait for space and then drops the frame; and the source retries its connect
+//! wait for space in the area and in the clients' sockets and then drops the
+//! frame; and the source retries its connect
 //! for [`CONNECT_RETRY_WINDOW`] instead of failing outright, so the two halves
 //! of a pipeline can start in either order.
 
@@ -72,7 +73,7 @@ use crate::shmwindows as platform;
 const DEFAULT_SHM_SIZE: usize = 67_108_864;
 /// The id of the one area a sink creates. gst counts from 1 as well.
 const FIRST_AREA_ID: i32 = 1;
-/// Areas a source will hold mapped at once. A sink announces a second one only
+/// Areas a source will hold open at once. A sink announces a second one only
 /// while resizing, so this is only a bound on a peer that keeps announcing.
 const MAX_MAPPED_AREAS: usize = 8;
 /// How long the source keeps retrying a connect the sink has not accepted yet,
@@ -880,7 +881,7 @@ impl SourceLoop for ShmSrc {
                             .ok_or_else(|| protocol_error("buffer names an unmapped shm area"))?;
                         let range = buffer_range(area.len(), offset, size)
                             .ok_or_else(|| protocol_error("buffer lies outside the shm area"))?;
-                        let bytes = Vec::from(area.read(range));
+                        let bytes = area.read(range).map_err(io_err)?;
                         // The copy above is what lets this acknowledgement go out
                         // now instead of when the frame is dropped downstream.
                         stream

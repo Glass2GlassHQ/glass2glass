@@ -270,7 +270,7 @@ fn generated_area_name(serial: usize) -> String {
     format!("{prefix}shmpipe.{pid:5}.{serial:5}")
 }
 
-/// A shared-memory area mapped into this process. The writer creates it and
+/// A shared-memory area open in this process. The writer creates and maps it, and
 /// removes its name; a reader opens the announced name read-only.
 #[derive(Debug)]
 pub struct MappedArea {
@@ -347,14 +347,11 @@ impl MappedArea {
         self.len == 0
     }
 
-    /// The bytes of `range`, which the caller took from [`buffer_range`] so it
-    /// is inside the mapping.
-    pub fn read(&self, range: Range<usize>) -> &[u8] {
+    /// A copy of the bytes of `range`, which the caller took from
+    /// [`buffer_range`] so it is inside the area.
+    pub fn read(&self, range: Range<usize>) -> Result<Vec<u8>, IoError> {
         debug_assert!(range.end <= self.len);
-        // SAFETY: the mapping is len bytes of readable memory for as long as
-        // self lives, and range was bounded against len.
-        let all = unsafe { core::slice::from_raw_parts(self.mapping.address(), self.len) };
-        &all[range]
+        self.mapping.read(range)
     }
 
     /// Copy `bytes` to `offset`. Only a writer area can take this, and the

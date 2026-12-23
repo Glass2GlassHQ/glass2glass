@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use core::ffi::c_void;
+use core::ops::Range;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use std::io::{Error as IoError, ErrorKind};
 use std::path::Path;
@@ -183,6 +185,14 @@ impl Mapping {
             )
         };
         written != 0 && region.State == MEM_COMMIT && region.RegionSize >= len
+    }
+
+    // the caller keeps `range` inside the `len` the view was mapped with
+    pub(crate) fn read(&self, range: Range<usize>) -> Result<Vec<u8>, IoError> {
+        // SAFETY: the view is readable for as long as self lives, `range` is inside it, and windows never shrinks a section.
+        let bytes =
+            unsafe { core::slice::from_raw_parts(self.address().add(range.start), range.len()) };
+        Ok(bytes.to_vec())
     }
 
     pub(crate) fn address(&self) -> *mut u8 {

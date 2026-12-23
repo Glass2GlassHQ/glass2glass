@@ -24,8 +24,9 @@ use collect_sink::CollectSink;
 
 const DEADLINE: Duration = Duration::from_secs(20);
 const PAYLOAD: [u8; 4] = [1, 2, 3, 4];
-// more commands than a socket queues, 278 on linux and 2730 on windows, in far less than the area
-const FRAMES: u64 = 10_000;
+// sockets queue 278 commands on linux and 2730 on windows, whose frames take far less than the area
+const MOST_FRAMES_QUEUED: u64 = 10_000;
+const DROPPED_FRAMES: u64 = 5;
 
 fn socket_path(test: &str) -> String {
     let name = format!("g2g-m3156-{test}-{}", std::process::id());
@@ -72,6 +73,13 @@ fn payload_packet() -> PipelinePacket {
     ))
 }
 
+async fn send_until_frames_are_dropped(sink: &mut ShmSink) {
+    while sink.frames_dropped() < DROPPED_FRAMES {
+        send(sink, payload_packet()).await;
+        assert!(sink.frames_sent() < MOST_FRAMES_QUEUED);
+    }
+}
+
 fn open_sink(path: &str) -> ShmSink {
     let mut sink = ShmSink::new(path);
     sink.set_property("buffer-time", PropValue::Int(0)).unwrap();
@@ -84,11 +92,7 @@ async fn frames_are_dropped_while_a_client_reads_nothing() {
     let path = socket_path("drop");
     let mut sink = open_sink(&path);
     let (mut client, ()) = tokio::join!(connect(&path), send(&mut sink, payload_packet()));
-    for _ in 1..FRAMES {
-        send(&mut sink, payload_packet()).await;
-    }
-    assert!(sink.frames_dropped() > 0);
-    assert_eq!(sink.frames_sent() + sink.frames_dropped(), FRAMES);
+    send_until_frames_are_dropped(&mut sink).await;
     assert_eq!(sink.client_count(), 1, "the client can still catch up");
 
     let queued = sink.frames_sent();
@@ -129,9 +133,55 @@ async fn the_stream_ends_with_a_client_that_reads_nothing() {
     let path = socket_path("end");
     let mut sink = open_sink(&path);
     let (_client, ()) = tokio::join!(connect(&path), send(&mut sink, payload_packet()));
-    for _ in 1..FRAMES {
-        send(&mut sink, payload_packet()).await;
-    }
+    send_until_frames_are_dropped(&mut sink).await;
     send(&mut sink, PipelinePacket::Eos).await;
     assert_eq!(sink.client_count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_area_cut_short_ends_the_source_with_an_error() {
+    use g2g_core::runtime::SourceLoop;
+    use g2g_plugins::shm::ShmSrc;
+    use tokio::net::UnixListener;
+
+    const AREA_ID: i32 = 1;
+    const AREA_BYTES: usize = 65_536;
+    let path = socket_path("cut");
+    let area_name = format!("/g2g-m3156-{}", std::process::id());
+    let area_file = format!("/dev/shm{area_name}");
+    let area = std::fs::File::create(&area_file).unwrap();
+    area.set_len(AREA_BYTES as u64).unwrap();
+    let listener = UnixListener::bind(&path).unwrap();
+    let hostile_sink = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let announce = Command::NewShmArea {
+            area_id: AREA_ID,
+            size: AREA_BYTES as u64,
+            path_size: area_name.len() as u32,
+        };
+        stream.write_all(&announce.encode()).await.unwrap();
+        stream.write_all(area_name.as_bytes()).await.unwrap();
+        let buffer = Command::NewBuffer {
+            area_id: AREA_ID,
+            offset: 0,
+            size: AREA_BYTES as u64,
+        };
+        stream.write_all(&buffer.encode()).await.unwrap();
+        // the acknowledgement shows that the source has the area open
+        stream.read_exact(&mut [0; COMMAND_BYTES]).await.unwrap();
+        area.set_len(0).unwrap();
+        stream.write_all(&buffer.encode()).await.unwrap();
+        // the source closes its end when it gives up
+        let _ = stream.read(&mut [0u8; 1]).await;
+    };
+    let mut source = ShmSrc::new(&path).with_caps(byte_stream());
+    source.configure_pipeline(&byte_stream()).unwrap();
+    let mut received = CollectSink::default();
+    let both = async { tokio::join!(source.run(&mut received), hostile_sink).0 };
+    let ended = tokio::time::timeout(DEADLINE, both).await.unwrap();
+    std::fs::remove_file(&area_file).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(ended.is_err());
+    assert_eq!(received.packets.len(), 1);
 }

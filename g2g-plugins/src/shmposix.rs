@@ -3,6 +3,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use core::ffi::{c_int, c_void};
+use core::ops::Range;
+
+use alloc::vec::Vec;
 
 use std::ffi::CString;
 use std::io::{Error as IoError, ErrorKind};
@@ -25,7 +28,8 @@ pub(crate) type ClientStream = UnixStream;
 pub(crate) const AREA_NAME_PREFIX: &str = "/";
 pub(crate) const AREA_NAME_SEPARATOR: char = '/';
 
-/// A mapped POSIX shared-memory object, unlinked at drop by its creator.
+/// A POSIX shared-memory object, mapped and unlinked at drop by its creator. A
+/// reader goes through the descriptor instead.
 #[derive(Debug)]
 pub(crate) struct Mapping {
     created_name: Option<CString>,
@@ -65,7 +69,7 @@ impl Mapping {
         if unsafe { libc::ftruncate(fd, len as libc::off_t) } < 0 {
             return Err(IoError::last_os_error());
         }
-        mapping.map(libc::PROT_READ | libc::PROT_WRITE)?;
+        mapping.map()?;
         Ok(Some(mapping))
     }
 
@@ -77,22 +81,48 @@ impl Mapping {
         if fd < 0 {
             return Err(IoError::last_os_error());
         }
-        let mut mapping = Self {
+        let mapping = Self {
             created_name: None,
             fd,
             address: libc::MAP_FAILED,
             len,
         };
-        // A peer that announces more than it created would leave the tail of the
-        // mapping unbacked, and touching it raises SIGBUS.
         if mapping.file_size()? < len as u64 {
             return Err(IoError::new(
                 ErrorKind::InvalidInput,
                 "shm area is smaller than the announced size",
             ));
         }
-        mapping.map(libc::PROT_READ)?;
         Ok(mapping)
+    }
+
+    // a peer can cut the file short at any time, which raises SIGBUS in a mapping and only a short read here
+    pub(crate) fn read(&self, range: Range<usize>) -> Result<Vec<u8>, IoError> {
+        let mut bytes = alloc::vec![0u8; range.len()];
+        let mut filled = 0;
+        while filled < bytes.len() {
+            let rest = &mut bytes[filled..];
+            let offset = (range.start + filled) as libc::off_t;
+            // SAFETY: fd is open, and rest is writable for the length passed.
+            let read =
+                unsafe { libc::pread(self.fd, rest.as_mut_ptr().cast(), rest.len(), offset) };
+            match read {
+                0 => {
+                    return Err(IoError::new(
+                        ErrorKind::UnexpectedEof,
+                        "the peer cut the shm area short",
+                    ))
+                }
+                1.. => filled += read as usize,
+                _ => {
+                    let error = IoError::last_os_error();
+                    if error.kind() != ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn address(&self) -> *mut u8 {
@@ -110,16 +140,14 @@ impl Mapping {
         Ok(stat.st_size.max(0) as u64)
     }
 
-    fn map(&mut self, protection: c_int) -> Result<(), IoError> {
-        // SAFETY: a null hint lets the kernel place the mapping, self.fd is an
-        // open shm descriptor sized to self.len by create (or announced as that
-        // size by the peer, in which case a short file makes the later access
-        // fault rather than read out of the mapping).
+    fn map(&mut self) -> Result<(), IoError> {
+        // SAFETY: a null hint lets the kernel place the mapping, and self.fd is
+        // an open shm descriptor sized to self.len by create.
         let address = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
                 self.len,
-                protection,
+                libc::PROT_READ | libc::PROT_WRITE,
                 libc::MAP_SHARED,
                 self.fd,
                 0,
