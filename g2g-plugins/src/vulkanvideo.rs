@@ -2255,13 +2255,13 @@ fn decode_device_extensions(
 /// Build the H.264 decode `VideoProfileInfoKHR` (with its codec profile + usage
 /// chained). The three chained structs are returned alongside so the caller
 /// keeps them alive for as long as the profile pointer is read.
-/// The `VkVideoComponentBitDepthFlags` for a bit depth (8 or 10; anything else is
-/// treated as 8, the baseline every decoder supports).
+/// The `VkVideoComponentBitDepthFlags` for a bit depth (8, 10 or 12; anything else
+/// is treated as 8, the baseline every decoder supports).
 fn component_bit_depth(bit_depth: u8) -> vk::VideoComponentBitDepthFlagsKHR {
-    if bit_depth >= 10 {
-        vk::VideoComponentBitDepthFlagsKHR::TYPE_10
-    } else {
-        vk::VideoComponentBitDepthFlagsKHR::TYPE_8
+    match bit_depth {
+        12.. => vk::VideoComponentBitDepthFlagsKHR::TYPE_12,
+        10.. => vk::VideoComponentBitDepthFlagsKHR::TYPE_10,
+        _ => vk::VideoComponentBitDepthFlagsKHR::TYPE_8,
     }
 }
 
@@ -2540,23 +2540,32 @@ struct Av1Profile {
     _av1: alloc::boxed::Box<vk::VideoDecodeAV1ProfileInfoKHR<'static>>,
 }
 
-fn av1_profile(bit_depth: u8) -> Av1Profile {
+fn av1_profile(
+    seq_profile: vk::native::StdVideoAV1Profile,
+    color: &vk::native::StdVideoAV1ColorConfig,
+) -> Av1Profile {
     let mut usage = alloc::boxed::Box::new(
         vk::VideoDecodeUsageInfoKHR::default()
             .video_usage_hints(vk::VideoDecodeUsageFlagsKHR::DEFAULT),
     );
-    // Main profile (covers 8 and 10-bit 4:2:0). film_grain_support false: the
-    // decoder does not apply film grain synthesis (it is done on the CPU output).
+    // film_grain_support false: the decoder does not apply film grain synthesis
+    // (it is done on the CPU output).
     let av1 = alloc::boxed::Box::new(
         vk::VideoDecodeAV1ProfileInfoKHR::default()
-            .std_profile(vk::native::StdVideoAV1Profile_STD_VIDEO_AV1_PROFILE_MAIN)
+            .std_profile(seq_profile)
             .film_grain_support(false),
     );
+    let chroma_subsampling = match (color.subsampling_x, color.subsampling_y) {
+        _ if color.flags.mono_chrome() == 1 => vk::VideoChromaSubsamplingFlagsKHR::MONOCHROME,
+        (0, _) => vk::VideoChromaSubsamplingFlagsKHR::TYPE_444,
+        (_, 0) => vk::VideoChromaSubsamplingFlagsKHR::TYPE_422,
+        _ => vk::VideoChromaSubsamplingFlagsKHR::TYPE_420,
+    };
     let mut profile = vk::VideoProfileInfoKHR::default()
         .video_codec_operation(vk::VideoCodecOperationFlagsKHR::DECODE_AV1)
-        .chroma_subsampling(vk::VideoChromaSubsamplingFlagsKHR::TYPE_420)
-        .luma_bit_depth(component_bit_depth(bit_depth))
-        .chroma_bit_depth(component_bit_depth(bit_depth));
+        .chroma_subsampling(chroma_subsampling)
+        .luma_bit_depth(component_bit_depth(color.BitDepth))
+        .chroma_bit_depth(component_bit_depth(color.BitDepth));
     // Chain manually via raw p_next pointers: profile -> usage -> av1 (same
     // reason as `h264_profile`; the boxes give the pointees stable addresses).
     usage.p_next = (&*av1 as *const vk::VideoDecodeAV1ProfileInfoKHR).cast();
@@ -4991,6 +5000,36 @@ impl VulkanVideoDevice {
         Ok(())
     }
 
+    fn refuse_undecodable_av1_profile(
+        &self,
+        profile: &vk::VideoProfileInfoKHR,
+    ) -> Result<(), VulkanVideoError> {
+        let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
+        let mut av1_caps = vk::VideoDecodeAV1CapabilitiesKHR::default();
+        let mut caps = vk::VideoCapabilitiesKHR::default()
+            .push_next(&mut decode_caps)
+            .push_next(&mut av1_caps);
+        // SAFETY: `phys` is live, and the profile and capability chains outlive the call.
+        let ret = unsafe {
+            (self
+                .instance_video_fp()
+                .get_physical_device_video_capabilities_khr)(
+                self.phys, profile, &mut caps
+            )
+        };
+        match ret {
+            vk::Result::SUCCESS => Ok(()),
+            vk::Result::ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR
+            | vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR
+            | vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR => {
+                Err(VulkanVideoError::StreamRefused(
+                    "the GPU does not decode this AV1 profile, chroma format and bit depth",
+                ))
+            }
+            other => Err(VulkanVideoError::QueryFailed(other)),
+        }
+    }
+
     fn session_coded_extent(&self, max_w: u32, max_h: u32) -> (u32, u32) {
         (
             max_w.min(self.caps.max_coded_extent.0),
@@ -5301,12 +5340,16 @@ impl VulkanVideoDevice {
         max_h: u32,
     ) -> Result<Av1DecodeSession, VulkanVideoError> {
         self.refuse_undecodable_extent(max_w, max_h)?;
-        // AV1 Main profile covers 8 and 10-bit; the colour config carries the depth.
         // A 10-bit stream selects the G10X6 output format (same as HEVC Main 10).
-        let bit_depth = std._color.BitDepth;
-        let prof = av1_profile(bit_depth);
+        let prof = av1_profile(std.seq_header.seq_profile, &std._color);
+        self.refuse_undecodable_av1_profile(&prof.profile)?;
         let (picture_format, reference_format) =
-            self.session_picture_formats(&prof.profile, bit_depth)?;
+            self.session_picture_formats(&prof.profile, std._color.BitDepth)?;
+        if picture_format != planar_420_format(std._color.BitDepth) {
+            return Err(VulkanVideoError::StreamRefused(
+                "vulkanvideodec outputs AV1 as 4:2:0 at 8 or 10 bits only",
+            ));
+        }
 
         let (w, h) = self.session_coded_extent(max_w, max_h);
         let coded_extent = self.session_max_coded_extent();
@@ -6883,7 +6926,7 @@ impl VulkanVideoDevice {
         // aliases a live reference. A `set_dpb_slots` request raises it; the
         // device DPB ceiling caps it.
         let num_slots = self.dpb_slot_count(AV1_NUM_REF_FRAMES + 1);
-        let profile = av1_profile(seq.color.bit_depth);
+        let profile = av1_profile(seq.seq_profile.into(), &to_std_av1_color_config(&seq.color));
         // AV1 carries the colour matrix + transfer in color_config; an absent
         // description is unspecified (CICP 2), which `from_cicp` resolves by
         // resolution (matrix) / to SDR (transfer).
