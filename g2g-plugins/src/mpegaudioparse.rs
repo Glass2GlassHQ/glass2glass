@@ -75,8 +75,8 @@ pub struct MpegAudioParse {
     tags: TagList,
     tags_posted: bool,
     held_tags: Vec<PipelinePacket>,
-    /// Whether a frame has been emitted, so the VBR header frame (only ever the
-    /// first) is looked for once.
+    /// Whether a frame has been read since the last flush, so the VBR header frame
+    /// (only ever a file's first) is looked for once.
     first_frame_seen: bool,
     // read from the header frame, applied at the first audio frame
     pending_gapless: Option<Mp3Gapless>,
@@ -451,11 +451,8 @@ impl AsyncElement for MpegAudioParse {
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 PipelinePacket::Flush => {
-                    // our own seek re-reads the file from its start, tags and header frame included
-                    if self.seek.dropping_input() {
-                        self.id3v2 = LeadingId3v2::default();
-                        self.first_frame_seen = false;
-                    }
+                    self.id3v2 = LeadingId3v2::default();
+                    self.first_frame_seen = false;
                     let forward = self.seek.on_flush();
                     self.buf.clear();
                     self.recent_main_data.clear();

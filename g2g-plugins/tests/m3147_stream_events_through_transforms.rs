@@ -384,18 +384,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(KeepsHistory),
     ),
-    known(
-        "mpegaudioparse",
-        Scenario::FlushingSeek,
-        Only(&["mp3-file"]),
-        NewBug,
-    ),
-    known(
-        "mpegaudioparse",
-        Scenario::PlayAgainAfterEos,
-        Only(&["mp3-file"]),
-        NewBug,
-    ),
     known("mpegaudioparse", Scenario::Gap, Every, NewBug),
     known(
         "mpegaudioparse",
