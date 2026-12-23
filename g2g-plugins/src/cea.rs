@@ -2119,6 +2119,13 @@ impl CaptionDecoder {
         self.shown_caption_restarts = true;
     }
 
+    pub(crate) fn erase_shown_caption(&mut self, end_ns: u64) {
+        self.flush(end_ns);
+        if let Some(open_ended) = &mut self.open_ended {
+            open_ended.update(None, end_ns);
+        }
+    }
+
     pub(crate) fn restart_timeline(&mut self) {
         if let Some(open_ended) = &mut self.open_ended {
             open_ended.decoded_through_ns = None;
