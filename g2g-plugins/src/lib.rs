@@ -340,6 +340,7 @@ pub mod access_unit;
 pub mod nalparse;
 #[cfg(any(
     test,
+    all(target_os = "windows", feature = "mf-decode"),
     all(target_os = "windows", feature = "mf-encode"),
     all(target_os = "macos", feature = "vtencode"),
     all(

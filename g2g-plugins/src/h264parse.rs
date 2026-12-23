@@ -145,6 +145,21 @@ pub(crate) struct H264SpsHead {
     pub frame_crop_offsets: [u32; 4],
 }
 
+impl H264SpsHead {
+    // the luma columns and rows of one crop offset (7.4.2.1.1)
+    pub(crate) fn crop_unit(&self) -> (u32, u32) {
+        let (columns, field_rows) = match self.chroma_format_idc {
+            // separate colour planes are coded as three monochrome pictures
+            _ if self.poc.separate_colour_plane_flag => (1, 1),
+            1 => (2, 2),
+            2 => (2, 1),
+            _ => (1, 1),
+        };
+        let fields_per_frame = 2 - u32::from(self.poc.frame_mbs_only_flag);
+        (columns, field_rows * fields_per_frame)
+    }
+}
+
 // H.264 7.4.2.1.1 and H.265 7.4.3.2.1: 0 monochrome, 1 4:2:0, 2 4:2:2, 3 4:4:4
 pub(crate) const MAX_CHROMA_FORMAT_IDC: u32 = 3;
 const YUV_420_CHROMA_FORMAT_IDC: u32 = 1;
@@ -242,29 +257,17 @@ fn parse_sps(rbsp: &[u8]) -> Option<SpsGeometry> {
     let frame_mbs_only_flag = u32::from(head.poc.frame_mbs_only_flag);
     let [crop_left, crop_right, crop_top, crop_bottom] = head.frame_crop_offsets;
 
-    // Crop units in luma samples (H.264 7.4.2.1.1). ChromaArrayType 0
-    // (monochrome, or 4:4:4 with separate colour planes) crops 1 x (2-fmof);
-    // otherwise SubWidthC x SubHeightC*(2-fmof).
-    let chroma_array_type = if head.poc.separate_colour_plane_flag {
-        0
-    } else {
-        head.chroma_format_idc
-    };
-    let (sub_width_c, sub_height_c) = match chroma_array_type {
-        1 => (2u32, 2u32), // 4:2:0
-        2 => (2, 1),       // 4:2:2
-        _ => (1, 1),       // 4:4:4 / monochrome
-    };
     // Crop and dimension fields come from untrusted exp-Golomb, so fold with
     // saturating arithmetic (the additions and the *16 would otherwise overflow,
     // panicking in debug and wrapping to bogus caps in release). A crop that
     // leaves no picture fails the SPS.
+    let (crop_columns, crop_rows) = head.crop_unit();
     let crop_x = crop_left
         .saturating_add(crop_right)
-        .saturating_mul(sub_width_c);
+        .saturating_mul(crop_columns);
     let crop_y = crop_top
         .saturating_add(crop_bottom)
-        .saturating_mul(sub_height_c.saturating_mul(2u32.saturating_sub(frame_mbs_only_flag)));
+        .saturating_mul(crop_rows);
 
     let width = head
         .pic_width_in_mbs_minus1

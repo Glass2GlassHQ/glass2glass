@@ -175,8 +175,8 @@ libraries installed.
     adapter on japan.
   - The Media Foundation decoder MFT with a DXGI device manager stops producing
     output after about 120 frames, so `MfDecode` decodes in software only.
-- `mfh264dec` on a stream cropped at its left or top edge: Media Foundation leaves the
-  far edge unwritten, so remove the crop from the SPS and cut the picture afterwards.
+- `mfh265dec` refuses a stream cropped at its left or top edge: take the crop out of
+  the SPS and cut the picture afterwards, as `mfh264dec` does.
 - `mfh264dec` latency on H.264 field pictures: count a frame once, not each field.
 - `v4l2slh264dec` sets up its queues again on a mid-stream size change instead of
   refusing the stream.

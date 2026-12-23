@@ -30,7 +30,9 @@
 //!
 //! Crop: the MFT outputs whole macroblocks or coding blocks, and the picture the
 //! stream shows is `MF_MT_MINIMUM_DISPLAY_APERTURE` of them. `pack_nv12` copies
-//! that part only.
+//! that part only. An H.264 crop at the left or top edge is taken out of the SPS
+//! before the MFT reads it, and `pack_nv12` cuts the picture instead, because the
+//! MFT leaves the far columns and rows of such a picture unwritten.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -53,7 +55,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
+use crate::annexb::{nal_units, strip_emulation_prevention};
 use crate::decoderinputs::DecoderInputs;
+use crate::h264parse::{parse_h264_sps_head, H264Codec, H264_NAL_SPS, H264_SPS_FIXED_BYTES};
 use crate::heldpictures::HeldPictures;
 use crate::inputstamp::InputStamp;
 use crate::mfcommon::{
@@ -61,9 +65,12 @@ use crate::mfcommon::{
     output_provides_samples, pack_u32_pair, process_output, read_sample_bytes, sample_time_ns,
     send_drain_command, unpack_u32_pair, OutputPull,
 };
+use crate::nalparse::NalCodec;
 use crate::ptsmap::PendingByPts;
+use crate::spsrewrite::{replace_rbsp_bits, rewrite_sps};
 use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
+use g2g_core::meta::CropRectangle;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     HardwareError, Interlace, MemoryDomain, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
@@ -94,8 +101,14 @@ struct Nv12Layout {
     stride: u32,
     /// Luma rows ahead of the chroma plane.
     coded_height: u32,
-    width: u32,
-    height: u32,
+    visible: CropRectangle,
+}
+
+// a unit inside the MFT
+#[derive(Debug, Clone, Copy)]
+struct PendingUnit {
+    pts_ns: u64,
+    corner_crop: Option<CropRectangle>,
 }
 
 /// One decoded picture, packed system NV12, plus its geometry and timestamp.
@@ -106,6 +119,8 @@ struct DecodedPicture {
     height: u32,
     pts_ns: u64,
     interlace: Interlace,
+    // `pts_ns` in whole media foundation ticks
+    decoder_pts_ns: u64,
 }
 
 /// Result of a single `ProcessOutput` attempt.
@@ -144,7 +159,9 @@ pub struct MfDecode {
     input_caps: Option<Caps>,
     input_stamps: DecoderInputs,
     // keyed by the pts media foundation gives back
-    input_times: PendingByPts<u64>,
+    pending_units: PendingByPts<PendingUnit>,
+    // of the newest SPS, which the MFT got without it
+    corner_crop: Option<CropRectangle>,
     held: HeldPictures,
     emitted: u64,
 }
@@ -178,7 +195,8 @@ impl MfDecode {
             latched_interlace: Interlace::Any,
             input_caps: None,
             input_stamps: DecoderInputs::default(),
-            input_times: PendingByPts::default(),
+            pending_units: PendingByPts::default(),
+            corner_crop: None,
             held: HeldPictures::default(),
             emitted: 0,
         }
@@ -212,16 +230,36 @@ impl MfDecode {
         stamp: InputStamp,
         decoded: &mut Vec<DecodedPicture>,
     ) -> Result<(), G2gError> {
+        let uncropped = match self.codec {
+            VideoCodec::H264 => self.take_corner_crop(data),
+            _ => None,
+        };
+        let data = uncropped.as_deref().unwrap_or(data);
         let sample = make_input_sample(data, pts_ns)?;
         // media foundation gives the pts back rounded down to 100 ns ticks
-        let decoded_pts_ns = mf_ticks_to_ns(ns_to_mf_ticks(pts_ns));
-        self.input_stamps.insert(decoded_pts_ns, stamp);
-        self.input_times.insert(decoded_pts_ns, pts_ns);
+        let decoder_pts_ns = mf_ticks_to_ns(ns_to_mf_ticks(pts_ns));
+        self.input_stamps.insert(decoder_pts_ns, stamp);
+        let unit = PendingUnit {
+            pts_ns,
+            corner_crop: self.corner_crop,
+        };
+        self.pending_units.insert(decoder_pts_ns, unit);
         if pts_ns != FrameTiming::PTS_NONE {
-            self.held.fed(decoded_pts_ns);
+            self.held.fed(decoder_pts_ns);
         }
         feed_sample(self, &sample, Self::transform, |element| {
             element.drain(decoded)
+        })
+    }
+
+    fn take_corner_crop(&mut self, access_unit: &[u8]) -> Option<Vec<u8>> {
+        let sps =
+            nal_units(access_unit).find(|nal| H264Codec::nal_type(nal) == Some(H264_NAL_SPS))?;
+        self.corner_crop = sps_without_corner_crop(sps).map(|sps| sps.picture);
+        self.corner_crop?;
+        rewrite_sps(self.codec, access_unit, |nal| {
+            let uncropped = sps_without_corner_crop(nal).map(|sps| sps.nal);
+            Some(uncropped.unwrap_or_else(|| nal.to_vec()))
         })
     }
 
@@ -252,20 +290,32 @@ impl MfDecode {
         self.drain(decoded)
     }
 
-    fn process_output(&self) -> Result<OutputStep, G2gError> {
+    fn process_output(&mut self) -> Result<OutputStep, G2gError> {
         let st = self.state.as_ref().ok_or(G2gError::NotConfigured)?;
         let sample = match process_output(&st.transform, st.provides_samples, st.out_size)? {
             OutputPull::Sample(sample) => sample,
             OutputPull::NeedInput => return Ok(OutputStep::NeedInput),
             OutputPull::StreamChange => return Ok(OutputStep::StreamChange),
         };
-        let pts_ns = sample_time_ns(&sample);
-        let nv12 = read_sample_bytes(&sample, |src| pack_nv12(src, &st.layout))??;
+        let decoder_pts_ns = sample_time_ns(&sample);
+        let unit = self
+            .pending_units
+            .take(decoder_pts_ns)
+            .unwrap_or(PendingUnit {
+                pts_ns: decoder_pts_ns,
+                corner_crop: self.corner_crop,
+            });
+        let layout = Nv12Layout {
+            visible: unit.corner_crop.unwrap_or(st.layout.visible),
+            ..st.layout
+        };
+        let nv12 = read_sample_bytes(&sample, |src| pack_nv12(src, &layout))??;
         Ok(OutputStep::Frame(DecodedPicture {
             nv12,
-            width: st.layout.width,
-            height: st.layout.height,
-            pts_ns,
+            width: layout.visible.width,
+            height: layout.visible.height,
+            pts_ns: unit.pts_ns,
+            decoder_pts_ns,
             interlace: sample_interlace(&sample),
         }))
     }
@@ -442,7 +492,7 @@ impl AsyncElement for MfDecode {
                                 .map_err(mf_err)?;
                         }
                     }
-                    self.input_times = PendingByPts::default();
+                    self.pending_units = PendingByPts::default();
                     self.held.clear();
                     self.last_caps = None;
                     self.input_stamps.flush(out).await?;
@@ -477,9 +527,9 @@ impl AsyncElement for MfDecode {
                 if d.interlace.is_interleaved() {
                     self.latched_interlace = d.interlace;
                 }
-                let input = self.input_stamps.take(d.pts_ns);
-                self.held.output(d.pts_ns);
-                let pts_ns = self.input_times.take(d.pts_ns).unwrap_or(d.pts_ns);
+                let input = self.input_stamps.take(d.decoder_pts_ns);
+                self.held.output(d.decoder_pts_ns);
+                let pts_ns = d.pts_ns;
                 if !input.segment_presents(pts_ns) {
                     g2g_core::g2g_log!(
                         g2g_core::log::Target::category(g2g_core::AsyncElement::log_category(self)),
@@ -595,6 +645,44 @@ impl Drop for MfDecode {
     }
 }
 
+struct UncroppedSps {
+    nal: Vec<u8>,
+    // what the crop left of the coded picture
+    picture: CropRectangle,
+}
+
+// `None` for an SPS without a crop at the left or top edge
+fn sps_without_corner_crop(nal: &[u8]) -> Option<UncroppedSps> {
+    let rbsp = strip_emulation_prevention(nal.get(1..)?);
+    let (head, after_crop) = parse_h264_sps_head(&rbsp)?;
+    let [left, _, top, _] = head.frame_crop_offsets;
+    if (left, top) == (0, 0) {
+        return None;
+    }
+    let (columns, rows) = head.crop_unit();
+    let visible = H264Codec::sps_info(&[nal])?;
+    let picture = CropRectangle {
+        left: left.checked_mul(columns)?,
+        top: top.checked_mul(rows)?,
+        width: visible.width,
+        height: visible.height,
+    };
+    // an Exp-Golomb code has 2 * log2(value + 1) + 1 bits
+    let code_bits = |value: u32| 2 * (u64::from(value) + 1).ilog2() as usize + 1;
+    let crop_bits: usize = 1 + head.frame_crop_offsets.map(code_bits).iter().sum::<usize>();
+    let crop_end = 8 * H264_SPS_FIXED_BYTES + after_crop.bit_pos();
+    let crop = crop_end - crop_bits..crop_end;
+    let payload = replace_rbsp_bits(&rbsp, crop, |writer| {
+        const FRAME_CROPPING_FLAG: u32 = 0;
+        writer.write_bit(FRAME_CROPPING_FLAG);
+        Some(())
+    })?;
+    Some(UncroppedSps {
+        nal: [&nal[..1], &payload].concat(),
+        picture,
+    })
+}
+
 fn input_subtype(codec: VideoCodec) -> Result<windows::core::GUID, G2gError> {
     match codec {
         VideoCodec::H264 => Ok(MFVideoFormat_H264),
@@ -706,7 +794,7 @@ fn displayed_size(media_type: &IMFMediaType, coded: (u32, u32)) -> Result<(u32, 
         // the MFT writes as many samples as the aperture has, but from the coded picture's top left corner
         g2g_core::g2g_error!(
             g2g_core::log::Target::category(g2g_core::log::short_type_name::<MfDecode>()),
-            "Media Foundation cannot decode a picture cropped at its left or top edge"
+            "Media Foundation cannot decode an H.265 picture cropped at its left or top edge"
         );
         return Err(G2gError::CapsMismatch);
     }
@@ -742,8 +830,12 @@ fn set_nv12_output(transform: &IMFTransform) -> Result<Nv12Layout, G2gError> {
                     return Ok(Nv12Layout {
                         stride: stride.max(w),
                         coded_height: h,
-                        width,
-                        height,
+                        visible: CropRectangle {
+                            left: 0,
+                            top: 0,
+                            width,
+                            height,
+                        },
                     });
                 }
                 i += 1;
@@ -772,21 +864,23 @@ fn output_buffer_size(transform: &IMFTransform, layout: &Nv12Layout) -> Result<u
 /// Rows beyond what the source actually holds are skipped (left zero) rather
 /// than panicking, so a short buffer fails safe.
 fn pack_nv12(src: &[u8], layout: &Nv12Layout) -> Result<Box<[u8]>, G2gError> {
-    let [stride, coded_height, width, height] = [
-        layout.stride,
-        layout.coded_height,
-        layout.width,
-        layout.height,
-    ]
-    .map(|size| size as usize);
-    if width == 0 || height == 0 || stride < width {
+    let CropRectangle {
+        left,
+        top,
+        width,
+        height,
+    } = layout.visible;
+    let [stride, coded_height, left, top, width, height] =
+        [layout.stride, layout.coded_height, left, top, width, height].map(|size| size as usize);
+    if width == 0 || height == 0 || stride < left + width || coded_height < top + height {
         return Err(G2gError::Hardware(HardwareError::Other));
     }
-    let chroma_rows = coded_height..coded_height + height / 2;
+    let first_chroma_row = coded_height + top / 2;
+    let chroma_rows = first_chroma_row..first_chroma_row + height / 2;
     let mut dst = alloc::vec![0u8; width * (height + height / 2)].into_boxed_slice();
     let destinations = dst.chunks_exact_mut(width);
-    for (row, destination) in (0..height).chain(chroma_rows).zip(destinations) {
-        let start = row * stride;
+    for (row, destination) in (top..top + height).chain(chroma_rows).zip(destinations) {
+        let start = row * stride + left;
         let Some(source) = src.get(start..start + width) else {
             break; // source shorter than advertised; leave the rest zeroed
         };
@@ -983,8 +1077,12 @@ mod tests {
         Nv12Layout {
             stride,
             coded_height: height,
-            width,
-            height,
+            visible: CropRectangle {
+                left: 0,
+                top: 0,
+                width,
+                height,
+            },
         }
     }
 
@@ -994,8 +1092,12 @@ mod tests {
         let layout = Nv12Layout {
             stride: STRIDE.into(),
             coded_height: 4,
-            width: 4,
-            height: 2,
+            visible: CropRectangle {
+                left: 0,
+                top: 0,
+                width: 4,
+                height: 2,
+            },
         };
         // four luma rows and two chroma rows
         let src: Vec<u8> = (0..STRIDE * 6).collect();

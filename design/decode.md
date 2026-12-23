@@ -58,9 +58,11 @@ an MTA COM apartment. Input `Caps::CompressedVideo { codec: H264, .. }`, rejecte
 at `intercept_caps` otherwise. Output `Caps::RawVideo { format: Nv12, .. }` in
 `MemoryDomain::System`, a CPU copy out of the MFT output buffer. The MFT outputs the
 coded picture, 1088 rows for 1080p, and the copy takes the part its media type names
-as the display aperture. A stream cropped at its left or top edge is refused, because
-the MFT leaves the far edge of such a picture unwritten. The H.265 decoder of the
-Store's HEVC Video Extensions is found with `MFTEnumEx`.
+as the display aperture. The MFT leaves the far edge of a picture cropped at its left
+or top edge unwritten. For H.264 such a crop is taken out of the SPS before the MFT
+reads it, and each picture is cut by the crop of the SPS it was coded with. An H.265
+stream with such a crop is refused. The H.265 decoder of the Store's HEVC Video
+Extensions is found with `MFTEnumEx`.
 
 `MF_LOW_LATENCY` is set by default: the MFT then holds only the pictures the stream
 reorders. With `low-latency=false` it decodes frames on several threads and holds about

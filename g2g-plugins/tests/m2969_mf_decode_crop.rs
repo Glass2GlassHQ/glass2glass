@@ -14,8 +14,8 @@ use decode_ref::two_plane_to_planar;
 use framemd5_common::{ffmpeg_frame_md5s, frame_md5};
 use g2g_core::runtime::block_on;
 use g2g_core::{
-    AsyncElement, BitstreamAlignment, Caps, Colorimetry, Dim, Frame, FrameTiming, G2gError,
-    PipelinePacket, PixelAspect, Rate, VideoCodec,
+    AsyncElement, BitstreamAlignment, Caps, Colorimetry, Dim, Frame, FrameTiming, PipelinePacket,
+    PixelAspect, Rate, VideoCodec,
 };
 use g2g_plugins::mfdecode::MfDecode;
 
@@ -72,21 +72,6 @@ fn h264_rows_outside_the_crop_are_left_out() {
     const PICTURE: (u32, u32) = (320, 180);
     let decoder = open_decoder(VideoCodec::H264, PICTURE).expect("the H.264 decoder opens");
     only_the_visible_picture_leaves(decoder, "h264_320x180.h264", PICTURE);
-}
-
-#[test]
-fn a_crop_at_the_left_and_top_is_refused() {
-    let mut decoder = open_decoder(VideoCodec::H264, (304, 180)).expect("the H.264 decoder opens");
-    let stream = include_bytes!("fixtures/h264_304x180_crop.h264").to_vec();
-    let frame = Frame::from_system_bytes(stream, FrameTiming::default(), 0);
-    let mut sink = CollectSink::default();
-    let decoded = block_on(async {
-        decoder
-            .process(PipelinePacket::DataFrame(frame), &mut sink)
-            .await?;
-        decoder.process(PipelinePacket::Eos, &mut sink).await
-    });
-    assert_eq!(decoded, Err(G2gError::CapsMismatch));
 }
 
 #[test]
