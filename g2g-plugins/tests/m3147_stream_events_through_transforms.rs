@@ -653,6 +653,31 @@ const KNOWN: &[Known<Scenario>] = &[
     known("vpxenc", Scenario::SegmentBack, Every, NewBug),
     known("vpxenc", Scenario::Gap, Every, NewBug),
     known("x264enc", Scenario::SegmentBack, Every, NewBug),
+    known(
+        "mfh264dec",
+        Scenario::Gap,
+        Only(&["h264-bframes", "h264-captions"]),
+        NewBug,
+    ),
+    known(
+        "mfh264enc",
+        Scenario::FlushingSeek,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known("mfh264enc", Scenario::SegmentBack, Every, NewBug),
+    known(
+        "mfh264enc",
+        Scenario::PlayAgainAfterEos,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
+        "mfh265dec",
+        Scenario::Gap,
+        Only(&["h265", "h265-captions"]),
+        NewBug,
+    ),
 ];
 
 fn build(registry: &Registry, line: &str) -> Box<dyn DynAsyncElement> {
