@@ -11,19 +11,6 @@
 #![cfg(feature = "std")]
 
 use g2g_core::runtime::is_raw_video;
-// Only the baseline "no decoder" test and the ffmpeg decode test drive a launch
-// line; gate the import to match so it is not unused under another decoder feature.
-#[cfg(any(
-    all(target_os = "linux", feature = "ffmpeg"),
-    not(any(
-        feature = "ffmpeg",
-        feature = "nvdec",
-        feature = "mediacodec",
-        feature = "vulkan-video",
-        feature = "opus"
-    ))
-))]
-use g2g_core::runtime::parse_launch;
 use g2g_core::{ByteStreamEncoding, Caps, Dim, Rate};
 use g2g_plugins::registry::default_registry;
 
@@ -59,19 +46,29 @@ fn demuxers_route_containers_to_an_elementary_stream() {
     }
 }
 
-// Only meaningful without a decoder: any of `ffmpegdec`, `nvdec`
-// (Linux), `mediacodecdec` (Android) or `vulkanvideodec` (its NV12 System
-// fallback) provides the video route to raw this asserts is absent, and
-// `opusdec` an audio one (decodebin expands through any decoder).
+// Only meaningful without a decoder: `is_raw_video` needs a video one absent, and
+// decodebin expands through any decoder, so each feature that registers one for a
+// stream `tsdemux` sends is listed. The Media Foundation decoders are launch-only.
 #[cfg(not(any(
+    feature = "aac-decode",
+    feature = "d3d12-decode",
+    feature = "dav1d",
     feature = "ffmpeg",
-    feature = "nvdec",
     feature = "mediacodec",
-    feature = "vulkan-video",
-    feature = "opus"
+    feature = "mpeg-audio-decode",
+    feature = "mpegh",
+    feature = "nvdec",
+    feature = "openh264",
+    feature = "opus",
+    feature = "rav1d",
+    feature = "v4l2",
+    feature = "vtdecode",
+    feature = "vulkan-video"
 )))]
 #[test]
 fn container_without_a_decoder_does_not_reach_raw() {
+    use g2g_core::runtime::parse_launch;
+
     // Baseline: the demuxer reaches a compressed stream, but with no decoder
     // feature compiled in there is no further hop to raw, so a decodebin on a
     // container fails loud rather than silently dropping it.
@@ -148,6 +145,8 @@ fn demuxer_then_decoder_is_a_two_hop_chain() {
 #[cfg(all(target_os = "linux", feature = "ffmpeg"))]
 #[test]
 fn ffmpeg_decodes_a_container_to_raw() {
+    use g2g_core::runtime::parse_launch;
+
     let reg = default_registry();
     let chain = reg
         .autoplug_names(&container(ByteStreamEncoding::MpegTs), &is_raw_video, 6)
