@@ -182,8 +182,6 @@ libraries installed.
   the SPS and cut the picture afterwards, as `mfh264dec` does.
 - `v4l2slh264dec` sets up its queues again on a mid-stream size change instead of
   refusing the stream.
-- Send a `Gap` on behind the pictures held for reordering, with
-  `DecoderInputs::add_gap`, in `vulkanvideodec`.
 - **Decoder features:**
   - H.264 field pictures (PAFF) on `v4l2slh264dec`.
   - Field-coded H.265 (`field_seq_flag`): an alternate-field interlace mode in
@@ -394,6 +392,12 @@ libraries installed.
 
 ## Codecs
 
+- `mfaacdec` (`mf-aac`): send the samples it holds ahead of a `Gap` and a new `Segment`. Run
+  `m3147_stream_events_through_transforms` with `mf-aac` on Windows, and add the
+  deliberate `Gap` difference of `mfaacenc` to its table.
+- `av1enc` and `svtav2enc`: send the held pictures ahead of a `Gap` and a new `Segment`.
+- `dav1ddec`, `rav1ddec` and `dav2ddec`: take the keyframe flag and the duration of a
+  picture from the unit it was decoded from.
 - **V4L2 mem2mem decode and encode**, the hardware codec path on Raspberry Pi
   and most ARM SoCs: stateful decode and encode (gst `v4l2h264dec`,
   `v4l2h264enc`), and stateless H.265 and VP8 decode.
@@ -429,6 +433,10 @@ libraries installed.
 
 ## Transforms and effects
 
+- `concat`: limit the queues of the inputs that wait for their turn, with
+  `may_read_input`.
+- `alphacombine`: go on after a `Flush` on the colour input alone, where it waits
+  forever.
 - **`textoverlay` font backend:** font-variation axes beyond `wght` on the
   shaped horizontal path (cosmic-text exposes only weight); vertical-mode
   shaping if cosmic-text ever grows writing modes.

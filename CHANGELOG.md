@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3231: `vulkanvideodec` sends a gap behind the pictures it holds.
 - M3230: `vulkanvideodec` refuses 10-bit and 4:4:4 H.264.
 - M3229: `d3d12h264dec` keeps pictures in order when a stream jumps back to an H.264 recovery point.
 - M3228: the `vulkanvideodec` tests pass on RADV.
@@ -15,7 +16,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M3224: `mp4src` plays the part of the file its edit list presents.
 - M3223: `vulkanvideodec` keeps pictures in order when a stream jumps back to an H.265 CRA picture or an H.264 recovery point.
 - M3222: `mfh264dec` and `mfh265dec` send a gap behind the pictures they hold.
-- M3221: audio encoders and filters end their stream ahead of a gap.
+- M3221: audio encoders other than `flacenc`, and audio filters, end their stream ahead of a gap.
 - M3220: video decoders send a gap behind the pictures they hold.
 - M3219: `vpxenc` codes the pictures it holds at new caps, loops, gaps and splices.
 - M3218: video encoders start with a keyframe after a seek or a new segment.
