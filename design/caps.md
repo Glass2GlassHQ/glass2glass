@@ -836,8 +836,10 @@ have flushed. Once the other open inputs have flushed too, what they sent before
 `Flush` is dropped, one `Flush` goes out, and the rest follows. An input that sends more than
 32 frames without a `Flush` has none coming: another source restarted alone. Then nothing
 held is lost, a mixer plays on without a `Flush`, and `smpte` and `streammux` send one only
-for the input their output follows. `audiomixer` and `interleave` output the timestamps of
-their inputs, so they also send the first new `Segment`.
+for the input their output follows. `interleave` outputs the timestamps of its inputs, so it
+also sends the first new `Segment`. `audiomixer` places its inputs by running time
+(`padtimeline.rs`, shared with `audiointerleave`) and sends a segment with the start and the
+stream time of the first new one, on which its output starts again (`m3232_audiomixer_running_time`).
 
 The compositors do not hold packets, because one camera that restarts must not stop the
 others. Input 0's `Flush` goes out at once. Its frames then wait for the first new canvas of

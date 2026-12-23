@@ -6,9 +6,9 @@
 //! passthrough `InterleaveMux`. Combines N interleaved S16LE inputs into one
 //! output by adding samples and clamping to the i16 range. CPU-only `no_std`.
 //!
-//! Alignment is PTS-based: each input buffer lands on a shared output timeline
-//! at the sample-frame its PTS maps to, so streams that arrive out of step still
-//! mix at the right instant. Overlapping regions sum; a gap between an input's
+//! Alignment is by running time: each input buffer lands on a shared output timeline
+//! at the sample-frame its PTS maps to under its input's `Segment`, so streams that
+//! arrive out of step still mix at the right instant. Overlapping regions sum; a gap between an input's
 //! buffers (a PTS jump) mixes as silence for that input. A buffer whose PTS is
 //! at or behind where the input already wrote is treated as continuous and
 //! appended (covers zero / duplicate PTS). A span is emitted once every open
@@ -21,6 +21,7 @@
 //! (`audioresample` / `audioconvert`), matching gst `audiomixer`.
 
 use core::future::Future;
+use core::ops::Range;
 use core::pin::Pin;
 
 use alloc::boxed::Box;
@@ -31,15 +32,16 @@ use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::SystemSlice;
 use g2g_core::{
     AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError,
-    MemoryDomain, MultiInputElement, OutputSink, PipelinePacket,
+    MemoryDomain, MultiInputElement, OutputSink, PipelinePacket, Segment,
 };
 
 use crate::audioconvert::{at_most_a_second_ahead, ns_to_samples, samples_to_ns};
-use crate::fifobuffer::FifoBuffer;
 use crate::jointflush::{FanInEvent, JointFlush};
+use crate::padtimeline::PadTimeline;
 
 // matroska rounds timestamps to a millisecond
 const ROUNDED_STAMP_NS: u64 = 1_000_000;
+const BYTES_PER_SAMPLE: usize = 2;
 
 /// # Example
 ///
@@ -57,27 +59,32 @@ const ROUNDED_STAMP_NS: u64 = 1_000_000;
 /// ```
 #[derive(Debug)]
 pub struct AudioMixer {
-    inputs: usize,
     output: Caps,
     channels: usize,
     sample_rate: u32,
-    done: Vec<bool>,
-    /// Per input: the absolute sample-frame up to which the input has delivered
-    /// (where its next buffer appends when continuous).
-    end_frame: Vec<u64>,
-    /// Per input: the absolute sample-frame its `Gap`s reach.
-    quiet_until_frame: Vec<u64>,
+    pads: Vec<MixerPad>,
     joint_flush: JointFlush,
     awaits_segment: bool,
-    /// Interleaved i32 accumulator of summed samples, `acc[0]` at `acc_start`.
-    acc: FifoBuffer<i32>,
-    /// Absolute sample-frame index of the first slot in `acc`.
-    acc_start: u64,
-    /// Whether `acc_start` has been anchored to the first buffer's position.
-    started: bool,
-    /// Whether any span has been emitted (locks `acc_start` from moving down).
-    emitted_any: bool,
+    // the start of the segment sent behind a Flush
+    segment_start_ns: u64,
+    // sample frames up to here are sent, `None` before the first
+    sent_until: Option<u64>,
     emitted: u64,
+}
+
+#[derive(Debug, Default)]
+struct MixerPad {
+    timeline: PadTimeline,
+    // sample frame its `Gap`s reach
+    quiet_until: u64,
+    done: bool,
+}
+
+impl MixerPad {
+    /// The sample-frame up to which nothing more is to come from this input.
+    fn covered_until(&self) -> u64 {
+        self.timeline.end.max(self.quiet_until)
+    }
 }
 
 impl AudioMixer {
@@ -95,94 +102,80 @@ impl AudioMixer {
             _ => panic!("AudioMixer output must be Caps::Audio"),
         };
         Self {
-            inputs,
             output,
             channels,
             sample_rate,
-            done: vec![false; inputs],
-            end_frame: vec![0; inputs],
-            quiet_until_frame: vec![0; inputs],
+            pads: (0..inputs).map(|_| MixerPad::default()).collect(),
             joint_flush: JointFlush::new(inputs),
             awaits_segment: false,
-            acc: FifoBuffer::default(),
-            acc_start: 0,
-            started: false,
-            emitted_any: false,
+            segment_start_ns: 0,
+            sent_until: None,
             emitted: 0,
         }
     }
 
-    /// The sample-frame up to which nothing more is to come from `input`.
-    fn covered_until(&self, input: usize) -> u64 {
-        self.end_frame[input].max(self.quiet_until_frame[input])
+    fn bytes_per_frame(&self) -> usize {
+        self.channels * BYTES_PER_SAMPLE
     }
 
-    fn open_inputs(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.inputs).filter(|&input| !self.done[input])
+    fn open_pads(&self) -> impl Iterator<Item = &MixerPad> {
+        self.pads.iter().filter(|pad| !pad.done)
     }
 
-    /// Place an input buffer on the timeline: sum its samples into `acc` at the
-    /// sample-frame its PTS maps to, and advance the input's coverage.
-    fn accumulate_frame(&mut self, input: usize, pts_ns: Option<u64>, bytes: &[u8]) {
-        let bytes_per_frame = self.channels * 2;
+    // the next sample frame to send, which starts at the earliest one queued
+    fn output_position(&self) -> u64 {
+        let first_queued = || {
+            let queued = self
+                .pads
+                .iter()
+                .filter_map(|pad| pad.timeline.first_queued());
+            queued.min().unwrap_or(0)
+        };
+        self.sent_until.unwrap_or_else(first_queued)
+    }
+
+    fn queue(&mut self, input: usize, pts_ns: Option<u64>, bytes: &[u8]) {
+        let bytes_per_frame = self.bytes_per_frame();
         if bytes_per_frame == 0 {
             return;
         }
-        let n_frames = bytes.len() / bytes_per_frame;
-        if n_frames == 0 {
-            return;
-        }
+        let whole_frames = &bytes[..bytes.len() - bytes.len() % bytes_per_frame];
+        let output_position = self.output_position();
+        let timeline = &mut self.pads[input].timeline;
+        let position = match pts_ns {
+            None => output_position,
+            Some(pts_ns) => {
+                // a buffer outside the input's segment is not played
+                let Some(running_time_ns) = timeline.running_time(pts_ns) else {
+                    return;
+                };
+                ns_to_samples(running_time_ns, self.sample_rate)
+            }
+        };
         // Continuous append when the PTS is at or behind the input's own
         // position (zero / duplicate / slightly-behind PTS); honor a forward
         // gap otherwise.
-        let pts_frame = pts_ns.map_or(self.acc_start, |pts_ns| {
-            ns_to_samples(pts_ns, self.sample_rate)
-        });
-        let end_frame = self.end_frame[input];
         let rounding = ns_to_samples(ROUNDED_STAMP_NS, self.sample_rate);
-        let start = if end_frame > 0 && pts_frame < end_frame + rounding {
-            end_frame
+        let start = if timeline.end > 0 && position < timeline.end + rounding {
+            timeline.end
         } else {
-            pts_frame
+            position
         };
+        let sent_until = self.sent_until.unwrap_or(0);
         // a buffer inside its input's own `Gap` can be behind what is already emitted
-        let start = if self.emitted_any {
-            start.max(self.acc_start)
-        } else {
-            start
-        };
-
-        if !self.started {
-            self.acc_start = start;
-            self.started = true;
-        } else if start < self.acc_start && !self.emitted_any {
-            // A later-arriving input opened earlier than the current origin:
-            // grow the accumulator downward. Only reachable before the first
-            // emit (afterwards every input's coverage is >= acc_start).
-            let shift = (self.acc_start - start) as usize * self.channels;
-            self.acc.prepend(shift, 0);
-            self.acc_start = start;
-        }
-
-        let off = (start - self.acc_start) as usize * self.channels;
-        let needed = off + n_frames * self.channels;
-        if self.acc.len() < needed {
-            self.acc.resize(needed, 0);
-        }
-        accumulate(
-            &mut self.acc.as_mut_slice()[off..],
-            &bytes[..n_frames * bytes_per_frame],
-        );
-        self.end_frame[input] = start + n_frames as u64;
+        let start = start.max(sent_until);
+        timeline.queue(start, whole_frames, bytes_per_frame, sent_until);
     }
 
     fn restart(&mut self) {
-        self.acc.clear();
-        self.acc_start = 0;
-        self.started = false;
-        self.emitted_any = false;
-        self.end_frame.fill(0);
-        self.quiet_until_frame.fill(0);
+        for pad in &mut self.pads {
+            *pad = MixerPad {
+                done: pad.done,
+                ..MixerPad::default()
+            };
+        }
+        self.sent_until = None;
+        self.segment_start_ns = 0;
     }
 
     async fn take_event(
@@ -197,7 +190,7 @@ impl AudioMixer {
                 return out.push(PipelinePacket::Flush).await.map(|_| ());
             }
             FanInEvent::InputFlushed(input) => {
-                self.quiet_until_frame[input] = 0;
+                self.pads[input].quiet_until = 0;
                 return Ok(());
             }
             FanInEvent::Packet(input, packet) => (input, packet),
@@ -207,70 +200,79 @@ impl AudioMixer {
                 let bytes = frame
                     .domain
                     .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                self.accumulate_frame(input, frame.timing.pts(), bytes);
+                self.queue(input, frame.timing.pts(), bytes);
             }
             // A per-input Eos is informational: the runner emits the single
             // merged Eos once every input ends (the InterleaveMux contract).
             // The finished input stops driving the timeline; its place mixes
             // as silence past its coverage.
-            PipelinePacket::Eos => self.done[input] = true,
-            // output timestamps are those of the inputs, so a sink needs the new segment to place them
-            PipelinePacket::Segment(_) if core::mem::take(&mut self.awaits_segment) => {
-                out.push(packet).await?;
+            PipelinePacket::Eos => self.pads[input].done = true,
+            PipelinePacket::Segment(segment) => {
+                self.pads[input].timeline.segment = Some(segment);
+                // the samples after a seek keep the stream time of the first input that restarts
+                if core::mem::take(&mut self.awaits_segment) {
+                    self.segment_start_ns = segment.start;
+                    let sent = Segment {
+                        start: segment.start,
+                        time: segment.time,
+                        ..Segment::new()
+                    };
+                    out.push(PipelinePacket::Segment(sent)).await?;
+                }
             }
             PipelinePacket::Gap {
                 pts_ns,
                 duration_ns,
             } => {
-                let gap_end = ns_to_samples(pts_ns.saturating_add(duration_ns), self.sample_rate);
-                self.quiet_until_frame[input] = self.quiet_until_frame[input].max(gap_end);
+                let pad = &mut self.pads[input];
+                if let Some(end_ns) = pad.timeline.gap_end(pts_ns, duration_ns) {
+                    let end = ns_to_samples(end_ns, self.sample_rate);
+                    pad.quiet_until = pad.quiet_until.max(end);
+                }
             }
-            // Output caps are fixed; per-input caps / segments are not
-            // forwarded (the merged stream carries its own).
+            // Output caps are fixed; per-input caps are not forwarded.
             _ => {}
         }
         Ok(())
     }
 
     /// Emit every span the timeline can now safely commit: contiguous from
-    /// `acc_start` up to the earliest coverage among still-open inputs (or all
+    /// the output position up to the earliest coverage among still-open inputs (or all
     /// remaining samples once every input is done).
     async fn emit_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let safe = match self
-            .open_inputs()
-            .map(|input| self.covered_until(input))
-            .min()
-        {
-            Some(open_min) => open_min,
-            None => self
-                .end_frame
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(self.acc_start),
-        };
-        if !self.started || safe <= self.acc_start {
-            return Ok(());
-        }
-
+        let last_queued = self.pads.iter().map(|pad| pad.timeline.end).max();
+        let last_queued = last_queued.unwrap_or(0);
+        let covered = self.open_pads().map(MixerPad::covered_until).min();
         // a `Gap` on every open input reaches past the samples there are
-        let safe = safe.min(self.acc_start + (self.acc.len() / self.channels) as u64);
-        let n_samples = (safe - self.acc_start) as usize * self.channels;
-        if n_samples == 0 {
-            return Ok(());
+        let safe = covered.map_or(last_queued, |covered| covered.min(last_queued));
+        let mut position = self.output_position();
+        while position < safe {
+            // the distance to a damaged timestamp has no limit, so one frame lasts a second at most
+            let end = safe.min(position + u64::from(self.sample_rate));
+            self.emit(position..end, out).await?;
+            position = end;
         }
-        let pts_ns = samples_to_ns(self.acc_start, self.sample_rate);
-        let duration_ns = samples_to_ns(safe, self.sample_rate).saturating_sub(pts_ns);
-        let bytes = clamp_to_bytes(&self.acc.as_slice()[..n_samples]);
-        self.acc.discard(n_samples);
-        self.acc_start = safe;
-        self.emitted_any = true;
+        Ok(())
+    }
 
+    async fn emit(&mut self, span: Range<u64>, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let mut sums = vec![0i32; (span.end - span.start) as usize * self.channels];
+        let bytes_per_frame = self.bytes_per_frame();
+        for pad in &mut self.pads {
+            pad.timeline
+                .take_block(span.clone(), bytes_per_frame, |at, bytes| {
+                    accumulate(&mut sums[at * self.channels..], bytes);
+                    Ok(())
+                })?;
+        }
+        self.sent_until = Some(span.end);
+        let running_time_ns = samples_to_ns(span.start, self.sample_rate);
+        let end_ns = samples_to_ns(span.end, self.sample_rate);
         let out_frame = Frame {
-            domain: MemoryDomain::System(SystemSlice::from_boxed(bytes)),
+            domain: MemoryDomain::System(SystemSlice::from_boxed(clamp_to_bytes(&sums))),
             timing: FrameTiming {
-                pts_ns,
-                duration_ns,
+                pts_ns: self.segment_start_ns.saturating_add(running_time_ns),
+                duration_ns: end_ns.saturating_sub(running_time_ns),
                 ..FrameTiming::default()
             },
             sequence: self.emitted,
@@ -295,7 +297,7 @@ impl MultiInputElement for AudioMixer {
     }
 
     fn input_count(&self) -> usize {
-        self.inputs
+        self.pads.len()
     }
 
     fn intercept_caps(&self, _input: usize, upstream_caps: &Caps) -> Result<Caps, G2gError> {
@@ -329,11 +331,12 @@ impl MultiInputElement for AudioMixer {
     }
 
     fn may_read_input(&self, input: usize) -> bool {
-        let position = |input: usize| self.covered_until(input).max(self.acc_start);
+        let output_position = self.output_position();
+        let position = |pad: &MixerPad| pad.covered_until().max(output_position);
         self.joint_flush.may_read_input(input).unwrap_or_else(|| {
             at_most_a_second_ahead(
-                position(input),
-                self.open_inputs().map(position),
+                position(&self.pads[input]),
+                self.open_pads().map(position),
                 self.sample_rate,
             )
         })

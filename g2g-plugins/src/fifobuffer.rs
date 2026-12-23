@@ -38,10 +38,6 @@ impl<T: Copy> FifoBuffer<T> {
         &self.items[self.read_offset..]
     }
 
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [T] {
-        &mut self.items[self.read_offset..]
-    }
-
     pub(crate) fn extend_from_slice(&mut self, items: &[T]) {
         self.compact();
         self.items.extend_from_slice(items);
@@ -50,14 +46,6 @@ impl<T: Copy> FifoBuffer<T> {
     pub(crate) fn resize(&mut self, len: usize, fill: T) {
         self.compact();
         self.items.resize(self.read_offset + len, fill);
-    }
-
-    pub(crate) fn prepend(&mut self, count: usize, fill: T) {
-        let mut grown = Vec::with_capacity(count + self.len());
-        grown.resize(count, fill);
-        grown.extend_from_slice(self.as_slice());
-        self.items = grown;
-        self.read_offset = 0;
     }
 
     pub(crate) fn take_front(&mut self, count: usize) -> Vec<T> {
@@ -106,16 +94,13 @@ mod tests {
     }
 
     #[test]
-    fn resize_and_prepend_work_on_the_unread_part() {
+    fn resize_works_on_the_unread_part() {
         let mut fifo = FifoBuffer::default();
         fifo.extend_from_slice(&[1u8, 2, 3, 4]);
         fifo.discard(2);
         fifo.resize(4, 0);
         assert_eq!(fifo.as_slice(), [3, 4, 0, 0]);
-        fifo.prepend(1, 9);
-        assert_eq!(fifo.as_slice(), [9, 3, 4, 0, 0]);
-        fifo.as_mut_slice()[0] = 8;
-        assert_eq!(fifo.take_front(2), [8, 3]);
+        assert_eq!(fifo.take_front(2), [3, 4]);
         fifo.discard(10);
         assert!(fifo.is_empty());
     }
