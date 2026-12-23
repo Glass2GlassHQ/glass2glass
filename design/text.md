@@ -467,6 +467,14 @@ of a `TextOverlay` inside `safe-title-width` and `safe-title-height`, so fonts a
 shaping are `textoverlay`'s and the font properties are the same. `timeout` erases
 a caption after that long without caption data.
 
+Each CEA-708 character keeps the pen it was written with (`WindowLook`): foreground and
+background with their opacities, italics, underline and a uniform edge, which is drawn as
+an outline. The window's fill is painted first, over the area of its rows and columns,
+and its justification aligns the rows, where gst's element draws neither. A window
+takes the predefined window and pen style its DefineWindow command names until SetWindowAttributes,
+SetPenAttributes and SetPenColor change them. Translucent is a third of full opacity, as
+in gst. CEA-608 rows are drawn on black.
+
 ### Caption inserters
 
 `h264ccinserter` and `h265ccinserter` (`CodecCcInserter`) write each frame's

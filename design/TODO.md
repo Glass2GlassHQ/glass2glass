@@ -501,8 +501,9 @@ unless it says otherwise.
 - **Subtitles / captions:** `assrender`, `textrender`, `dvbsubenc`.
 - **TTML:** ruby, `textOutline`, padding and `ebutts:linePadding`, `<set>`, `seq`
   time containers and the IMSC image profile.
-- **CEA-708 styling:** draw the pen colours, window fill and row justification of a
-  caption stream in `cea708overlay`.
+- **CEA-708 styling:** in `cea708overlay`, the raised, depressed and shadow edges, sizes,
+  fonts and flashing of a pen, window borders, vertical and right-to-left print
+  directions, and full justification.
 - **`pcapparse`:** IPv6 packets and pcapng files.
 - **Overlays:** `rsvgoverlay`, `qroverlay` / `debugqroverlay`, `zxing`,
   `objectdetectionoverlay` (vs `analyticsoverlay`).

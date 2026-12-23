@@ -32,6 +32,8 @@ use alloc::vec::Vec;
 use g2g_core::{ClosedCaptionFormat, VideoCodec};
 
 use crate::annexb::add_emulation_prevention;
+#[cfg(feature = "metadata")]
+use crate::cea708style::{Pen, WindowFill, WindowLook};
 use crate::subparse::{span_style, Cue, CueSettings, TextAlign};
 
 /// One closed-caption byte triple extracted from a `cc_data` block: a two-bit
@@ -319,12 +321,14 @@ fn grid_text<R: AsRef<[char]>>(rows: impl IntoIterator<Item = R>) -> String {
 
 #[cfg(feature = "metadata")]
 // One non-blank row of a caption that is on screen, placed by percent of the safe caption area.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ShownRow {
     pub(crate) text: String,
-    pub(crate) line_percent: u8,
-    pub(crate) position_percent: u8,
+    pub(crate) line_percent: f32,
+    pub(crate) position_percent: f32,
+    pub(crate) align: TextAlign,
     pub(crate) color: Option<[u8; 4]>,
+    pub(crate) pens: Vec<(core::ops::Range<usize>, Pen)>,
 }
 
 #[cfg(feature = "metadata")]
@@ -341,8 +345,8 @@ fn indented_rows<R: AsRef<[char]>>(
 }
 
 #[cfg(feature = "metadata")]
-fn percent_of(value: usize, whole: usize) -> usize {
-    value * 100 / whole
+fn percent_of(value: usize, whole: usize) -> f32 {
+    (value * 100) as f32 / whole as f32
 }
 
 /// A 15x32 character grid (the CEA-608 safe-caption area); empty cells are spaces.
@@ -504,9 +508,11 @@ impl Cea608 {
         indented_rows(self.disp.rows)
             .map(|(row, indent, text)| ShownRow {
                 text,
-                line_percent: percent_of(row, ROWS) as u8,
-                position_percent: percent_of(indent, COLS) as u8,
+                line_percent: percent_of(row, ROWS),
+                position_percent: percent_of(indent, COLS),
+                align: TextAlign::Start,
                 color: self.disp.row_colors[row],
+                pens: Vec::new(),
             })
             .collect()
     }
@@ -1213,6 +1219,8 @@ struct Window {
     #[cfg(feature = "metadata")]
     // the point of the window at `line_pct` and `pos_pct`, 0 top left to 8 bottom right by rows
     anchor_id: u8,
+    #[cfg(feature = "metadata")]
+    look: WindowLook,
     pen_row: usize,
     pen_col: usize,
     /// `row_count` x `col_count` character cells; empty cells are spaces.
@@ -1230,6 +1238,8 @@ impl Window {
             pos_pct: 0,
             #[cfg(feature = "metadata")]
             anchor_id: 0,
+            #[cfg(feature = "metadata")]
+            look: WindowLook::default(),
             pen_row: 0,
             pen_col: 0,
             grid: Vec::new(),
@@ -1251,28 +1261,44 @@ impl Window {
         for row in &mut self.grid {
             row.resize(col_count, ' ');
         }
+        #[cfg(feature = "metadata")]
+        self.look.resize(rolled_up, row_count, col_count);
+    }
+
+    #[cfg(feature = "metadata")]
+    fn area(&self) -> WindowFill {
+        let from_anchor = |anchor_percent: u8, size_percent: f32, parts_before_anchor: u8| -> f32 {
+            let before_anchor = size_percent * f32::from(parts_before_anchor) / 2.0;
+            (f32::from(anchor_percent) - before_anchor).max(0.0)
+        };
+        let columns = self.grid.first().map_or(0, Vec::len);
+        let height_percent = percent_of(self.grid.len(), ROWS);
+        let width_percent = percent_of(columns, DTVCC_COLUMNS);
+        WindowFill {
+            line_percent: from_anchor(self.line_pct, height_percent, self.anchor_id / 3),
+            position_percent: from_anchor(self.pos_pct, width_percent, self.anchor_id % 3),
+            height_percent,
+            width_percent,
+            rgba: self.look.style.fill,
+        }
     }
 
     #[cfg(feature = "metadata")]
     fn on_screen(&self) -> impl Iterator<Item = ShownRow> + '_ {
-        let from_anchor =
-            |anchor_percent: u8, size_percent: usize, parts_before_anchor: usize| -> usize {
-                usize::from(anchor_percent).saturating_sub(size_percent * parts_before_anchor / 2)
-            };
-        let anchor_id = usize::from(self.anchor_id);
-        let columns = self.grid.first().map_or(0, Vec::len);
-        let height = percent_of(self.grid.len(), ROWS);
-        let top = from_anchor(self.line_pct, height, anchor_id / 3);
-        let left = from_anchor(
-            self.pos_pct,
-            percent_of(columns, DTVCC_COLUMNS),
-            anchor_id % 3,
-        );
+        let area = self.area();
+        let align = self.look.style.justify;
         indented_rows(&self.grid).map(move |(row, indent, text)| ShownRow {
-            text,
-            line_percent: (top + percent_of(row, ROWS)).min(100) as u8,
-            position_percent: (left + percent_of(indent, DTVCC_COLUMNS)).min(100) as u8,
+            line_percent: (area.line_percent + percent_of(row, ROWS)).min(100.0),
+            position_percent: match align {
+                TextAlign::Start => area.position_percent + percent_of(indent, DTVCC_COLUMNS),
+                TextAlign::Center => area.position_percent + area.width_percent / 2.0,
+                TextAlign::End => area.position_percent + area.width_percent,
+            }
+            .min(100.0),
+            align,
             color: None,
+            pens: self.look.pens(row, indent, &text),
+            text,
         })
     }
 
@@ -1347,6 +1373,12 @@ impl Cea708 {
                 });
             }
         }
+    }
+
+    #[cfg(feature = "metadata")]
+    fn window_fills(&self) -> Vec<WindowFill> {
+        let windows = self.visible_windows().into_iter();
+        windows.map(Window::area).collect()
     }
 
     #[cfg(feature = "metadata")]
@@ -1476,6 +1508,8 @@ impl Cea708 {
                 for row in &mut w.grid {
                     row.iter_mut().for_each(|cell| *cell = ' ');
                 }
+                #[cfg(feature = "metadata")]
+                w.look.clear();
                 w.pen_row = 0;
                 w.pen_col = 0;
             }
@@ -1486,6 +1520,8 @@ impl Cea708 {
                 } else if let Some(first) = w.grid.first_mut() {
                     first.fill(' ');
                     w.grid.rotate_left(1);
+                    #[cfg(feature = "metadata")]
+                    w.look.scroll_up();
                 }
                 w.pen_col = 0;
             }
@@ -1501,7 +1537,9 @@ impl Cea708 {
             0x88 => self.for_each_window(params, |w| {
                 w.grid
                     .iter_mut()
-                    .for_each(|r| r.iter_mut().for_each(|c| *c = ' '))
+                    .for_each(|r| r.iter_mut().for_each(|c| *c = ' '));
+                #[cfg(feature = "metadata")]
+                w.look.clear();
             }), // CLW
             0x89 => self.for_each_window(params, |w| w.visible = true), // DSW
             0x8A => self.for_each_window(params, |w| w.visible = false), // HDW
@@ -1510,11 +1548,22 @@ impl Cea708 {
                 *w = Window::new();
             }), // DLW
             0x8F => self.windows = core::array::from_fn(|_| Window::new()), // RST
+            #[cfg(feature = "metadata")]
+            0x90 => self.current_look().pen.set_attributes(params), // SPA
+            #[cfg(feature = "metadata")]
+            0x91 => self.current_look().pen.set_color(params), // SPC
             0x92 => self.set_pen_location(params),                    // SPL
+            #[cfg(feature = "metadata")]
+            0x97 => self.current_look().style.set_attributes(params), // SWA
             0x98..=0x9F => self.define_window((c & 0x07) as usize, params), // DFx
-            // CLW/DSW/... handled above; DLY/DLC/SPA/SPC/SWA carry no text effect here.
+            // CLW/DSW/... handled above; DLY/DLC carry no text effect here.
             _ => {}
         }
+    }
+
+    #[cfg(feature = "metadata")]
+    fn current_look(&mut self) -> &mut WindowLook {
+        &mut self.windows[self.current_window].look
     }
 
     /// Apply `f` to each window whose bit is set in the 1-byte window bitmap.
@@ -1582,6 +1631,7 @@ impl Cea708 {
         #[cfg(feature = "metadata")]
         {
             window.anchor_id = (p[3] >> 4).min(8);
+            window.look.redefine(p[5]);
         }
         window.resize(row_count, col_count);
     }
@@ -1595,6 +1645,8 @@ impl Cea708 {
         if let Some(row) = w.grid.get_mut(w.pen_row) {
             if let Some(cell) = row.get_mut(w.pen_col) {
                 *cell = ch;
+                #[cfg(feature = "metadata")]
+                w.look.write(w.pen_row, w.pen_col);
             }
             w.pen_col += 1;
         }
@@ -2042,6 +2094,14 @@ impl CaptionDecoder {
         match &self.decoder {
             Decoder::Cea608(decoder) => decoder.on_screen(),
             Decoder::Cea708(decoder) => decoder.on_screen(),
+        }
+    }
+
+    #[cfg(feature = "metadata")]
+    pub(crate) fn window_fills(&self) -> Vec<WindowFill> {
+        match &self.decoder {
+            Decoder::Cea608(_) => Vec::new(),
+            Decoder::Cea708(decoder) => decoder.window_fills(),
         }
     }
 
@@ -2789,9 +2849,17 @@ mod tests {
             text: text.into(),
             line_percent,
             position_percent,
+            align: TextAlign::Start,
             color: None,
+            pens: Vec::from([(0..text.len(), WindowLook::default().pen)]),
         };
-        assert_eq!(dec.on_screen(), [row("A", 70, 25), row("B", 83, 29)]);
+        assert_eq!(
+            dec.on_screen(),
+            [
+                row("A", 70.0, 25.0),
+                row("B", 70.0 + 200.0 / 15.0, 25.0 + 200.0 / 42.0)
+            ]
+        );
     }
 
     #[test]

@@ -715,6 +715,8 @@ pub mod sei;
 pub mod sphererotation;
 // CEA-608/708 closed captions carried in-band in H.264/H.265 SEI (no_std).
 pub mod cea;
+#[cfg(feature = "metadata")]
+mod cea708style;
 // MISB ST 0601 KLV telemetry (STANAG 4609): codec + klvdecode element (no_std).
 pub mod klv;
 // MISB ST 0903 VMTI moving-target reports, nested in ST 0601 tag 74 (no_std).

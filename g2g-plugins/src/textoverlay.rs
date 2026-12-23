@@ -1012,6 +1012,9 @@ impl TextOverlay {
                 let y0 = block_top + row as i32 * line_h;
                 let mut gx = x0;
                 for (i, c) in line.char_indices() {
+                    if let Some(color) = s.span_background_at(base + i) {
+                        self.fill_rect(buf, gx, y0, cell_w, line_h, color);
+                    }
                     self.blit_glyph(buf, gx, y0, scale, glyph(c), fg_at(base + i));
                     gx += cell_w;
                 }

@@ -7,14 +7,18 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 
+use g2g_core::frame::Frame;
 use g2g_core::meta::CaptionMeta;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
-    PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, MemoryDomain,
+    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    PropertySpec,
 };
 
 use crate::cea::{CaptionDecoder, CcSource, CcTriple, Cea608Channel, ShownRow};
-use crate::subparse::{Cue, CueFontSize, CueSettings, TextAlign};
+use crate::cea708style::{Pen, WindowFill};
+use crate::paint::Canvas;
+use crate::subparse::{span_style, Cue, CueFontSize, CueSettings, TextStroke};
 use crate::textoverlay::{TextOverlay, TEXTOVERLAY_PROPS};
 
 const AUTOMATIC: i64 = -1;
@@ -30,7 +34,9 @@ const CHANNELS: [Cea608Channel; 4] = [
 const CAPTION_ROWS: u32 = 15;
 const ROW_HEIGHT_PER_FONT_SIZE: f64 = 1.25;
 const CAPTION_BACKGROUND: [u8; 4] = [0, 0, 0, 0xFF];
+const NO_BACKGROUND: [u8; 4] = [0; 4];
 const DEFAULT_SAFE_TITLE: f64 = 0.8;
+const OUTLINE_PER_FONT_SIZE: f64 = 1.0 / 16.0;
 
 const OWN_PROPS: [PropertySpec; 5] = [
     PropertySpec::new(
@@ -120,6 +126,13 @@ impl CaptionSelection {
             .flat_map(CaptionDecoder::on_screen)
             .collect()
     }
+
+    fn window_fills(&self) -> Vec<WindowFill> {
+        self.candidates
+            .iter()
+            .flat_map(CaptionDecoder::window_fills)
+            .collect()
+    }
 }
 
 #[derive(Debug)]
@@ -130,12 +143,14 @@ pub struct Cea708Overlay {
     timeout_ns: u64,
     safe_title_width: f64,
     safe_title_height: f64,
+    frame_width: u32,
     frame_height: u32,
     cea708: CaptionSelection,
     cea608: CaptionSelection,
     cea708_seen: bool,
     last_captions_ns: Option<u64>,
     shown: Vec<ShownRow>,
+    window_fills: Vec<WindowFill>,
 }
 
 impl Default for Cea708Overlay {
@@ -153,12 +168,14 @@ impl Cea708Overlay {
             timeout_ns: u64::MAX,
             safe_title_width: DEFAULT_SAFE_TITLE,
             safe_title_height: DEFAULT_SAFE_TITLE,
+            frame_width: 0,
             frame_height: 0,
             cea708: CaptionSelection::new([]),
             cea608: CaptionSelection::new([]),
             cea708_seen: false,
             last_captions_ns: None,
             shown: Vec::new(),
+            window_fills: Vec::new(),
         };
         overlay.restart_decoders();
         overlay
@@ -181,6 +198,7 @@ impl Cea708Overlay {
         self.cea708_seen = false;
         self.last_captions_ns = None;
         self.shown.clear();
+        self.window_fills.clear();
         self.overlay.clear_cues();
     }
 
@@ -212,6 +230,7 @@ impl Cea708Overlay {
         if !self.cea708_seen {
             on_screen = self.cea608.on_screen();
         }
+        self.window_fills = self.cea708.window_fills();
         if on_screen != self.shown {
             self.overlay.clear_cues();
             for row in &on_screen {
@@ -222,31 +241,103 @@ impl Cea708Overlay {
     }
 
     fn cue_for(&self, row: &ShownRow) -> Cue {
-        let in_frame = |percent: u8, safe_fraction: f64| {
-            (50.0 + (f64::from(percent) - 50.0) * safe_fraction) as u8
-        };
         let row_height =
             f64::from(self.frame_height) * self.safe_title_height / f64::from(CAPTION_ROWS);
+        let font_size = row_height / ROW_HEIGHT_PER_FONT_SIZE;
+        let pen_settings = |pen: &Pen| CueSettings {
+            color: Some(pen.foreground),
+            background: Some(pen.background),
+            italic: Some(pen.italic),
+            underline: Some(pen.underline),
+            stroke: pen.outline().map(|color| TextStroke {
+                width_px: ((font_size * OUTLINE_PER_FONT_SIZE) as u32).max(1),
+                color,
+            }),
+            ..CueSettings::default()
+        };
+        let spans = row.pens.iter();
+        let spans: Vec<_> = spans
+            .map(|(range, pen)| span_style(&pen_settings(pen), range.start, range.end))
+            .collect();
         Cue {
             start_ns: 0,
             end_ns: u64::MAX,
             text: row.text.clone(),
             settings: CueSettings {
-                line: Some(in_frame(row.line_percent, self.safe_title_height)),
-                position: Some(in_frame(row.position_percent, self.safe_title_width)),
-                align: TextAlign::Start,
+                line: Some(whole_percent_in_frame(
+                    row.line_percent,
+                    self.safe_title_height,
+                )),
+                position: Some(whole_percent_in_frame(
+                    row.position_percent,
+                    self.safe_title_width,
+                )),
+                align: row.align,
                 color: row.color,
-                background: Some(CAPTION_BACKGROUND),
+                background: Some(if spans.is_empty() {
+                    CAPTION_BACKGROUND
+                } else {
+                    NO_BACKGROUND
+                }),
                 font_size: self
                     .overlay
                     .derives_font_size()
-                    .then_some(CueFontSize::Pixels(
-                        (row_height / ROW_HEIGHT_PER_FONT_SIZE) as u32,
-                    )),
+                    .then_some(CueFontSize::Pixels(font_size as u32)),
+                spans,
                 ..CueSettings::default()
             },
         }
     }
+
+    fn draw_window_fills(&self, frame: &mut Frame) -> Result<(), G2gError> {
+        if self.window_fills.is_empty() {
+            return Ok(());
+        }
+        let MemoryDomain::System(slice) = &mut frame.domain else {
+            return Err(G2gError::UnsupportedDomain);
+        };
+        let pixels = slice.as_mut_slice();
+        if pixels.len() < self.frame_width as usize * self.frame_height as usize * 4 {
+            return Err(G2gError::CapsMismatch);
+        }
+        let mut canvas = Canvas {
+            pixels,
+            width: self.frame_width as i32,
+            height: self.frame_height as i32,
+        };
+        for fill in &self.window_fills {
+            let edges = |start: f32, size: f32, safe_fraction: f64, frame_size: u32| {
+                let pixel = |percent: f64| (percent * f64::from(frame_size) / 100.0) as i32;
+                let first = whole_percent_in_frame(start, safe_fraction);
+                let last = in_frame(start + size, safe_fraction);
+                (pixel(f64::from(first)), pixel(last))
+            };
+            let (left, right) = edges(
+                fill.position_percent,
+                fill.width_percent,
+                self.safe_title_width,
+                self.frame_width,
+            );
+            let (top, bottom) = edges(
+                fill.line_percent,
+                fill.height_percent,
+                self.safe_title_height,
+                self.frame_height,
+            );
+            canvas.fill_rect(left, top, right - left, bottom - top, fill.rgba);
+        }
+        Ok(())
+    }
+}
+
+// a percentage of the safe caption area as one of the frame
+fn in_frame(percent: f32, safe_fraction: f64) -> f64 {
+    50.0 + (f64::from(percent) - 50.0) * safe_fraction
+}
+
+// where `CueSettings` places a cue
+fn whole_percent_in_frame(percent: f32, safe_fraction: f64) -> u8 {
+    (in_frame(percent, safe_fraction) + 0.5) as u8
 }
 
 fn fraction(value: &PropValue) -> Result<f64, PropError> {
@@ -280,9 +371,8 @@ impl AsyncElement for Cea708Overlay {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.frame_height = TextOverlay::dims(absolute_caps)
-            .ok_or(G2gError::CapsMismatch)?
-            .1;
+        (self.frame_width, self.frame_height) =
+            TextOverlay::dims(absolute_caps).ok_or(G2gError::CapsMismatch)?;
         self.overlay.configure_pipeline(absolute_caps)
     }
 
@@ -332,22 +422,25 @@ impl AsyncElement for Cea708Overlay {
 
     fn process<'a>(
         &'a mut self,
-        packet: PipelinePacket,
+        mut packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        match &packet {
-            PipelinePacket::DataFrame(frame) => {
-                self.decode(frame.meta.get::<CaptionMeta>(), frame.timing.pts_ns);
-            }
-            PipelinePacket::Flush => self.restart_decoders(),
-            PipelinePacket::CapsChanged(caps) => {
-                if let Some((_, height)) = TextOverlay::dims(caps) {
-                    self.frame_height = height;
+        Box::pin(async move {
+            match &mut packet {
+                PipelinePacket::DataFrame(frame) => {
+                    self.decode(frame.meta.get::<CaptionMeta>(), frame.timing.pts_ns);
+                    self.draw_window_fills(frame)?;
                 }
+                PipelinePacket::Flush => self.restart_decoders(),
+                PipelinePacket::CapsChanged(caps) => {
+                    if let Some(size) = TextOverlay::dims(caps) {
+                        (self.frame_width, self.frame_height) = size;
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        self.overlay.process(packet, out)
+            self.overlay.process(packet, out).await
+        })
     }
 }
 
