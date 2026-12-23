@@ -531,6 +531,24 @@ impl ChunkEmitter {
     }
 }
 
+struct WholeFile {
+    data: Vec<u8>,
+    file: AviFile,
+}
+
+// a restarted source ends each file with a gap, and can send Eos or another gap before the next file's first byte
+fn take_ended_file(
+    buffer: &mut Vec<u8>,
+    follows_another_file: bool,
+) -> Result<Option<WholeFile>, G2gError> {
+    if buffer.is_empty() && follows_another_file {
+        return Ok(None);
+    }
+    let data = core::mem::take(buffer);
+    let file = parse(&data)?;
+    Ok(Some(WholeFile { data, file }))
+}
+
 /// Walk a parsed file's chunks of the `selected` streams into emittable frames.
 fn emittable<'a>(
     data: &'a [u8],
@@ -591,7 +609,7 @@ pub struct AviDemux {
     buffer: Vec<u8>,
     select: AviStreamSelect,
     configured: bool,
-    drained: bool,
+    file_ended: bool,
     sequence: u64,
     bus: Option<BusHandle>,
 }
@@ -667,13 +685,12 @@ impl AviDemux {
     /// Parse the buffered file and emit the selected stream. Runs once, at
     /// `Eos`: the concrete caps first, then every chunk in file order.
     async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        // a restarted source can end before the next file's first byte
-        let restarted_empty = self.buffer.is_empty() && self.sequence > 0;
-        if self.drained || restarted_empty {
+        let follows_another_file = core::mem::replace(&mut self.file_ended, true);
+        let Some(WholeFile { data, file }) =
+            take_ended_file(&mut self.buffer, follows_another_file)?
+        else {
             return Ok(());
-        }
-        self.drained = true;
-        let file = parse(&self.buffer)?;
+        };
         let selected = self.selected(&file).ok_or(G2gError::CapsMismatch)?;
         if let Some(bus) = &self.bus {
             if let Some(collection) = stream_collection(&file) {
@@ -685,7 +702,7 @@ impl AviDemux {
         if let Some(tags) = announced(file.tags.clone(), TagScope::Global, self.bus.as_ref()) {
             out.push(tags).await?;
         }
-        for emitted in emittable(&self.buffer, &file, &[selected]) {
+        for emitted in emittable(&data, &file, &[selected]) {
             let frame = emitted.into_frame(self.sequence);
             self.sequence += 1;
             out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -802,12 +819,10 @@ impl AsyncElement for AviDemux {
                 }
                 // The whole file is in hand: parse and emit, then the runner's
                 // transform arm forwards the EOS.
-                // A restarted source ends each file with a gap instead.
                 PipelinePacket::Eos | PipelinePacket::Gap { .. } => self.drain(out).await?,
                 // A flushing seek re-reads the file from the start.
                 PipelinePacket::Flush => {
                     self.buffer.clear();
-                    self.drained = false;
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
@@ -1113,14 +1128,26 @@ impl AviDemuxN {
         Ok(())
     }
 
-    // the whole file, parsed at Eos, when the run cannot seek its source to the idx1
+    async fn finish_file(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
+        self.advance(true, out).await?;
+        let holds_whole_file = matches!(self.read, AviRead::Head | AviRead::Whole);
+        if holds_whole_file && self.own_seek_landing.is_none() {
+            self.emit_whole(out).await?;
+        }
+        Ok(())
+    }
+
+    // the whole file, parsed where it ends, when the run cannot seek its source to the idx1
     async fn emit_whole(&mut self, out: &mut dyn MultiOutputSink) -> Result<(), G2gError> {
-        let file = parse(&self.buf)?;
+        let Some(WholeFile { data, file }) = take_ended_file(&mut self.buf, self.head.is_some())?
+        else {
+            return Ok(());
+        };
         if self.head.is_none() {
             self.announce(&file, out).await?;
         }
         let ports = self.ports.clone();
-        for emitted in emittable(&self.buf, &file, &ports).collect::<Vec<_>>() {
+        for emitted in emittable(&data, &file, &ports).collect::<Vec<_>>() {
             if self.seek.app_seek_pending() {
                 return Ok(());
             }
@@ -1268,18 +1295,20 @@ impl MultiOutputElement for AviDemuxN {
                         return Ok(());
                     }
                     if !self.seek.dropping_input() {
-                        self.advance(true, out).await?;
+                        self.finish_file(out).await?;
                         if self.own_seek_landing.is_some() {
                             return Ok(());
-                        }
-                        if matches!(self.read, AviRead::Head | AviRead::Whole) {
-                            self.emit_whole(out).await?;
                         }
                     }
                     self.seek
                         .end_ports_and_wait_for_seek(self.ports.len(), out)
                         .await?;
                     self.poll_seek();
+                }
+                PipelinePacket::Gap { .. }
+                    if !self.seek.dropping_input() && self.own_seek_landing.is_none() =>
+                {
+                    self.finish_file(out).await?;
                 }
                 PipelinePacket::Flush => {
                     if let Some(landing) = self.own_seek_landing.take() {
