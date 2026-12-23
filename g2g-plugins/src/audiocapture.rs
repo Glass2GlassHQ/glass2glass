@@ -12,8 +12,11 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::log::Target;
+use g2g_core::metrics::monotonic_ns;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{CaptureAnchor, ClockSync, FrameTiming, G2gError, OutputSink, PipelinePacket};
+
+use crate::skewaverage::SkewAverage;
 
 // 64 periods is 640 ms at the usual 10 ms period
 const CAPTURE_QUEUE_DEPTH: usize = 64;
@@ -25,8 +28,43 @@ const DEVICE_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 const DEVICE_OPEN_TIMED_OUT_CODE: i32 = -1;
 
+// gst audiobasesrc drift-tolerance default
+const DRIFT_TOLERANCE_NS: u64 = 40_000_000;
+
+// moves the count of captured samples onto the pipeline clock when the two drift apart
+#[derive(Debug, Default)]
+struct CaptureTimeline {
+    anchor: CaptureAnchor,
+    skew: SkewAverage,
+    offset_ns: i128,
+}
+
+impl CaptureTimeline {
+    fn stamp(&mut self, sync: &ClockSync, span: CapturedSpan) -> u64 {
+        let age_ns = span.duration_ns + span.queued_ns;
+        let arrived_ns =
+            i128::from(sync.now_ns()) - i128::from(sync.base_time()) - i128::from(age_ns);
+        let counted_ns = self.anchor.stamp(sync, span.start_ns, age_ns);
+        let skew_ns = arrived_ns - i128::from(counted_ns) - self.offset_ns;
+        self.offset_ns += self
+            .skew
+            .correction(skew_ns, DRIFT_TOLERANCE_NS)
+            .unwrap_or(0);
+        u64::try_from(i128::from(counted_ns) + self.offset_ns).unwrap_or(0)
+    }
+}
+
+struct CapturedSpan {
+    // by the count of samples
+    start_ns: u64,
+    duration_ns: u64,
+    // since the device delivered it
+    queued_ns: u64,
+}
+
 #[derive(Debug)]
 struct CapturedChunk {
+    delivered_at_ns: u64,
     first_frame: u64,
     frames: u64,
     bytes: Vec<u8>,
@@ -92,6 +130,7 @@ impl CaptureSender {
             state.chunks.pop_front();
         }
         state.chunks.push_back(CapturedChunk {
+            delivered_at_ns: monotonic_ns(),
             first_frame,
             frames,
             bytes,
@@ -197,7 +236,7 @@ pub(crate) async fn run_capture(
         return Err(G2gError::CapsMismatch);
     }
     let log = Target::category(settings.log_category);
-    let mut anchor = CaptureAnchor::new();
+    let mut timeline = CaptureTimeline::default();
     let mut expected_frame = 0u64;
     let mut sequence = 0u64;
     let mut downstream_open = true;
@@ -224,9 +263,16 @@ pub(crate) async fn run_capture(
         expected_frame = chunk.first_frame + chunk.frames;
         let start_ns = ticks_to_ns(chunk.first_frame, rate);
         let duration_ns = ticks_to_ns(expected_frame, rate) - start_ns;
-        // the chunk finished capturing when it arrived, so its span is the lead
+        let queued_ns = monotonic_ns().saturating_sub(chunk.delivered_at_ns);
         let pts_ns = match &settings.clock_sync {
-            Some(sync) => anchor.stamp(sync, start_ns, duration_ns),
+            Some(sync) => timeline.stamp(
+                sync,
+                CapturedSpan {
+                    start_ns,
+                    duration_ns,
+                    queued_ns,
+                },
+            ),
             None => start_ns,
         };
         let frame = Frame::from_system_bytes(
@@ -236,7 +282,7 @@ pub(crate) async fn run_capture(
                 dts_ns: pts_ns,
                 duration_ns,
                 capture_ns: pts_ns,
-                arrival_ns: g2g_core::metrics::monotonic_ns(),
+                arrival_ns: monotonic_ns(),
                 keyframe: false,
                 ..FrameTiming::default()
             },
@@ -342,6 +388,63 @@ mod tests {
             block_on(run_capture(receiver, settings(u64::MAX), &mut sink, || {})).expect("capture");
         assert_eq!(pushed, CAPTURE_QUEUE_DEPTH as u64);
         assert_eq!(sink.stamps[0].0, dropped as u64 * CHUNK_NS);
+    }
+
+    // the pts of each of `chunks` chunks, captured at the times `captured_at_ns` gives
+    fn stamps_on_a_clock(chunks: u64, captured_at_ns: impl Fn(u64) -> u64) -> Vec<u64> {
+        let clock = crate::testutil::ManualClock::default();
+        let sync = ClockSync::new(
+            Arc::new(crate::testutil::ManualClock(Arc::clone(&clock.0))),
+            0,
+        );
+        let mut timeline = CaptureTimeline::default();
+        (0..chunks)
+            .map(|index| {
+                clock.set(captured_at_ns(index) + CHUNK_NS);
+                let span = CapturedSpan {
+                    start_ns: index * CHUNK_NS,
+                    duration_ns: CHUNK_NS,
+                    queued_ns: 0,
+                };
+                timeline.stamp(&sync, span)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_sound_card_slower_than_the_clock_is_followed() {
+        const CHUNKS: u64 = 60 * 100;
+        // 0.5 percent, 300 ms in a minute
+        let captured_at_ns = |index: u64| index * (CHUNK_NS + 50_000);
+        let stamps = stamps_on_a_clock(CHUNKS, captured_at_ns);
+        for (index, pts_ns) in (0..).zip(stamps) {
+            let error_ns = captured_at_ns(index).abs_diff(pts_ns);
+            assert!(error_ns < DRIFT_TOLERANCE_NS, "chunk {index}: {error_ns}");
+        }
+    }
+
+    #[test]
+    fn samples_lost_in_an_overrun_leave_no_lasting_offset() {
+        const LOST_NS: u64 = 300_000_000;
+        const CHUNKS: u64 = 1_000;
+        let captured_at_ns = |index: u64| {
+            let lost_ns = if index < CHUNKS / 2 { 0 } else { LOST_NS };
+            index * CHUNK_NS + lost_ns
+        };
+        let last = stamps_on_a_clock(CHUNKS, captured_at_ns)
+            .pop()
+            .expect("a stamp");
+        let error_ns = captured_at_ns(CHUNKS - 1).abs_diff(last);
+        assert!(error_ns < DRIFT_TOLERANCE_NS, "{error_ns}");
+    }
+
+    #[test]
+    fn chunks_delivered_with_jitter_keep_the_count_of_samples() {
+        const CHUNKS: u64 = 1_000;
+        let stamps = stamps_on_a_clock(CHUNKS, |index| index * CHUNK_NS + index % 3 * 5_000_000);
+        for (index, pts_ns) in (0..).zip(stamps) {
+            assert_eq!(pts_ns, index * CHUNK_NS);
+        }
     }
 
     #[test]

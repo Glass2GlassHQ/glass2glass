@@ -306,9 +306,18 @@ pub(crate) fn data_pts_ns(packets: &[PipelinePacket]) -> Vec<u64> {
 #[cfg(any(
     all(
         target_os = "linux",
-        any(feature = "alsa-sink", feature = "pulse-sink", feature = "pipewire")
+        any(
+            feature = "alsa-sink",
+            feature = "alsa-src",
+            feature = "pulse-sink",
+            feature = "pulse-src",
+            feature = "pipewire"
+        )
     ),
-    all(target_os = "windows", feature = "wasapi-sink"),
+    all(
+        target_os = "windows",
+        any(feature = "wasapi-sink", feature = "wasapi-src")
+    ),
     all(target_os = "macos", feature = "coreaudio"),
     all(target_os = "android", feature = "aaudio")
 ))]
@@ -318,9 +327,18 @@ pub(crate) struct ManualClock(pub alloc::sync::Arc<core::sync::atomic::AtomicU64
 #[cfg(any(
     all(
         target_os = "linux",
-        any(feature = "alsa-sink", feature = "pulse-sink", feature = "pipewire")
+        any(
+            feature = "alsa-sink",
+            feature = "alsa-src",
+            feature = "pulse-sink",
+            feature = "pulse-src",
+            feature = "pipewire"
+        )
     ),
-    all(target_os = "windows", feature = "wasapi-sink"),
+    all(
+        target_os = "windows",
+        any(feature = "wasapi-sink", feature = "wasapi-src")
+    ),
     all(target_os = "macos", feature = "coreaudio"),
     all(target_os = "android", feature = "aaudio")
 ))]
@@ -333,9 +351,18 @@ impl ManualClock {
 #[cfg(any(
     all(
         target_os = "linux",
-        any(feature = "alsa-sink", feature = "pulse-sink", feature = "pipewire")
+        any(
+            feature = "alsa-sink",
+            feature = "alsa-src",
+            feature = "pulse-sink",
+            feature = "pulse-src",
+            feature = "pipewire"
+        )
     ),
-    all(target_os = "windows", feature = "wasapi-sink"),
+    all(
+        target_os = "windows",
+        any(feature = "wasapi-sink", feature = "wasapi-src")
+    ),
     all(target_os = "macos", feature = "coreaudio"),
     all(target_os = "android", feature = "aaudio")
 ))]

@@ -1148,6 +1148,25 @@ mod audiooutput;
     all(target_os = "android", feature = "aaudio")
 ))]
 mod audiocapture;
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(
+            feature = "alsa-sink",
+            feature = "alsa-src",
+            feature = "pulse-sink",
+            feature = "pulse-src",
+            feature = "pipewire"
+        )
+    ),
+    all(
+        target_os = "windows",
+        any(feature = "wasapi-sink", feature = "wasapi-src")
+    ),
+    all(target_os = "macos", feature = "coreaudio"),
+    all(target_os = "android", feature = "aaudio")
+))]
+mod skewaverage;
 // AES-128-CTR over byte ranges, shared by Common Encryption and WebM Encryption.
 #[cfg(any(feature = "hls", feature = "mp4-cenc", feature = "matroska-decrypt"))]
 mod aes_ctr;

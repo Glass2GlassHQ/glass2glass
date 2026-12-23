@@ -30,7 +30,11 @@ about when the pipeline started or what a foreign master reads, so `CaptureAncho
 samples the running time at the first captured buffer and every stamp after it is
 that anchor plus the source's own elapsed time. The anchor walks back the lead
 between capture and delivery (one period for an audio read, one interval for a
-camera frame). `AlsaSrc`, `PulseSrc`, `PipeWireSrc`, `PipeWireVideoSrc` and
+camera frame). The audio sources behind `run_capture` (`audiocapture.rs`) also
+compare each chunk's delivery time with its count of samples. `SkewAverage`, the
+average the sinks' skew slaving uses, moves the anchor once the two are 20 ms
+apart, so a sound card's drift and samples lost in an overrun do not stay in the
+timestamps. `AlsaSrc`, `PulseSrc`, `PipeWireSrc`, `PipeWireVideoSrc` and
 `V4l2Src` take that path. When no element offers a clock, the runner still hands
 every source one `ClockSync` on `MonotonicClock` based at startup (`std` builds),
 as gst gives live sources its system clock, so the sources of one graph share a

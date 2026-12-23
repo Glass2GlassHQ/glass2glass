@@ -11,12 +11,11 @@ use g2g_core::{
 };
 
 use crate::audioconvert::{frame_bytes, ns_to_samples, samples_to_ns, silence_byte};
+use crate::skewaverage::SkewAverage;
 
 // gst audiobasesink drift-tolerance default, in microseconds
 const DEFAULT_DRIFT_TOLERANCE_US: u64 = 40_000;
 const NANOS_PER_MICROSECOND: u64 = 1_000;
-// gst audiobasesink's moving average weighs the newest skew 1/32
-const SKEW_AVERAGE_WEIGHT: i128 = 32;
 
 pub(crate) const PROVIDE_CLOCK_PROPERTY: PropertySpec = PropertySpec::new(
     "provide-clock",
@@ -70,7 +69,7 @@ struct SkewSlaver {
     shape: Option<PcmShape>,
     // device minus master clock time at the first measurement, moved by each correction
     offset_ns: Option<i128>,
-    average_skew_ns: i128,
+    skew: SkewAverage,
     // positive inserts silence frames, negative drops frames
     pending_frames: i64,
 }
@@ -81,7 +80,7 @@ impl core::fmt::Debug for SkewSlaver {
             .field("method", &self.method)
             .field("drift_tolerance_us", &self.drift_tolerance_us)
             .field("offset_ns", &self.offset_ns)
-            .field("average_skew_ns", &self.average_skew_ns)
+            .field("skew", &self.skew)
             .field("pending_frames", &self.pending_frames)
             .finish()
     }
@@ -95,7 +94,7 @@ impl Default for SkewSlaver {
             master: None,
             shape: None,
             offset_ns: None,
-            average_skew_ns: 0,
+            skew: SkewAverage::default(),
             pending_frames: 0,
         }
     }
@@ -139,16 +138,11 @@ impl SkewSlaver {
         }
         let difference = i128::from(device.now_ns()) - i128::from(master.now_ns());
         let offset = *self.offset_ns.get_or_insert(difference);
-        let skew = difference - offset;
-        let average =
-            ((SKEW_AVERAGE_WEIGHT - 1) * self.average_skew_ns + skew) / SKEW_AVERAGE_WEIGHT;
-        let half_tolerance = i128::from(self.drift_tolerance_us * NANOS_PER_MICROSECOND / 2);
-        if average.abs() <= half_tolerance {
-            self.average_skew_ns = average;
+        let tolerance_ns = self.drift_tolerance_us * NANOS_PER_MICROSECOND;
+        let Some(average) = self.skew.correction(difference - offset, tolerance_ns) else {
             return;
-        }
+        };
         self.offset_ns = Some(offset + average);
-        self.average_skew_ns = 0;
         let frames = ns_to_samples(average.unsigned_abs() as u64, shape.rate) as i64;
         // a device ahead of the master plays silence to fall back, one behind skips samples
         self.pending_frames += frames * average.signum() as i64;
