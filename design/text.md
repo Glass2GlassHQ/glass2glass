@@ -745,6 +745,8 @@ the national option subset the G0 set is read under. X/1 to X/23 are the display
 rows, and the decoder holds the rows of the addressed page until the next header
 for it replaces or erases the page, which is what fixes the cue's duration and
 puts each cue out one page late. That is what `srtenc`, `webvttenc` and the muxers need.
+A header without the C4 erase bit keeps the rows on screen, and each row behind it
+replaces the one at its place, unless the header opens another sub-page.
 With `open-ended=true`, as on `ccextract`, a page goes out as soon as it is up, without a
 duration, and an empty cue when it is erased (`m3057_live_teletext`). gst's
 `teletextdec` sends its pages without a duration too. In both modes a `Gap` follows each

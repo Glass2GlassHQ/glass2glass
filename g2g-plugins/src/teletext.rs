@@ -284,6 +284,10 @@ pub struct PageHeader {
     pub subtitle: bool,
     /// C12..C14, the national option subset the G0 set is read under.
     pub national_option: u8,
+    /// C4: the rows shown before this header are erased.
+    pub erase: bool,
+    /// The S1..S4 nibbles, 0 for a page without sub-pages.
+    pub subcode: u16,
 }
 
 impl PageHeader {
@@ -293,7 +297,11 @@ impl PageHeader {
         let units = unham84(unit.data[0])?;
         let tens = unham84(unit.data[1])?;
         // Bytes 2..8 are the subcode nibbles with the control bits interleaved:
-        // C6 (subtitle) is bit 3 of byte 5, C12..C14 bits 1..3 of byte 7.
+        // C4 (erase) is bit 3 of byte 3, C6 (subtitle) bit 3 of byte 5,
+        // C12..C14 bits 1..3 of byte 7.
+        let s1 = unham84(unit.data[2])?;
+        let s2c4 = unham84(unit.data[3])?;
+        let s3 = unham84(unit.data[4])?;
         let c5c6 = unham84(unit.data[5])?;
         let c12c14 = unham84(unit.data[7])?;
         Some(PageHeader {
@@ -302,6 +310,8 @@ impl PageHeader {
             // Bit 0 of byte 7's nibble is C11 (magazine serial); C12 is the low
             // bit of the subset index and C14 the high one.
             national_option: (c12c14 >> 1) & 0x07,
+            erase: s2c4 & 0x08 != 0,
+            subcode: u16::from_be_bytes([(c5c6 & 0x03) << 4 | s3, (s2c4 & 0x07) << 4 | s1]),
         })
     }
 }
@@ -373,6 +383,7 @@ pub struct TeletextDecoder {
     rows: [Option<[u8; COLUMNS]>; ROWS],
     /// The national option subset of the open page's header.
     national_option: u8,
+    subcode: u16,
     /// PTS of the header that opened the page on screen.
     open_pts: Option<u64>,
     // rows of the magazine belong to the page on screen
@@ -392,6 +403,7 @@ impl TeletextDecoder {
             page: None,
             rows: [None; ROWS],
             national_option: 0,
+            subcode: 0,
             open_pts: None,
             receiving_rows: false,
             open_ended: None,
@@ -465,7 +477,9 @@ impl TeletextDecoder {
     /// any span is dropped rather than emitted with a zero-length one, which an
     /// overlay would never paint. An open-ended page went out when it went up.
     pub fn flush(&mut self, end_ns: u64) -> Option<TeletextCue> {
-        self.close(end_ns).filter(|_| self.open_ended.is_none())
+        let closed = self.close(end_ns);
+        self.rows = [None; ROWS];
+        closed.filter(|_| self.open_ended.is_none())
     }
 
     // when the page on screen went up, `None` once its cue is sent and while the screen is blank
@@ -508,7 +522,12 @@ impl TeletextDecoder {
                 return None;
             }
             let closed = self.close(pts_ns);
+            // each sub-page has rows of its own
+            if header.erase || header.subcode != self.subcode {
+                self.rows = [None; ROWS];
+            }
             self.national_option = header.national_option;
+            self.subcode = header.subcode;
             self.open_pts = Some(pts_ns);
             self.receiving_rows = true;
             return closed;
@@ -527,7 +546,6 @@ impl TeletextDecoder {
     fn close(&mut self, end_ns: u64) -> Option<TeletextCue> {
         let start = self.open_pts.take()?;
         let text = self.render();
-        self.rows = [None; ROWS];
         let duration_ns = end_ns.saturating_sub(start);
         // The blank page that erases a subtitle carries no text, and its own
         // start time is what ends the cue before it, so it is not a cue itself.
