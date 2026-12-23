@@ -28,6 +28,10 @@ fn copied(packet: &PipelinePacket) -> PipelinePacket {
         PipelinePacket::DataFrame(frame) => PipelinePacket::DataFrame(frame.share()),
         PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
         PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
+        PipelinePacket::Tags { tags, scope } => PipelinePacket::Tags {
+            tags: tags.clone(),
+            scope: *scope,
+        },
         PipelinePacket::Flush => PipelinePacket::Flush,
         PipelinePacket::Eos => PipelinePacket::Eos,
         other => panic!("{other:?} from a demuxer"),
