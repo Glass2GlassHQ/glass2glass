@@ -29,6 +29,13 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M3160: `audiomixer` refuses inputs of another rate or channel count and keeps its samples in a seek.
 - M3159: `deinterleave channel=` works in a running graph.
 - M3158: the audio decoders and filters keep the speaker layout.
+- M3157: a WebRTC, WebTransport or WebSocket data channel left unread no longer grows in memory, and `mpegtsmux` writes one language per track.
+- M3156: `shmsink` drops frames for a client that stops reading, and `shmsrc` reports an area cut short.
+- M3155: `mpegpsdemux` plays on over a timestamp wrap.
+- M3154: `tsdemux` keeps a stream selection made before the PMT arrives.
+- M3153: HLS and DASH keep a seek's rate over a discontinuity, and `tsparse` sends its last packets before a new segment.
+- M3152: `httpsrc`, `httpclientsink`, HLS and DASH give up on a server that stalls, after a `timeout`.
+- M3151: HLS plays on over new PIDs and a timestamp wrap at a discontinuity.
 - M3150: `flactag` and `vorbistag` keep the file's own comments.
 - M3128: `mfaacdec` follows a new ADTS configuration.
 - M3127: the audio encoders keep a gap in their input.
