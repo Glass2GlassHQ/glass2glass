@@ -38,6 +38,7 @@ use g2g_core::{
 
 use crate::bytestream::{mpegts_caps, TS_DATAGRAM_PAYLOAD};
 use crate::filesink::io_err;
+use crate::firstsegment::FirstSegmentTimeline;
 use crate::rist::{
     self, LinkAddress, LinkSettings, RetransmissionHistory, RistExtensionSettings, SentOn,
     MP2T_PAYLOAD_TYPE,
@@ -149,6 +150,7 @@ pub struct RistSink {
     links: Vec<SenderLink>,
     next_round_robin_link: usize,
     history: RetransmissionHistory,
+    timeline: FirstSegmentTimeline,
     last_rtp_timestamp: u32,
     last_media_sent_ns: u64,
     packets_sent: u64,
@@ -170,6 +172,7 @@ impl Default for RistSink {
             links: Vec::new(),
             next_round_robin_link: 0,
             history: RetransmissionHistory::new(DEFAULT_SENDER_BUFFER_MS * NS_PER_MS),
+            timeline: FirstSegmentTimeline::default(),
             last_rtp_timestamp: 0,
             last_media_sent_ns: 0,
             packets_sent: 0,
@@ -573,7 +576,8 @@ impl AsyncElement for RistSink {
         const FIRST_REPORT_LEAD: Duration = Duration::from_millis(10);
         Box::pin(async move {
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
+                    self.timeline.move_to_first_segment(&mut frame.timing);
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -588,6 +592,7 @@ impl AsyncElement for RistSink {
                     }
                     self.service_rtcp().await?;
                 }
+                PipelinePacket::Segment(segment) => self.timeline.note_segment(segment),
                 PipelinePacket::Eos => {
                     if self.packets_sent > 0 {
                         self.drain_and_close().await?;

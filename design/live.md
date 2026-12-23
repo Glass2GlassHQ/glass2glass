@@ -507,8 +507,8 @@ to that delay. g2g has no latency query, so that term is zero, and AEC3
 estimates the echo path delay itself.
 
 Each input frame yields one output frame holding every whole period it
-completed, stamped from the input pts plus the samples consumed. At EOS the
-partial period left over is padded with silence, processed, and emitted at its
+completed, stamped from the input pts plus the samples consumed. At EOS, a `Gap`,
+new caps or a new `Segment` the partial period left over is padded with silence, processed, and emitted at its
 real length, so samples out equal samples in. The added latency is one period,
 reported through `latency()`. A property set at runtime re-applies the
 processor config.
@@ -653,8 +653,12 @@ timestamp covers one access unit. The logic is pure `no_std` and host-testable.
 `RtpPayloader` (`rtppayloader.rs`, `udp-egress` feature) is the transform
 registered as `rtph264pay`, `rtph265pay`, `rtpopuspay` and `rtpmp4gpay`. It
 drives the packetizer over each access unit and pushes one RTP packet per output
-frame, as `Caps::Rtp`. The RTP timestamp is the image of `FrameTiming::pts_ns` on
-the payload's clock. `pt`, `ssrc` and `mtu` match gst's `rtpbasepayload`. The
+frame, as `Caps::Rtp`. The RTP timestamp is `FrameTiming::pts_ns` on
+the payload's clock, moved by running time onto the timeline of the stream's
+first `Segment` (`FirstSegmentTimeline`, shared with `rtspserversink`,
+`rtspclientsink` and `ristsink`). It goes on over a loop and starts over at a
+flushing seek, as in gst's `rtpbasepayload`. A `Segment` rate other than 1 is not
+applied. `pt`, `ssrc` and `mtu` match gst's `rtpbasepayload`. The
 caps state the payload format, payload type, clock rate and the SDP `fmtp`
 (parameter sets, AAC config, `sprop-stereo`) once a frame has carried them, so a
 sink can describe the stream without reading it. `StreamConfig` in
@@ -862,7 +866,9 @@ standalone depayloader, registered as `rtph264depay`, `rtph265depay`,
 It takes `Caps::Rtp` and runs the same `RtpDepayloader` as `udpsrc`, the
 encoding coming from `RtpEncoding::from_rtp_caps`. The AAC formats need the
 clock rate and `fmtp` in the caps, so they follow a payloader rather than a
-gst caps string, which carries no `fmtp`. A frame's PTS is the first
+gst caps string, which carries no `fmtp`. `rtpmp4gpay` knows the `fmtp` with its
+first frame, so caps that name the payload format without one are accepted and a
+packet ahead of the `fmtp` is an error. A frame's PTS is the first
 packet's PTS plus the RTP clock's advance since it, so `pcapparse` output stays inside
 its segment. A new SSRC, or a sequence number 100 or more behind, starts that over.
 Repeated and late packets are dropped, as gst's `max-reorder` does, and the end of the

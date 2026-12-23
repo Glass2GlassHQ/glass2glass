@@ -667,8 +667,11 @@ period of PTS, without one it is the packets that share a PTS. A frame goes out
 once every input has data past it, a `Gap` covering it or an end of stream. On a
 live pipeline it also goes out when its end plus `latency` passes on the
 monotonic clock, timed from the first packet's arrival, and an empty frame
-becomes a `Gap`. A `Flush` empties its own input, and the first input's also restarts
-the output. Two packets covering the same part of a line keep the one from
+becomes a `Gap`. The inputs are compared by running time, so in a loop each pass is
+merged with itself. The output has the first input's segments, and each goes out once
+every input has passed the one before. A `Flush` waits for that of the other inputs
+(`JointFlush`), as one seek flushes them all, and restarts the output. Two packets
+covering the same part of a line keep the one from
 the later input, the later payload within an input. Demuxing a TS stream into
 two named pads and muxing them back at `alignment=frame` rebuilds every payload
 byte for byte. Both directions are checked against GStreamer 1.28 in
@@ -684,7 +687,8 @@ in gst. It goes out with the packets timed before its end, sorted by line and
 offset, once the ST 2038 input has data past that end, a `Gap` covering it, an
 end of stream or, at `alignment=frame`, a payload inside it. Live, it also goes
 out when its end plus `latency` passes, timed as in `st2038ancmux`. Packets
-timed before the frame are attached unless `drop-late-st2038` is set.
+timed before the frame are attached unless `drop-late-st2038` is set. Loops and seeks
+work as in `st2038ancmux`.
 `st2038extractor` passes the video on through `src` and writes each frame's
 packets as one `alignment=frame` payload on `st2038`, sorted by line, or a `Gap`
 the length of the frame when it has none. gst adds the `st2038` pad on the first
@@ -2987,7 +2991,8 @@ from the `image_hasher` crate that gst's element uses, so `hash-algo` and
 is at or below the threshold it posts `BusMessage::VideoCompare` with the distance
 of every input. A reference frame waits until each other input has reached its
 timestamp or ended, and an input that ended keeps its last frame, so one still
-image can be looked for in a whole stream without `imagefreeze`. All inputs must
+image can be looked for in a whole stream without `imagefreeze`. A `Gap` on another
+input counts as time in which its frame stays the same. All inputs must
 have one size. gst's `dssim` algorithm is left out: `dssim-core` is AGPL.
 
 ## colordetect

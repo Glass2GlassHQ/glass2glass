@@ -14,16 +14,19 @@ use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::runtime::{PadKind, PadRequest};
 use g2g_core::{
     g2g_warn, st2038_any_alignment, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, Frame,
-    FrameTiming, G2gError, MultiInputElement, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Rate, St2038Alignment,
+    FrameTiming, G2gError, MultiInputElement, OpenedSegment, OutputSink, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, Rate, St2038Alignment,
 };
 
+use crate::jointflush::{FanInEvent, JointFlush};
 use crate::st2038::parse_st2038;
 use crate::st291::{sort_by_position, AncPacket, AncillaryMeta};
-use crate::windowedmux::{LiveAnchor, MuxInput, QueuedPayload};
+use crate::windowedmux::{follow_segment, shift_onto, LiveAnchor, MuxInput};
 
 // gst st2038combiner gives a frame with no known end this long, and ticks at it with no frame rate
 const FALLBACK_FRAME_DURATION_NS: u64 = 50_000_000;
+
+const INPUTS: usize = 2;
 
 static ST2038COMBINER_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
@@ -40,16 +43,22 @@ static ST2038COMBINER_PROPS: &[PropertySpec] = &[
     .with_default("false"),
 ];
 
+// on the timeline of the segment the frame is under
 #[derive(Clone, Copy, Debug)]
 struct VideoWindow {
-    start_ns: u64,
-    end_ns: u64,
+    start_ns: i128,
+    end_ns: i128,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct St2038Combiner {
+    joint_flush: JointFlush,
     video_caps: Option<Caps>,
     held_video: VecDeque<PipelinePacket>,
+    // that of the first held frame
+    video_segment: Option<OpenedSegment>,
+    // that of the next frame to arrive
+    arriving_video_segment: Option<OpenedSegment>,
     video_ended: bool,
     st2038: MuxInput<Vec<AncPacket>>,
     st2038_alignment: Option<St2038Alignment>,
@@ -58,6 +67,26 @@ pub struct St2038Combiner {
     latency_ns: u64,
     drop_late_st2038: bool,
     log_name: LogName,
+}
+
+impl Default for St2038Combiner {
+    fn default() -> Self {
+        Self {
+            joint_flush: JointFlush::new(INPUTS),
+            video_caps: None,
+            held_video: VecDeque::new(),
+            video_segment: None,
+            arriving_video_segment: None,
+            video_ended: false,
+            st2038: MuxInput::default(),
+            st2038_alignment: None,
+            live: false,
+            live_anchor: None,
+            latency_ns: 0,
+            drop_late_st2038: false,
+            log_name: LogName::default(),
+        }
+    }
 }
 
 impl St2038Combiner {
@@ -73,59 +102,67 @@ impl St2038Combiner {
         framerate.fixed_period_ns()
     }
 
-    // a frame's end comes from its duration, the frame rate, the next held frame or the end of video
+    // a frame's end comes from its duration, the frame rate, what follows it or the end of video
     fn window_of(&self, front: FrameTiming) -> Option<VideoWindow> {
-        let start_ns = front.pts_ns;
-        let next_held_pts_ns = self.held_video.iter().find_map(|packet| match packet {
-            PipelinePacket::DataFrame(frame) => Some(frame.timing.pts_ns),
-            _ => None,
-        });
-        let end_ns = if front.duration_ns > 0 {
-            start_ns + front.duration_ns
-        } else if let Some(period_ns) = self.frame_period_ns() {
-            start_ns + period_ns
-        } else if let Some(next_pts_ns) = next_held_pts_ns {
-            next_pts_ns
+        let start_ns = i128::from(front.pts_ns);
+        let duration_ns = Some(front.duration_ns).filter(|&duration_ns| duration_ns > 0);
+        let end_ns = if let Some(length_ns) = duration_ns.or_else(|| self.frame_period_ns()) {
+            start_ns + i128::from(length_ns)
+        } else if let Some(next_start_ns) = self.next_held_start_ns() {
+            next_start_ns.max(start_ns + 1)
         } else if self.video_ended {
-            start_ns + FALLBACK_FRAME_DURATION_NS
+            start_ns + i128::from(FALLBACK_FRAME_DURATION_NS)
         } else {
             return None;
         };
         Some(VideoWindow { start_ns, end_ns })
     }
 
+    // where the next held frame or the segment ahead of it starts
+    fn next_held_start_ns(&self) -> Option<i128> {
+        self.held_video.iter().find_map(|packet| match packet {
+            PipelinePacket::DataFrame(frame) => Some(i128::from(frame.timing.pts_ns)),
+            PipelinePacket::Segment(segment) => {
+                let mut next = self.video_segment;
+                follow_segment(&mut next, *segment);
+                let shift_ns = shift_onto(next, self.video_segment.as_ref());
+                (shift_ns != 0).then(|| i128::from(segment.start) + shift_ns)
+            }
+            _ => None,
+        })
+    }
+
     // frame-aligned ST 2038 sends one payload per frame, so the frame is complete once it is in
     fn frame_payload_arrived(&self, window: VideoWindow) -> bool {
         self.st2038_alignment == Some(St2038Alignment::Frame)
-            && self
-                .st2038
-                .queue
-                .iter()
-                .any(|q| (window.start_ns..window.end_ns).contains(&q.timing.pts_ns))
+            && self.st2038.queue.iter().any(|queued| {
+                (window.start_ns..window.end_ns)
+                    .contains(&queued.pts_under(self.video_segment.as_ref()))
+            })
     }
 
     fn window_ready(&self, window: VideoWindow, now_ns: u64) -> bool {
         let deadline_passed = self
             .live_anchor
             .filter(|_| self.live)
-            .is_some_and(|anchor| anchor.deadline_passed(window.end_ns, self.latency_ns, now_ns));
-        self.st2038.has_nothing_more_before(window.end_ns)
+            .is_some_and(|anchor| {
+                anchor.deadline_passed(window.end_ns, self.video_segment, self.latency_ns, now_ns)
+            });
+        self.st2038
+            .has_nothing_more_before(window.end_ns, self.video_segment.as_ref())
             || self.frame_payload_arrived(window)
             || deadline_passed
     }
 
     fn take_window_packets(&mut self, window: VideoWindow) -> Vec<AncPacket> {
+        let video_segment = self.video_segment.as_ref();
         let mut packets = Vec::new();
-        while self
+        while let Some(queued) = self
             .st2038
             .queue
-            .front()
-            .is_some_and(|q| q.timing.pts_ns < window.end_ns)
+            .pop_front_if(|queued| queued.pts_under(video_segment) < window.end_ns)
         {
-            let Some(queued) = self.st2038.queue.pop_front() else {
-                break;
-            };
-            if self.drop_late_st2038 && queued.timing.pts_ns < window.start_ns {
+            if self.drop_late_st2038 && queued.pts_under(video_segment) < window.start_ns {
                 continue;
             }
             packets.extend(queued.payload);
@@ -150,6 +187,9 @@ impl St2038Combiner {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         while let Some(packet) = self.held_video.pop_front() {
+            if let PipelinePacket::Segment(segment) = packet {
+                follow_segment(&mut self.video_segment, segment);
+            }
             let PipelinePacket::DataFrame(mut frame) = packet else {
                 out.push(packet).await?;
                 continue;
@@ -178,24 +218,23 @@ impl St2038Combiner {
             // the runner sends the merged Eos once every input has ended
             (Self::VIDEO, PipelinePacket::Eos) => self.video_ended = true,
             (_, PipelinePacket::Eos) => self.st2038.ended = true,
-            (Self::VIDEO, PipelinePacket::Flush) => {
-                self.held_video.clear();
-                self.live_anchor = None;
-                return out.push(PipelinePacket::Flush).await.map(|_| ());
-            }
             (Self::VIDEO, packet) => {
-                if let PipelinePacket::DataFrame(frame) = &packet {
-                    self.live_anchor.get_or_insert(LiveAnchor {
-                        pts_ns: frame.timing.pts_ns,
-                        wall_ns: now_ns,
-                    });
+                match &packet {
+                    PipelinePacket::Segment(segment) => {
+                        follow_segment(&mut self.arriving_video_segment, *segment);
+                    }
+                    PipelinePacket::DataFrame(frame) => {
+                        self.live_anchor.get_or_insert(LiveAnchor {
+                            pts_ns: frame.timing.pts_ns,
+                            segment: self.arriving_video_segment,
+                            wall_ns: now_ns,
+                        });
+                    }
+                    _ => {}
                 }
                 self.held_video.push_back(packet);
             }
-            (_, PipelinePacket::Flush) => {
-                self.st2038 = MuxInput::default();
-                return Ok(());
-            }
+            (_, PipelinePacket::Segment(segment)) => self.st2038.note_segment(segment),
             (_, PipelinePacket::DataFrame(frame)) => {
                 let payload = frame
                     .domain
@@ -204,10 +243,7 @@ impl St2038Combiner {
                     g2g_warn!(self, "dropped an ST 2038 payload that does not parse");
                     return Ok(());
                 };
-                self.st2038.queue.push_back(QueuedPayload {
-                    timing: frame.timing,
-                    payload: packets,
-                });
+                self.st2038.push(frame.timing, packets);
             }
             (
                 _,
@@ -220,6 +256,52 @@ impl St2038Combiner {
         }
         self.release_ready_video(now_ns, out).await
     }
+
+    async fn flush_input(
+        &mut self,
+        input: usize,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        if input != Self::VIDEO {
+            self.st2038.flush();
+            return Ok(());
+        }
+        // caps and tags stand after a Flush
+        self.held_video.retain(|packet| {
+            matches!(
+                packet,
+                PipelinePacket::CapsChanged(_) | PipelinePacket::Tags { .. }
+            )
+        });
+        self.video_segment = None;
+        self.arriving_video_segment = None;
+        self.live_anchor = None;
+        out.push(PipelinePacket::Flush).await.map(|_| ())
+    }
+
+    async fn receive(
+        &mut self,
+        input: usize,
+        packet: PipelinePacket,
+        now_ns: u64,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        self.joint_flush.push(input, packet);
+        while let Some(event) = self.joint_flush.pop() {
+            match event {
+                FanInEvent::AllInputsFlushed => {
+                    for input in 0..INPUTS {
+                        self.flush_input(input, out).await?;
+                    }
+                }
+                FanInEvent::InputFlushed(input) => self.flush_input(input, out).await?,
+                FanInEvent::Packet(input, packet) => {
+                    self.handle(input, packet, now_ns, out).await?
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl MultiInputElement for St2038Combiner {
@@ -229,11 +311,15 @@ impl MultiInputElement for St2038Combiner {
         Self: 'a;
 
     fn input_count(&self) -> usize {
-        2
+        INPUTS
     }
 
     fn tick_interval_ns(&self) -> Option<u64> {
         Some(self.frame_period_ns().unwrap_or(FALLBACK_FRAME_DURATION_NS))
+    }
+
+    fn may_read_input(&self, input: usize) -> bool {
+        self.joint_flush.may_read_input(input).unwrap_or(true)
     }
 
     fn output_follows_input(&self) -> Option<usize> {
@@ -336,7 +422,7 @@ impl MultiInputElement for St2038Combiner {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             let now_ns = g2g_core::metrics::monotonic_ns();
-            self.handle(input, packet, now_ns, out).await
+            self.receive(input, packet, now_ns, out).await
         })
     }
 }
@@ -359,6 +445,7 @@ mod tests {
     use crate::st2038::write_st2038;
     use crate::testutil::{data_pts_ns, frame_with_bytes, CollectSink};
     use alloc::vec;
+    use g2g_core::Segment;
 
     const FRAME_NS: u64 = 40_000_000;
     const ST2038_INPUT_CAPS: Caps = Caps::St2038 {
@@ -515,5 +602,36 @@ mod tests {
             vec![(VIDEO, PipelinePacket::Tick, wall_ns + FRAME_NS + latency_ns)],
         );
         assert_eq!(data_pts_ns(&out.packets), vec![0]);
+    }
+    #[test]
+    fn live_combiner_waits_as_long_after_a_loop() {
+        let wall_ns = 5_000_000_000;
+        let mut combiner = combiner(true);
+        let segment = |base| {
+            PipelinePacket::Segment(Segment {
+                base,
+                ..Segment::new()
+            })
+        };
+        let second_pass_ns = wall_ns + FRAME_NS;
+        feed(
+            &mut combiner,
+            vec![
+                (VIDEO, segment(0), wall_ns),
+                (ST2038, segment(0), wall_ns),
+                (VIDEO, video_at(0), wall_ns),
+                (VIDEO, segment(FRAME_NS), second_pass_ns),
+            ],
+        );
+        let out = feed(
+            &mut combiner,
+            vec![
+                (VIDEO, video_at(0), second_pass_ns),
+                (ST2038, segment(FRAME_NS), second_pass_ns),
+                (ST2038, st2038_at(0, &[packet_at_line(9)]), second_pass_ns),
+                (VIDEO, PipelinePacket::Tick, second_pass_ns + FRAME_NS),
+            ],
+        );
+        assert_eq!(attached(&out), vec![Some(vec![packet_at_line(9)])]);
     }
 }

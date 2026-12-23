@@ -22,7 +22,7 @@ use g2g_core::rtp::{RtpHeader, RTP_HEADER_LEN};
 use g2g_core::runtime::{parse_launch, run_simple_pipeline, LatencyProfile, SourceLoop};
 use g2g_core::{
     AsyncElement, Frame, FrameTiming, G2gError, OutputSink, PipelinePacket, PropValue,
-    PropertySpec, PushOutcome,
+    PropertySpec, PushOutcome, Segment,
 };
 
 use g2g_plugins::bytestream::{mpegts_caps, TS_DATAGRAM_PAYLOAD, TS_PACKET_SIZE};
@@ -901,4 +901,53 @@ async fn ristsink_feeds_gst_ristsrc_through_loss() {
     assert_eq!(received.len(), sent.len(), "every TS byte arrived");
     assert!(received == sent, "gst received the TS g2g sent");
     assert_recovered_through(&log, DROPPED_FROM_G2G);
+}
+
+#[tokio::test]
+async fn rtp_timestamps_go_on_over_a_loop() {
+    const FRAMES_PER_PASS: u64 = 3;
+    const FRAME_PERIOD_NS: u64 = 40_000_000;
+    const TICKS_PER_FRAME: u32 = 3_600;
+
+    let (media, _rtcp) = bound_even_port_pair();
+    media
+        .set_read_timeout(Some(LOOPBACK_DEADLINE))
+        .expect("a read timeout");
+    let mut sink = ristsink_to(media.local_addr().expect("bound address").port());
+    sink.configure_pipeline(&mpegts_caps()).expect("configure");
+    let mut discard = DiscardOut;
+    for pass in 0..2 {
+        let segment = Segment {
+            base: pass * FRAMES_PER_PASS * FRAME_PERIOD_NS,
+            ..Segment::new()
+        };
+        sink.process(PipelinePacket::Segment(segment), &mut discard)
+            .await
+            .expect("a new segment");
+        for index in 0..FRAMES_PER_PASS {
+            let timing = FrameTiming {
+                pts_ns: index * FRAME_PERIOD_NS,
+                ..FrameTiming::default()
+            };
+            let frame = Frame::from_system_bytes(synthetic_ts(1), timing, index);
+            sink.process(PipelinePacket::DataFrame(frame), &mut discard)
+                .await
+                .expect("a frame is sent");
+        }
+    }
+    let timestamps: Vec<u32> = (0..2 * FRAMES_PER_PASS)
+        .map(|_| {
+            let mut packet = [0u8; 2048];
+            let length = media.recv(&mut packet).expect("an RTP packet");
+            RtpHeader::parse(&packet[..length])
+                .expect("an RTP header")
+                .header
+                .timestamp
+        })
+        .collect();
+    let steps: Vec<u32> = timestamps
+        .windows(2)
+        .map(|pair| pair[1].wrapping_sub(pair[0]))
+        .collect();
+    assert_eq!(steps, [TICKS_PER_FRAME; 5]);
 }

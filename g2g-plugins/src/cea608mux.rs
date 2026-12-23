@@ -23,7 +23,7 @@ use crate::access_unit::lowers_start;
 use crate::cea::{parse_cea608_raw, write_s334_1a, CcTriple, CC_NULL};
 use crate::livemux::{wall_clock_ns, LIVE_MUX_LATENCY_PROPERTY};
 use crate::mux::push_muxed_bytes;
-use crate::windowedmux::{LiveAnchor, MuxInput, QueuedPayload};
+use crate::windowedmux::{LiveAnchor, MuxInput};
 
 const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
 
@@ -144,13 +144,13 @@ impl Cea608Mux {
             .filter(|_| self.live)
             .zip(now_ns)
             .is_some_and(|(anchor, now_ns)| {
-                anchor.deadline_passed(frame.end_ns, self.latency_ns, now_ns)
+                anchor.deadline_passed(frame.end_ns.into(), None, self.latency_ns, now_ns)
             });
         deadline_passed
             || self
                 .inputs
                 .iter()
-                .all(|input| input.has_nothing_more_before(frame.end_ns))
+                .all(|input| input.has_nothing_more_before(frame.end_ns.into(), None))
     }
 
     fn take_pairs_before(&mut self, end_ns: u64) {
@@ -229,13 +229,13 @@ impl Cea608Mux {
             self.first_pts_ns = Some(self.first_pts_ns.map_or(pts_ns, |first| first.min(pts_ns)));
         }
         if let Some(wall_ns) = now_ns {
-            self.live_anchor
-                .get_or_insert(LiveAnchor { pts_ns, wall_ns });
+            self.live_anchor.get_or_insert(LiveAnchor {
+                pts_ns,
+                segment: None,
+                wall_ns,
+            });
         }
-        self.inputs[input].queue.push_back(QueuedPayload {
-            timing,
-            payload: pairs,
-        });
+        self.inputs[input].push(timing, pairs);
     }
 }
 

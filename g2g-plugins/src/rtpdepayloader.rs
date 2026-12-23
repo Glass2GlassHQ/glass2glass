@@ -126,15 +126,26 @@ impl RtpDepayloaderElement {
         }
     }
 
-    fn encoding_of(&self, caps: &Caps) -> Result<RtpEncoding, G2gError> {
+    // `None` for the caps of a payloader that states the parameters only once it has a frame, as `rtpmp4gpay` does
+    fn encoding_of(&self, caps: &Caps) -> Result<Option<RtpEncoding>, G2gError> {
         let Caps::Rtp {
             clock_rate, fmtp, ..
         } = caps.intersect(&rtp_caps(self.format))?
         else {
             return Err(G2gError::CapsMismatch);
         };
-        RtpEncoding::from_rtp_caps(self.format, clock_rate, fmtp.as_deref())
-            .ok_or(G2gError::CapsMismatch)
+        let encoding = RtpEncoding::from_rtp_caps(self.format, clock_rate, fmtp.as_deref());
+        let names_its_format = matches!(
+            caps,
+            Caps::Rtp {
+                format: Some(_),
+                ..
+            }
+        );
+        if encoding.is_none() && !(names_its_format && fmtp.is_none()) {
+            return Err(G2gError::CapsMismatch);
+        }
+        Ok(encoding)
     }
 
     fn access_unit_frame(&mut self, unit: AccessUnit, arrival_ns: u64) -> Option<Frame> {
@@ -167,7 +178,14 @@ impl RtpDepayloaderElement {
         let Some(header) = RtpHeader::parse(packet).map(|parsed| parsed.header) else {
             return Ok(());
         };
-        let encoding = self.encoding.as_ref().ok_or(G2gError::NotConfigured)?;
+        let encoding = self.encoding.as_ref().ok_or_else(|| {
+            g2g_core::g2g_error!(
+                self,
+                "the RTP caps have no fmtp, which {} needs ahead of its first packet",
+                self.format.encoding_name()
+            );
+            G2gError::NotConfigured
+        })?;
         let order = self
             .stream
             .as_ref()
@@ -215,6 +233,12 @@ impl RtpDepayloaderElement {
     }
 }
 
+impl g2g_core::log::LogSource for RtpDepayloaderElement {
+    fn log_category(&self) -> &'static str {
+        short_type_name::<Self>()
+    }
+}
+
 impl AsyncElement for RtpDepayloaderElement {
     type ProcessFuture<'a>
         = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
@@ -235,7 +259,10 @@ impl AsyncElement for RtpDepayloaderElement {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        Ok(self.encoding_of(upstream_caps)?.output_caps())
+        match self.encoding_of(upstream_caps)? {
+            Some(encoding) => Ok(encoding.output_caps()),
+            None => template_output_caps(self.format).ok_or(G2gError::CapsMismatch),
+        }
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
@@ -248,7 +275,9 @@ impl AsyncElement for RtpDepayloaderElement {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let encoding = self.encoding_of(absolute_caps)?;
+        let Some(encoding) = self.encoding_of(absolute_caps)? else {
+            return Ok(ConfigureOutcome::Accepted);
+        };
         // a mid-stream caps change keeps the access unit being reassembled
         if self.encoding.as_ref() != Some(&encoding) {
             self.depayloader = Some(RtpDepayloader::new(&encoding));

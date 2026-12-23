@@ -50,6 +50,7 @@ use g2g_core::{
 
 use crate::clock::PtsWallClock;
 use crate::filesink::io_err;
+use crate::firstsegment::FirstSegmentTimeline;
 use crate::rtcp;
 use crate::rtpklv::{pts_ns_at_rtp_tick, RtpKlvPacketizer};
 use crate::rtppay::RtpH264Packetizer;
@@ -123,6 +124,7 @@ struct ServedTrack {
     rtp_socket: Option<tokio::net::UdpSocket>,
     rtcp_socket: Option<tokio::net::UdpSocket>,
     ended: bool,
+    timeline: FirstSegmentTimeline,
     reverse: ReverseChannel,
 }
 
@@ -805,7 +807,22 @@ impl RtspServerSink {
         packet: PipelinePacket,
     ) -> Result<(), G2gError> {
         match packet {
-            PipelinePacket::DataFrame(frame) => self.send_frame(input, frame).await,
+            PipelinePacket::DataFrame(mut frame) => {
+                if let Some(track) = self.tracks.get_mut(input) {
+                    track.timeline.move_to_first_segment(&mut frame.timing);
+                }
+                self.send_frame(input, frame).await
+            }
+            PipelinePacket::Segment(segment) => {
+                if let Some(track) = self.tracks.get_mut(input) {
+                    track.timeline.note_segment(segment);
+                }
+                Ok(())
+            }
+            PipelinePacket::Flush => {
+                self.newest_pts_ns = None;
+                Ok(())
+            }
             PipelinePacket::Eos => {
                 self.end_track(input).await;
                 Ok(())

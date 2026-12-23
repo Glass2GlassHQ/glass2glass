@@ -357,7 +357,9 @@ through `MultiOutputSink::poll_port_ready`, which polls the link without sending
 output ports the two share by their `dispatch-log` name, as `intersink` and
 `intersrc` share a `producer-name`. The merge waits only for the branch holding
 the next frame, so a branch the split has not used does not hold the others back,
-which a merge by PTS cannot avoid. `roundrobin` sends each frame to the next
+which a merge by PTS cannot avoid. A `Segment` and a `Gap` reach it on every branch,
+and the first copy goes out in its place among the frames. After a `Flush` it drops
+what the branches still send from before it. `roundrobin` sends each frame to the next
 output in turn and waits when that output is full, as gst's does. GStreamer has
 `funnel`, which merges in arrival order, but no merge that restores the split
 order. Every branch must emit one frame for each frame it receives:

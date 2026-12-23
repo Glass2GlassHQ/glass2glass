@@ -357,7 +357,13 @@ impl AsyncElement for CcExtract {
                     if !same_timeline {
                         let shown = self.order.as_mut().map(PresentationOrder::finish_timeline);
                         self.decode(shown.unwrap_or_default());
-                        self.decoder.end_shown_caption(self.last_pts);
+                        // a rate change goes on from the last picture, a loop goes back
+                        let goes_back = segment.start <= self.last_pts;
+                        if goes_back {
+                            self.decoder.erase_shown_caption(self.last_pts);
+                        } else {
+                            self.decoder.end_shown_caption(self.last_pts);
+                        }
                         push_decoded(
                             out,
                             &mut self.decoder,
@@ -365,7 +371,11 @@ impl AsyncElement for CcExtract {
                             &mut self.sequence,
                         )
                         .await?;
-                        self.decoder.restart_timeline();
+                        if goes_back {
+                            self.decoder.reset();
+                        } else {
+                            self.decoder.restart_timeline();
+                        }
                         self.last_pts = 0;
                     }
                     self.last_segment = Some(segment);

@@ -1274,3 +1274,62 @@ fn launch_line_properties_reach_the_element() {
         "transports keep the order written"
     );
 }
+
+#[tokio::test]
+async fn rtp_timestamps_go_on_over_a_loop() {
+    let (listener, location) = recorder_listener().await;
+    let pads = [
+        video_pad(),
+        PadFrames {
+            caps: audio_caps(AudioFormat::Opus),
+            frames: opus_frames()
+                .into_iter()
+                .enumerate()
+                .map(|(i, f)| (f, pts_at(i, OPUS_FRAME_SAMPLES)))
+                .collect(),
+        },
+    ];
+    let mut sink = RtspClientSink::new(pads.len(), location);
+    let pass_ns = ACCESS_UNITS as u64 * FRAME_PERIOD_NS;
+    let publish = async {
+        publish_frames(&mut sink, &pads, Duration::ZERO).await?;
+        let second_pass = g2g_core::Segment {
+            base: pass_ns,
+            ..g2g_core::Segment::new()
+        };
+        let mut discard = Capture::default();
+        for input in 0..pads.len() {
+            sink.process(input, PipelinePacket::Segment(second_pass), &mut discard)
+                .await?;
+        }
+        publish_frames(&mut sink, &pads, Duration::ZERO).await?;
+        end_streams(&mut sink, pads.len()).await
+    };
+    let record = record_one_publisher(&listener, None, recorder_responder(), RecorderDrop::Never);
+    let (recorded, published) = tokio::join!(
+        async {
+            tokio::time::timeout(SERVER_DEADLINE, record)
+                .await
+                .expect("recorder finishes")
+        },
+        publish
+    );
+    published.expect("publish and teardown");
+    for (pad, clock_hz) in [(0, 90_000), (1, AUDIO_RATE_HZ)] {
+        let mut timestamps: Vec<u32> = recorded.channels[&interleaved_rtp_channel(pad)]
+            .iter()
+            .map(|packet| rtp_timestamp(packet))
+            .collect();
+        timestamps.dedup();
+        assert_eq!(timestamps.len(), 2 * ACCESS_UNITS, "pad {pad}");
+        let (first, second) = timestamps.split_at(ACCESS_UNITS);
+        let pass_ticks = (pass_ns * u64::from(clock_hz) + NS_PER_SECOND / 2) / NS_PER_SECOND;
+        for (first, second) in first.iter().zip(second) {
+            let ticks_later = second.wrapping_sub(*first);
+            assert!(
+                u64::from(ticks_later).abs_diff(pass_ticks) <= 1,
+                "pad {pad}: the second pass is {ticks_later} ticks later, expected {pass_ticks}"
+            );
+        }
+    }
+}

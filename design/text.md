@@ -514,7 +514,9 @@ typed container, so the element is gated on it.
 decoded picture, so `h264parse ! avdec_h264 ! videoconvert ! cea708overlay` needs
 no caption branch. A stream that comes beside the video joins it through
 `cccombiner` first. The element shows a caption as soon as its bytes are in, where
-`ccextract` sends a cue once the caption has ended.
+`ccextract` sends a cue once the caption has ended. A `Segment` that goes back in time,
+as at a loop, ends the caption on screen and starts the decoder over. One that goes
+forward, as at a rate change, leaves the caption up and splits its cue.
 
 `service` picks the CEA-708 service and `cea608-channel` the CEA-608 channel drawn
 until that service shows text, each `-1` for the first one that does and `0` for

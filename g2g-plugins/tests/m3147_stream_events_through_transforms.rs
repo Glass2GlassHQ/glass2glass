@@ -222,12 +222,6 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(KeepsHistory),
     ),
     known(
-        "ccextract",
-        Scenario::SegmentBack,
-        Only(&["h264-captions", "h265-captions"]),
-        Deliberate(KeepsHistory),
-    ),
-    known(
         "chopmydata",
         Scenario::RepeatedCaps,
         Every,
