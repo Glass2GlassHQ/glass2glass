@@ -416,7 +416,10 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             return Ok(());
         }
         // H.265 CRA pictures continue the picture order count, which a jump back breaks
-        if self.held_pictures.has_been_fed_past(frame.timing.pts_ns) && is_keyframe() {
+        if self
+            .input_stamps
+            .jumps_back(frame.timing.pts_ns, is_keyframe)
+        {
             self.unshown_unit = None;
             let held = self.reorder.flush();
             self.emit(held, out).await?;

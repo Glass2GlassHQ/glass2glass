@@ -1569,7 +1569,13 @@ exceeds the stream's own declared reorder depth: H.264 VUI
 `sps_max_num_reorder_pics`, with the DPB slot count as the fallback bound when
 the stream declares none. An I/P stream emits without hold and a long GOP does
 not buffer unbounded. `Eos` and a reconfig boundary drain it in display order,
-and a `Flush` (seek) discards it, for H.264 and H.265. AV1 stays in coding order
+and a `Flush` (seek) discards it, for H.264 and H.265. A jump back in time to a
+keyframe or an H.264 recovery point SEI also drains it, since a CRA picture or a
+recovery point continues the picture order count (`m3223_vulkan_backward_jump`). It
+also resets the decoder at a keyframe and at a recovery point with
+`recovery_frame_cnt` 0, so the leading pictures of a CRA are dropped. With a higher
+count, as intra refresh has, the references stay: on RADV the pictures never get
+clean again when they reference empty slots. AV1 stays in coding order
 there, its display order coming from `show_existing_frame` / `order_hint`,
 handled whole-stream by `decode_all`. Verified bit-exact against the software
 decoder's display-order output for H.264 and closed-GOP H.265 B-frame clips on

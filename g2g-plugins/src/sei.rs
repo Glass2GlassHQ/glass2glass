@@ -33,6 +33,7 @@ pub const PAYLOAD_PIC_TIMING: usize = 1;
 pub const PAYLOAD_USER_DATA_REGISTERED: usize = 4;
 // ITU-T T.35 country code for the US and the ATSC provider code.
 pub(crate) const ATSC_T35_HEADER: [u8; 3] = [0xB5, 0x00, 0x31];
+pub const PAYLOAD_RECOVERY_POINT: usize = 6;
 // `user_data_unregistered`: a 16-byte UUID, then the payload
 pub const PAYLOAD_USER_DATA_UNREGISTERED: usize = 5;
 /// `time_code`, the H.265 SMPTE 12M clock timestamps.

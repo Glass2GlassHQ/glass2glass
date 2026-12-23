@@ -11536,6 +11536,21 @@ fn coded_extent_caps(input: &Caps) -> Caps {
     }
 }
 
+fn frames_to_recover(codec: VideoCodec, au: &[u8]) -> Option<u32> {
+    if crate::annexb::au_is_keyframe(codec, au) {
+        return Some(0);
+    }
+    let mut recovery_frame_cnt = None;
+    if codec == VideoCodec::H264 {
+        crate::sei::for_each_message(au, codec, |payload_type, payload| {
+            if payload_type == crate::sei::PAYLOAD_RECOVERY_POINT {
+                recovery_frame_cnt = crate::annexb::BitReader::new(payload).read_ue();
+            }
+        });
+    }
+    recovery_frame_cnt
+}
+
 impl VulkanVideoDec {
     fn input_caps_set() -> CapsSet {
         CapsSet::from_alternatives(
@@ -12124,6 +12139,28 @@ impl VulkanVideoDec {
         Ok(())
     }
 
+    async fn emit_held(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        // The GPU-texture path is synchronous per AU; only its
+        // display-order buffer can still hold textures.
+        if self.emit_wgpu {
+            let held = self.reorder_tex.flush();
+            self.reorder_tex.reset();
+            return self.emit_textures(held, out).await;
+        }
+        // `decode_flush` on an idle ring (the per-AU AV1 display path)
+        // returns nothing.
+        let tail = match self.decoder.as_mut() {
+            Some(dec) => dec.decode_flush().map_err(decode_refused)?,
+            None => alloc::vec::Vec::new(),
+        };
+        if self.reorder_enabled {
+            self.emit_reordered(tail, out).await?;
+            self.drain_reorder(out).await
+        } else {
+            self.emit_nv12_frames(tail, out).await
+        }
+    }
+
     /// Push GPU-texture frames downstream, each with its own AU's timing and a
     /// `CapsChanged` whenever the geometry changes (so a reconfig boundary's
     /// old-geometry stragglers emit against their own caps).
@@ -12565,6 +12602,22 @@ impl AsyncElement for VulkanVideoDec {
                     {
                         return Ok(());
                     }
+                    // H.265 CRA pictures and H.264 recovery points continue the picture order count
+                    if self.reorder_enabled
+                        && self.input_stamps.jumps_back(src_timing.pts_ns, || {
+                            frames_to_recover(codec, au).is_some()
+                        })
+                    {
+                        self.emit_held(out).await?;
+                        // radv: intra refresh does not repair pictures that reference empty slots
+                        if frames_to_recover(codec, au) == Some(0) {
+                            self.first_field_unit = None;
+                            self.decoder
+                                .as_mut()
+                                .ok_or(G2gError::NotConfigured)?
+                                .reset();
+                        }
+                    }
                     match self.ensure_decoder(au) {
                         Ok(true) => {}
                         // No SPS/PPS yet (a leading non-keyframe AU); skip it.
@@ -12744,29 +12797,7 @@ impl AsyncElement for VulkanVideoDec {
                     _ => Err(G2gError::CapsMismatch),
                 },
                 PipelinePacket::Eos => {
-                    // The GPU-texture path is synchronous per AU; only its
-                    // display-order buffer can still hold textures.
-                    if self.emit_wgpu {
-                        let held = self.reorder_tex.flush();
-                        self.reorder_tex.reset();
-                        self.emit_textures(held, out).await?;
-                        self.input_stamps.send_all_segments(out).await?;
-                        out.push(PipelinePacket::Eos).await?;
-                        return Ok(());
-                    }
-                    // Emit the pipelined tail (frames held back by `decode_push`)
-                    // before forwarding end-of-stream; `decode_flush` on an idle
-                    // ring (the per-AU AV1 display path) returns nothing.
-                    let tail = match self.decoder.as_mut() {
-                        Some(dec) => dec.decode_flush().map_err(decode_refused)?,
-                        None => alloc::vec::Vec::new(),
-                    };
-                    if self.reorder_enabled {
-                        self.emit_reordered(tail, out).await?;
-                        self.drain_reorder(out).await?;
-                    } else {
-                        self.emit_nv12_frames(tail, out).await?;
-                    }
+                    self.emit_held(out).await?;
                     self.input_stamps.send_all_segments(out).await?;
                     out.push(PipelinePacket::Eos).await?;
                     Ok(())

@@ -5,7 +5,7 @@
 use alloc::collections::VecDeque;
 
 use g2g_core::meta::FrameMetaSet;
-use g2g_core::{G2gError, OutputSink, PipelinePacket, PushOutcome, Segment};
+use g2g_core::{FrameTiming, G2gError, OutputSink, PipelinePacket, PushOutcome, Segment};
 
 use crate::inputstamp::InputStamp;
 use crate::ptsmap::PendingByPts;
@@ -68,6 +68,7 @@ struct TakenInput {
 pub(crate) struct DecoderInputs {
     by_pts: PendingByPts<DecoderInput>,
     last_taken: Option<TakenInput>,
+    latest_pts_ns: Option<u64>,
     newest: NumberedSegment,
     sent: NumberedSegment,
     unsent: VecDeque<UnsentEvent>,
@@ -81,6 +82,30 @@ impl DecoderInputs {
             arrived_under: self.newest,
         };
         self.by_pts.insert(pts_ns, input);
+        if pts_ns != FrameTiming::PTS_NONE {
+            self.latest_pts_ns = self.latest_pts_ns.max(Some(pts_ns));
+        }
+    }
+
+    #[cfg(any(
+        all(
+            any(target_os = "linux", target_os = "windows"),
+            feature = "vulkan-video"
+        ),
+        all(target_os = "windows", feature = "d3d12-decode"),
+        all(target_os = "linux", feature = "v4l2")
+    ))]
+    pub(crate) fn jumps_back(
+        &mut self,
+        pts_ns: u64,
+        is_random_access: impl FnOnce() -> bool,
+    ) -> bool {
+        let is_earlier = self.latest_pts_ns.is_some_and(|latest| pts_ns < latest);
+        let jumps_back = is_earlier && is_random_access();
+        if jumps_back {
+            self.latest_pts_ns = None;
+        }
+        jumps_back
     }
 
     pub(crate) fn take(&mut self, pts_ns: u64) -> DecoderInput {
@@ -192,6 +217,7 @@ impl DecoderInputs {
     ) -> Result<PushOutcome, G2gError> {
         self.by_pts = PendingByPts::default();
         self.last_taken = None;
+        self.latest_pts_ns = None;
         self.send_all_segments(out).await?;
         out.push(PipelinePacket::Flush).await
     }

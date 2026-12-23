@@ -168,9 +168,10 @@ libraries installed.
 ## Receive / decode
 
 - **`VulkanVideoDec` residuals.** Run the `vulkanvideo` GPU tests on Intel ANV.
-- Keep the order in `vulkanvideodec` when an H.265 stream jumps back to a CRA picture
-  without a flush: the pictures from before and after the jump leave mixed.
 - **Windows GPU decode on D3D12:**
+  - Keep the order in `d3d12h264dec` when a stream jumps back to a recovery point
+    without a flush: a picture from after the jump leaves before the last one from
+    before it. `v4l2slh264dec` shares the code.
   - Run `d3d12h265dec` and `d3d12av1dec` on an AMD and an Intel GPU, superres and
     film grain included.
   - Run the JVT conformance streams through `d3d12h264dec` with a calliope
