@@ -16,6 +16,8 @@ use crate::element::{BoxFuture, OutputSink, PushOutcome};
 use crate::error::G2gError;
 use crate::fanout::{MultiOutputSink, MultiOutputSource};
 use crate::frame::PipelinePacket;
+use crate::g2g_warn;
+use crate::log::{short_type_name, Target};
 use crate::query::LatencyReport;
 use crate::runtime::join::join_until_error;
 use crate::runtime::DynSourceLoop;
@@ -131,11 +133,78 @@ impl OutputSink for PortSink<'_, '_> {
         let mut out = self.out.borrow_mut();
         // `MultiOutputSink` tracks one push at a time, so a push starts once its port has room for it
         if !self.push_begun {
+            // a source that starts over leaves the timeline of the others, so the session restarts instead
+            if matches!(packet, Some(PipelinePacket::Flush)) {
+                g2g_warn!(
+                    Target::category(short_type_name::<JoinedSources>()),
+                    "source {} starts over, ending the session it shares",
+                    self.port
+                );
+                return Poll::Ready(Err(G2gError::Shutdown));
+            }
             ready!(out.poll_port_ready(cx, self.port))?;
             self.eos_sent |= matches!(packet, Some(PipelinePacket::Eos));
             out.begin_push_to(self.port);
             self.push_begun = true;
         }
         out.poll_push_to(cx, self.port, packet)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::caps::ByteStreamEncoding;
+    use crate::element::ConfigureOutcome;
+    use crate::fanout::MultiSenderSink;
+    use crate::runtime::{link, SenderSink, SourceLoop};
+    use core::future::{pending, ready, Ready};
+
+    struct Source {
+        starts_over: bool,
+    }
+
+    impl SourceLoop for Source {
+        type RunFuture<'a> = BoxFuture<'a, Result<u64, G2gError>>;
+        type CapsFuture<'a> = Ready<Result<Caps, G2gError>>;
+
+        fn intercept_caps(&mut self) -> Self::CapsFuture<'_> {
+            ready(Ok(Caps::ByteStream {
+                encoding: ByteStreamEncoding::IsoBmff,
+            }))
+        }
+
+        fn configure_pipeline(&mut self, _caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+            Ok(ConfigureOutcome::Accepted)
+        }
+
+        fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
+            Box::pin(async move {
+                if self.starts_over {
+                    out.push(PipelinePacket::Flush).await?;
+                }
+                pending().await
+            })
+        }
+    }
+
+    #[test]
+    fn a_source_that_starts_over_ends_the_session() {
+        let sources = [false, true]
+            .map(|starts_over| -> Box<dyn DynSourceLoop> { Box::new(Source { starts_over }) });
+        let mut session = JoinedSources::new(Vec::from(sources));
+        let (senders, receivers): (Vec<_>, Vec<_>) = (0..2)
+            .map(|_| {
+                let (sender, receiver) = link(1);
+                (SenderSink::new(sender), receiver)
+            })
+            .unzip();
+        let mut ports = MultiSenderSink::new(senders);
+        let mut context = Context::from_waker(core::task::Waker::noop());
+        let run = core::pin::pin!(session.run(&mut ports)).poll(&mut context);
+        assert!(matches!(run, Poll::Ready(Err(_))));
+        assert!(receivers
+            .iter()
+            .all(|receiver| receiver.try_recv().is_none()));
     }
 }

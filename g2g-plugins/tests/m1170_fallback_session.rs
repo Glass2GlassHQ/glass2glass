@@ -19,6 +19,9 @@
 //! for the last check).
 #![cfg(feature = "std")]
 
+#[path = "common/collect_sink.rs"]
+mod collect_sink;
+
 use core::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -29,11 +32,14 @@ use g2g_core::frame::{Frame, FrameTiming};
 use g2g_core::memory::SystemSlice;
 use g2g_core::runtime::{FanoutRebuild, RestartPolicy, UriError};
 use g2g_core::{
-    AudioFormat, Caps, ChannelLayout, Colorimetry, Dim, G2gError, MemoryDomain, PipelinePacket,
-    PushOutcome, Rate, VideoCodec,
+    AsyncElement, AudioFormat, ByteStreamEncoding, Caps, ChannelLayout, Colorimetry, Dim, G2gError,
+    MemoryDomain, PipelinePacket, PushOutcome, Rate, VideoCodec,
 };
 use g2g_plugins::fallbacksrc::{RestartFanoutSrc, RETRY_DELAY};
+use g2g_plugins::tsdemux::TsDemux;
 use tokio::time::Instant;
+
+use collect_sink::CollectSink;
 
 type DynSession = Box<dyn g2g_core::fanout::DynMultiOutputSource>;
 
@@ -408,6 +414,77 @@ async fn a_spent_retry_budget_ends_every_port() {
             "one terminal EOS on port {port}: {:?}",
             sink.ports[port]
         );
+    }
+}
+
+// a session of byte streams, as separate audio is, whose rebuilds can fail before their first byte
+#[derive(Debug)]
+struct ByteStreamSession {
+    fails: bool,
+}
+
+impl MultiOutputSource for ByteStreamSession {
+    type RunFuture<'a>
+        = Pin<Box<dyn core::future::Future<Output = Result<u64, G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn output_count(&self) -> usize {
+        PORTS
+    }
+
+    fn output_caps(&self, _output: usize) -> Result<Caps, G2gError> {
+        Ok(Caps::ByteStream {
+            encoding: ByteStreamEncoding::MpegTs,
+        })
+    }
+
+    fn run<'a>(&'a mut self, out: &'a mut dyn MultiOutputSink) -> Self::RunFuture<'a> {
+        Box::pin(async move {
+            if self.fails {
+                return Err(G2gError::Shutdown);
+            }
+            for port in 0..PORTS {
+                out.push_to(port, frame(0, 0)).await?;
+            }
+            Ok(PORTS as u64)
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_life_without_a_byte_still_restarts_the_streams_of_every_demuxer() {
+    let (rebuild, rebuilds) =
+        counting_rebuild(|| -> DynSession { Box::new(ByteStreamSession { fails: true }) });
+    let retry_budget = RETRY_DELAY * 2 + RETRY_DELAY / 2;
+    let mut wrapper = RestartFanoutSrc::new(
+        Box::new(ByteStreamSession { fails: false }),
+        rebuild,
+        policy(true, NO_STALL_CHECK, retry_budget.as_nanos() as u64),
+        None,
+    );
+    let mut sink = MultiCollect::new();
+    MultiOutputSource::run(&mut wrapper, &mut sink)
+        .await
+        .unwrap();
+
+    let restarts = rebuilds.load(Ordering::SeqCst);
+    assert_eq!(restarts, 2);
+    for packets in sink.ports {
+        let mut demuxer = TsDemux::new();
+        let caps = Caps::ByteStream {
+            encoding: ByteStreamEncoding::MpegTs,
+        };
+        demuxer.configure_pipeline(&caps).unwrap();
+        let mut demuxed = CollectSink::default();
+        for packet in packets {
+            demuxer.process(packet, &mut demuxed).await.unwrap();
+        }
+        let flushes = demuxed
+            .packets
+            .iter()
+            .filter(|packet| matches!(packet, PipelinePacket::Flush));
+        assert_eq!(flushes.count(), restarts);
     }
 }
 

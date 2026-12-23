@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -37,6 +38,9 @@ pub(crate) struct FirstFrame {
     pub(crate) running_ns: u64,
     pub(crate) pts_ns: u64,
 }
+
+// how long the video sink takes over each frame, none unless a test sets it
+pub(crate) static VIDEO_FRAME_MS: AtomicU64 = AtomicU64::new(0);
 
 static PRESENTED: Mutex<BTreeMap<&str, Vec<FirstFrame>>> = Mutex::new(BTreeMap::new());
 
@@ -71,9 +75,13 @@ impl AsyncElement for FirstFrameClock {
         packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
+        let mut pace = Duration::ZERO;
         match packet {
             PipelinePacket::Segment(segment) => self.segment = segment,
             PipelinePacket::DataFrame(frame) => {
+                if self.kind == StreamType::Video.name() {
+                    pace = Duration::from_millis(VIDEO_FRAME_MS.load(Ordering::Relaxed));
+                }
                 let pts_ns = frame.timing.pts_ns;
                 if let Some(running_ns) = self.segment.to_running_time(pts_ns) {
                     let mut presented = PRESENTED.lock().unwrap();
@@ -85,7 +93,12 @@ impl AsyncElement for FirstFrameClock {
             }
             _ => {}
         }
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if !pace.is_zero() {
+                tokio::time::sleep(pace).await;
+            }
+            Ok(())
+        })
     }
 }
 

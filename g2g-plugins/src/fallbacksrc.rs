@@ -55,7 +55,7 @@ use g2g_core::runtime::{
 };
 use g2g_core::{
     g2g_info, g2g_warn, BusHandle, BusMessage, Caps, ConfigureOutcome, G2gError, OutputSink,
-    PipelinePacket, PushOutcome, SourceRestartReason, SourceRestartStatus,
+    PipelinePacket, PushOutcome, Segment, SourceRestartReason, SourceRestartStatus,
 };
 
 use crate::gaplesssrc::{shift_packet, ShiftSink, Shifted, INNER_TIMELINE_START};
@@ -741,6 +741,9 @@ impl MultiOutputSource for RestartFanoutSrc {
                         if state.total > 0 {
                             for port in self.byte_stream_ports() {
                                 out.push_to(port, PipelinePacket::Flush).await?;
+                                // tsdemux passes a restart's flush on only ahead of a segment
+                                out.push_to(port, PipelinePacket::Segment(Segment::new()))
+                                    .await?;
                             }
                         }
                         self.report(SourceRestartStatus::Running, state.retries, None);

@@ -4,11 +4,13 @@
 
 extern crate std;
 
-use core::future::Future;
+use core::future::{poll_fn, Future};
 use core::pin::Pin;
+use core::task::{Poll, Waker};
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use std::sync::Mutex;
 
 use crate::caps::Caps;
@@ -21,10 +23,32 @@ use crate::segment::{shifted_ns, Segment};
 // how far the streams of one source have played, over every life of it
 #[derive(Debug, Default)]
 struct SharedTimeline {
-    lives: u64,
-    // the running time the current life starts at
+    // by port
+    restarts_reached: Vec<u64>,
+    // the last restart every port has reached
+    restarts: u64,
+    // the running time the life after that restart starts at
     life_start_ns: u64,
     end_ns: u64,
+    waiting_ports: Vec<Waker>,
+}
+
+impl SharedTimeline {
+    fn reach_restart(&mut self, port: usize) {
+        // `end_ns` is final once every port has passed the last frame of its life on
+        self.restarts_reached[port] += 1;
+        if self
+            .restarts_reached
+            .iter()
+            .all(|restarts| *restarts > self.restarts)
+        {
+            self.restarts += 1;
+            self.life_start_ns = self.end_ns;
+            for waker in self.waiting_ports.drain(..) {
+                waker.wake();
+            }
+        }
+    }
 }
 
 // Behind a demuxer whose byte source restarts: a `Flush` out of the demuxer starts a new life, which plays on
@@ -33,7 +57,10 @@ struct SharedTimeline {
 pub(crate) struct RestartedTimeline {
     // the ports of one source share it, so they stay in time with each other
     shared: Arc<Mutex<SharedTimeline>>,
-    lives: u64,
+    port: usize,
+    restarts: u64,
+    // set from a restart to the first timestamp after it
+    awaits_life_start: bool,
     life_start_ns: u64,
     // as the demuxer sent it
     segment: Segment,
@@ -46,12 +73,17 @@ pub(crate) struct RestartedTimeline {
 }
 
 impl RestartedTimeline {
-    // one for each port of a source
+    // one for each port of a source, whose demuxers flush either every port at a restart or none
     pub(crate) fn for_ports(ports: usize) -> impl Iterator<Item = Self> {
-        let shared = Arc::new(Mutex::new(SharedTimeline::default()));
-        (0..ports).map(move |_| Self {
+        let shared = Arc::new(Mutex::new(SharedTimeline {
+            restarts_reached: alloc::vec![0; ports],
+            ..SharedTimeline::default()
+        }));
+        (0..ports).map(move |port| Self {
             shared: shared.clone(),
-            lives: 0,
+            port,
+            restarts: 0,
+            awaits_life_start: false,
             life_start_ns: 0,
             segment: Segment::new(),
             sent_segment: Segment::new(),
@@ -61,16 +93,33 @@ impl RestartedTimeline {
         })
     }
 
-    fn start_life(&mut self) {
-        let mut shared = self.shared.lock().unwrap();
-        if self.lives == shared.lives {
-            shared.lives += 1;
-            shared.life_start_ns = shared.end_ns;
-        }
-        self.lives = shared.lives;
-        self.life_start_ns = shared.life_start_ns;
-        drop(shared);
+    fn restart(&mut self) {
+        self.restarts += 1;
+        self.awaits_life_start = true;
         self.last_dts_ns = None;
+        self.shared.lock().unwrap().reach_restart(self.port);
+    }
+
+    async fn join_life(&mut self) {
+        if !self.awaits_life_start {
+            return;
+        }
+        let Self {
+            shared, restarts, ..
+        } = self;
+        self.life_start_ns = poll_fn(|context| {
+            let mut shared = shared.lock().unwrap();
+            if shared.restarts < *restarts {
+                let waiting = &mut shared.waiting_ports;
+                if !waiting.iter().any(|waker| waker.will_wake(context.waker())) {
+                    waiting.push(context.waker().clone());
+                }
+                return Poll::Pending;
+            }
+            Poll::Ready(shared.life_start_ns)
+        })
+        .await;
+        self.awaits_life_start = false;
         self.place_segment();
     }
 
@@ -158,20 +207,23 @@ impl AsyncElement for RestartedTimeline {
         Box::pin(async move {
             let packet = match packet {
                 PipelinePacket::Flush => {
-                    self.start_life();
+                    self.restart();
                     return Ok(());
                 }
                 PipelinePacket::Eos => return Ok(()),
                 PipelinePacket::Segment(segment) => {
                     self.segment = segment;
-                    if self.lives > 0 {
-                        self.place_segment();
+                    if self.restarts > 0 {
+                        if !self.awaits_life_start {
+                            self.place_segment();
+                        }
                         return Ok(());
                     }
                     self.sent_segment = segment;
                     PipelinePacket::Segment(segment)
                 }
                 PipelinePacket::DataFrame(mut frame) => {
+                    self.join_life().await;
                     if let Some(pts_ns) = frame.timing.pts() {
                         if self.needs_segment(pts_ns) {
                             self.sent_segment = self.shifted_segment();
@@ -190,14 +242,107 @@ impl AsyncElement for RestartedTimeline {
                 PipelinePacket::Gap {
                     pts_ns,
                     duration_ns,
-                } => PipelinePacket::Gap {
-                    pts_ns: self.shifted(pts_ns),
-                    duration_ns,
-                },
+                } => {
+                    self.join_life().await;
+                    PipelinePacket::Gap {
+                        pts_ns: self.shifted(pts_ns),
+                        duration_ns,
+                    }
+                }
                 other => other,
             };
             out.push(packet).await?;
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::PushOutcome;
+    use crate::frame::Frame;
+    use core::task::Context;
+
+    const FRAME_NS: u64 = 100;
+
+    #[derive(Default)]
+    struct SentTimes(Vec<u64>);
+
+    impl OutputSink for SentTimes {
+        fn poll_push(
+            &mut self,
+            _context: &mut Context<'_>,
+            packet: &mut Option<PipelinePacket>,
+        ) -> Poll<Result<PushOutcome, G2gError>> {
+            if let Some(PipelinePacket::DataFrame(frame)) = packet.take() {
+                self.0.push(frame.timing.pts_ns);
+            }
+            Poll::Ready(Ok(PushOutcome::Accepted))
+        }
+    }
+
+    fn frame(pts_ns: u64) -> PipelinePacket {
+        let timing = FrameTiming {
+            pts_ns,
+            duration_ns: FRAME_NS,
+            ..FrameTiming::default()
+        };
+        PipelinePacket::DataFrame(Frame::from_system_bytes(Vec::from([0]), timing, 0))
+    }
+
+    struct Port {
+        timeline: RestartedTimeline,
+        sent: SentTimes,
+    }
+
+    impl Port {
+        fn pair() -> [Self; 2] {
+            let mut ports = RestartedTimeline::for_ports(2).map(|timeline| Self {
+                timeline,
+                sent: SentTimes::default(),
+            });
+            [ports.next().unwrap(), ports.next().unwrap()]
+        }
+
+        fn take(&mut self, packet: PipelinePacket) {
+            let mut context = Context::from_waker(Waker::noop());
+            let taken = self.timeline.process(packet, &mut self.sent);
+            assert!(core::pin::pin!(taken).poll(&mut context).is_ready());
+        }
+    }
+
+    #[test]
+    fn restarts_close_together_keep_the_ports_on_one_timeline() {
+        let [mut ahead, mut behind] = Port::pair();
+        ahead.take(frame(0));
+        behind.take(frame(0));
+        ahead.take(PipelinePacket::Flush);
+        ahead.take(PipelinePacket::Flush);
+        {
+            let mut context = Context::from_waker(Waker::noop());
+            let mut third_life = core::pin::pin!(ahead.timeline.process(frame(0), &mut ahead.sent));
+            assert!(third_life.as_mut().poll(&mut context).is_pending());
+            behind.take(frame(FRAME_NS));
+            behind.take(PipelinePacket::Flush);
+            behind.take(frame(0));
+            assert!(third_life.as_mut().poll(&mut context).is_pending());
+            behind.take(PipelinePacket::Flush);
+            assert!(third_life.as_mut().poll(&mut context).is_ready());
+        }
+        behind.take(frame(0));
+        assert_eq!(behind.sent.0, [0, FRAME_NS, 2 * FRAME_NS, 3 * FRAME_NS]);
+        assert_eq!(ahead.sent.0, [0, 3 * FRAME_NS]);
+    }
+
+    #[test]
+    fn a_port_without_frames_holds_back_no_other_port() {
+        let [mut playing, mut quiet] = Port::pair();
+        for life in 0..3 {
+            playing.take(frame(0));
+            assert_eq!(playing.sent.0.last(), Some(&(life * FRAME_NS)));
+            quiet.take(PipelinePacket::Flush);
+            playing.take(PipelinePacket::Flush);
+        }
     }
 }

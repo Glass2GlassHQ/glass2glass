@@ -1469,7 +1469,9 @@ The sources of a URI with separate audio run as one session, `JoinedSources`: a
 multi-output source with one output per byte source and a demuxer behind each.
 `RestartFanoutSrc` wraps it, so a failed video source restarts the audio too and
 both play from the same presentation time. A stall is counted for the session,
-not for each source.
+not for each source. A source that sends a `Flush`, as `hlssrc` and `dashsrc` do when a
+live origin restarts its numbering, ends the session too, because its timestamps
+start over and those of the other sources do not.
 
 ### Keeping a source alive
 
@@ -1492,8 +1494,16 @@ not an error (`m3143_restarted_byte_streams`). `RestartedTimeline`
 (`g2g-core/src/runtime/restarted_timeline.rs`) stops that `Flush` behind the demuxer and
 shifts the next life's timestamps to follow on from the running time reached, by one
 amount for all ports of the source, so tracks stay in time and decoders keep the
-pictures they hold. A life's segment is sent on only when it cuts frames. `tsdemux`
+pictures they hold. The first frame of a life waits until every port has passed on the
+`Flush` that starts it, since a slow sink can leave pictures of the last life in one
+port's links after the others have ended. The source sends that `Flush` to every port
+ahead of any new byte, so the port with the fewest restarts never waits
+(`m3144_restart_after_every_port`, `m3144_separate_audio_restart`). A
+life's segment is sent on only when it cuts frames. `tsdemux`
 keeps its own timeline over a restart and holds the `Flush` back, so nothing is shifted.
+It passes the `Flush` on when a segment follows, which `RestartFanoutSrc` sends behind each
+one, so TS and fMP4 sources of one session restart together, also after a life that ended
+before its first byte (`m1170_fallback_session`).
 The single-stream form has the same element behind the first element of its decode chain.
 
 A fixed one-second pause separates a death from its rebuild, gst's hardcoded sleep.
