@@ -233,6 +233,16 @@ async fn httpserversink_opens_a_cluster_for_a_late_matroska_client_joining_mid_c
     assert_late_matroska_client_starts_at_the_second_keyframe(&synthetic_aus(3), false).await;
 }
 
+// a picture whose length is not the track's `DefaultDuration` is in a BlockGroup
+#[tokio::test]
+async fn httpserversink_starts_a_late_matroska_client_at_a_keyframe_with_a_duration() {
+    let mut aus = synthetic_aus(3);
+    for (_, timing) in &mut aus {
+        timing.duration_ns *= 2;
+    }
+    assert_late_matroska_client_starts_at_the_second_keyframe(&aus, false).await;
+}
+
 #[tokio::test]
 async fn httpserversink_starts_a_late_matroska_client_at_a_cluster_that_opens_on_a_keyframe() {
     // at 41 ms a frame each keyframe is the first past the muxer's 1 s Cluster span

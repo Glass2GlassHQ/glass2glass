@@ -54,13 +54,14 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::caps::framerate_q16_period_ns;
 use g2g_core::frame::Frame;
 use g2g_core::log::{short_type_name, Target};
 
 use g2g_core::{
     g2g_error, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
     ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement,
-    OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec,
+    OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec, Rate,
     RawVideoFormat, SubPictureFormat, TagList, TagNamespace, TextFormat, VideoCodec,
 };
 
@@ -302,6 +303,8 @@ pub struct MkvMuxN {
     /// Per-pad video caps geometry, recorded at configure.
     geometry: Vec<VideoGeometry>,
     frame_ns: Vec<u64>,
+    // per input, the picture period its caps declare, 0 without one
+    default_durations_ns: Vec<u64>,
     // per input, from the video keyframe its CodecPrivate came from
     dolby_vision: Vec<Option<DolbyVisionConfig>>,
     agg: InputAggregator<Frame>,
@@ -341,6 +344,7 @@ impl MkvMuxN {
             inits: alloc::vec![None; inputs],
             geometry: alloc::vec![VideoGeometry::default(); inputs],
             frame_ns: alloc::vec![0; inputs],
+            default_durations_ns: alloc::vec![0; inputs],
             dolby_vision: alloc::vec![None; inputs],
             agg: InputAggregator::new(inputs),
             deadline: LiveMuxDeadline::default(),
@@ -854,6 +858,17 @@ impl MkvMuxN {
     }
 }
 
+fn declared_period_ns(framerate: &Rate) -> u64 {
+    // a stream whose rate is never read keeps the lowest rate of the placeholder
+    const FIXATED_PLACEHOLDER_Q16: u32 = 1 << 16;
+    match framerate {
+        Rate::Fixed(q16) if *q16 != FIXATED_PLACEHOLDER_Q16 => {
+            framerate_q16_period_ns(*q16).unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
 fn not_a_wavpack_frame() -> G2gError {
     refused_input_because(
         short_type_name::<MkvMuxN>(),
@@ -1114,6 +1129,7 @@ impl MultiInputElement for MkvMuxN {
         if let Some(geometry) = geometry {
             self.geometry[input] = geometry;
             self.frame_ns[input] = frame_period_ns(&absolute_caps.framerate());
+            self.default_durations_ns[input] = declared_period_ns(&absolute_caps.framerate());
         }
         // A text track's `TrackEntry` needs nothing from the stream, so it is
         // ready now: the first cue can be many seconds in, and the Tracks element
@@ -1322,6 +1338,10 @@ impl MultiInputElement for MkvMuxN {
                     }
                 }
                 for input in 0..self.inputs {
+                    if self.default_durations_ns[input] > 0 {
+                        let duration_ns = self.default_durations_ns[input];
+                        mux = mux.with_default_duration(self.track_index(input), duration_ns);
+                    }
                     if let Some(config) = &self.dolby_vision[input] {
                         mux = mux.with_dolby_vision(self.track_index(input), config);
                     }

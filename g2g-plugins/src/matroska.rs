@@ -2982,9 +2982,8 @@ pub struct MatroskaMuxer {
     track_tags: Vec<(usize, TagList)>,
     /// The table of contents, written as a `Chapters` element.
     chapters: Vec<Chapter>,
-    codec_delays_ns: Vec<u64>,
-    // per track, its encoded BlockAdditionMapping, empty for a track without one
-    block_addition_mappings: Vec<Vec<u8>>,
+    // per track, what its TrackEntry has beside its `MkvTrackConfig`
+    entry_additions: Vec<TrackEntryAdditions>,
     max_cluster_span_ms: u64,
     header_written: bool,
     /// The open Cluster's base Timestamp (ms), or `None` before the first frame.
@@ -3045,6 +3044,15 @@ pub struct MatroskaMuxer {
     prev_ts_ticks: Vec<Option<u64>>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct TrackEntryAdditions {
+    codec_delay_ns: u64,
+    // 0 for a track without a known frame rate
+    default_duration_ns: u64,
+    // the encoded BlockAdditionMapping, empty for a track without one
+    block_addition_mapping: Vec<u8>,
+}
+
 // a Vorbis track's lapping state, from the identification and setup headers its CodecPrivate laces
 fn vorbis_track_lapping(track: &MkvTrackConfig) -> Option<crate::ogg::VorbisLapping> {
     if track.spec.codec != MkvCodec::Vorbis {
@@ -3082,8 +3090,7 @@ impl MatroskaMuxer {
             tags: TagList::new(),
             track_tags: Vec::new(),
             chapters: Vec::new(),
-            codec_delays_ns: alloc::vec![0; track_count],
-            block_addition_mappings: alloc::vec![Vec::new(); track_count],
+            entry_additions: alloc::vec![TrackEntryAdditions::default(); track_count],
             max_cluster_span_ms: DEFAULT_MAX_CLUSTER_SPAN_MS,
             header_written: false,
             cluster_base_ms: None,
@@ -3141,7 +3148,13 @@ impl MatroskaMuxer {
     }
 
     pub fn with_codec_delay(mut self, track: usize, delay_ns: u64) -> Self {
-        self.codec_delays_ns[track] = delay_ns;
+        self.entry_additions[track].codec_delay_ns = delay_ns;
+        self
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn with_default_duration(mut self, track: usize, duration_ns: u64) -> Self {
+        self.entry_additions[track].default_duration_ns = duration_ns;
         self
     }
 
@@ -3151,7 +3164,7 @@ impl MatroskaMuxer {
         track: usize,
         config: &crate::dolbyvision::DolbyVisionConfig,
     ) -> Self {
-        self.block_addition_mappings[track] = dolby_vision_mapping(config);
+        self.entry_additions[track].block_addition_mapping = dolby_vision_mapping(config);
         self
     }
 
@@ -3219,8 +3232,7 @@ impl MatroskaMuxer {
                 &self.tracks,
                 &self.tags,
                 &self.track_tags,
-                &self.codec_delays_ns,
-                &self.block_addition_mappings,
+                &self.entry_additions,
             );
             let chapters = chapters_element(&self.chapters);
             // Empty when every per-track tag went into its TrackEntry instead.
@@ -3257,6 +3269,7 @@ impl MatroskaMuxer {
             self.header_written = true;
         }
         let ts = pts_ns / DEFAULT_TIMESTAMP_SCALE;
+        let previous_ts = self.prev_ts_ticks[track];
         self.record_track_end(track, ts, duration_ns);
         let need_new_cluster = match self.cluster_base_ms {
             None => true,
@@ -3319,7 +3332,21 @@ impl MatroskaMuxer {
                 }
                 put_block_group(&mut out, track_number, rel, data, &trailer);
             }
-            None => put_block(&mut out, ID_SIMPLE_BLOCK, track_number, rel, keyframe, data),
+            None => match self.picture_duration(track, duration_ns) {
+                // gst's matroskamux writes a picture this way when `DefaultDuration` does not give its length
+                Some(duration) => {
+                    let mut trailer = elem_vec(ID_BLOCK_DURATION, &uint_bytes(duration));
+                    if !keyframe {
+                        let reference = previous_ts.unwrap_or(ts) as i64 - ts as i64;
+                        trailer.extend_from_slice(&elem_vec(
+                            ID_REFERENCE_BLOCK,
+                            &int_bytes(reference),
+                        ));
+                    }
+                    put_block_group(&mut out, track_number, rel, data, &trailer);
+                }
+                None => put_block(&mut out, ID_SIMPLE_BLOCK, track_number, rel, keyframe, data),
+            },
         }
         self.segment_pos += (out.len() - before) as u64;
         // Index this Cluster in the Cues if it holds a keyframe on the cue track,
@@ -3370,6 +3397,17 @@ impl MatroskaMuxer {
         self.tracks
             .get(track)
             .is_some_and(|t| t.spec.codec.track_type() == 0x11)
+    }
+
+    // in ticks, `None` when it is not known or the track's `DefaultDuration` is within a tick of it
+    fn picture_duration(&self, track: usize, duration_ns: u64) -> Option<u64> {
+        const VIDEO_TRACK: u8 = 1;
+        let ticks = |ns: u64| (ns + DEFAULT_TIMESTAMP_SCALE / 2) / DEFAULT_TIMESTAMP_SCALE;
+        let default_duration_ns = self.entry_additions[track].default_duration_ns;
+        let is_default =
+            default_duration_ns > 0 && ticks(duration_ns).abs_diff(ticks(default_duration_ns)) <= 1;
+        let is_video = self.tracks[track].spec.codec.track_type() == VIDEO_TRACK;
+        (is_video && duration_ns > 0 && !is_default).then(|| ticks(duration_ns))
     }
 
     /// The `(BlockDuration in TimestampScale ticks, DiscardPadding in ns)` a
@@ -3561,8 +3599,7 @@ fn tracks_element(
     tracks: &[MkvTrackConfig],
     file_tags: &TagList,
     track_tags: &[(usize, TagList)],
-    codec_delays_ns: &[u64],
-    block_addition_mappings: &[Vec<u8>],
+    entry_additions: &[TrackEntryAdditions],
 ) -> Vec<u8> {
     let display_elements = if is_webm(tracks) {
         display_pixel_elements
@@ -3570,7 +3607,7 @@ fn tracks_element(
         display_aspect_elements
     };
     let mut entries = Vec::new();
-    for (i, track) in tracks.iter().enumerate() {
+    for (i, (track, additions)) in tracks.iter().zip(entry_additions).enumerate() {
         let spec = &track.spec;
         let codec_id = spec.codec.codec_id().unwrap_or(b"");
         let mut entry = elem_vec(ID_TRACK_NUMBER, &uint_bytes(i as u64 + 1));
@@ -3609,8 +3646,17 @@ fn tracks_element(
                 ID_SEEK_PRE_ROLL,
                 &uint_bytes(OPUS_SEEK_PRE_ROLL_NS),
             ));
-        } else if codec_delays_ns[i] > 0 {
-            entry.extend_from_slice(&elem_vec(ID_CODEC_DELAY, &uint_bytes(codec_delays_ns[i])));
+        } else if additions.codec_delay_ns > 0 {
+            entry.extend_from_slice(&elem_vec(
+                ID_CODEC_DELAY,
+                &uint_bytes(additions.codec_delay_ns),
+            ));
+        }
+        if additions.default_duration_ns > 0 {
+            entry.extend_from_slice(&elem_vec(
+                ID_DEFAULT_DURATION,
+                &uint_bytes(additions.default_duration_ns),
+            ));
         }
         // A subtitle TrackEntry has neither child: `Video` / `Audio` describe
         // settings a text track has none of, and a reader rejects the ones it
@@ -3627,7 +3673,7 @@ fn tracks_element(
                 }
                 v.extend_from_slice(&spherical_video_elements(file_tags, track_tags, i));
                 entry.extend_from_slice(&elem_vec(ID_VIDEO, &v));
-                entry.extend_from_slice(&block_addition_mappings[i]);
+                entry.extend_from_slice(&additions.block_addition_mapping);
             }
             2 => {
                 let mut a = elem_vec(ID_CHANNELS, &uint_bytes(spec.channels.max(1) as u64));
@@ -4073,10 +4119,12 @@ impl LiveJoin {
                         .ok_or_else(malformed)?;
                     first_block = Some((track, flags & SIMPLE_BLOCK_KEYFRAME != 0));
                 }
-                // a Block carries no keyframe flag of its own
+                // a Block has no keyframe flag, and the BlockGroup of a keyframe has no ReferenceBlock
                 ID_BLOCK_GROUP if first_block.is_none() => {
-                    first_block =
-                        Some((block_track_number(id, body).ok_or_else(malformed)?, false));
+                    let track = block_track_number(id, body).ok_or_else(malformed)?;
+                    let refers_to_a_block =
+                        children(body).any(|(child, _)| child == ID_REFERENCE_BLOCK);
+                    first_block = Some((track, !refers_to_a_block));
                 }
                 _ => {}
             }
