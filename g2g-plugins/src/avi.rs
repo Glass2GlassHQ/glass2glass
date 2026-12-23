@@ -32,9 +32,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::caps::greatest_common_divisor;
+use g2g_core::frame::FrameTiming;
+use g2g_core::time::ns_to_ticks;
 use g2g_core::{AudioFormat, G2gError, RawVideoFormat, TagList, VideoCodec};
 
-use crate::audioframe::AC3_MAX_FRAME_LEN;
+use crate::aacparse::SAMPLES_PER_ACCESS_UNIT;
+use crate::audioframe::{AC3_MAX_FRAME_LEN, AC3_SAMPLES_PER_FRAME};
 use crate::uncompressedvideo::{avi_raw_video, RawVideoStorage};
 
 use crate::riff::{
@@ -1072,7 +1075,59 @@ impl AviWriteStream {
 struct PendingChunk {
     stream: usize,
     data: Vec<u8>,
+    pts_ns: u64,
     keyframe: bool,
+}
+
+// where a stream's chunks lie in the time slots AVI counts
+#[derive(Debug)]
+struct StreamSlots {
+    period_ns: u64,
+    // the time from the start of the file to the first chunk
+    lead_ns: u64,
+    // by chunk, a video chunk's place among the slots from the start of the file
+    places: Vec<u64>,
+}
+
+impl StreamSlots {
+    // takes the presentation times in ascending order, since a chunk in decode order gets the time of the picture shown at its place
+    fn new(times_ns: &[u64]) -> Self {
+        let period_ns = shortest_step_ns(times_ns);
+        let mut next_place = 0;
+        let places = times_ns
+            .iter()
+            .map(|time_ns| {
+                let place = (time_ns.saturating_add(period_ns / 2) / period_ns).max(next_place);
+                next_place = place + 1;
+                place
+            })
+            .collect();
+        Self {
+            period_ns,
+            lead_ns: times_ns.first().copied().unwrap_or(0),
+            places,
+        }
+    }
+
+    fn count(&self) -> u64 {
+        self.places.last().map_or(0, |last| last + 1)
+    }
+}
+
+// the mean of the steps up to half a step longer than the shortest one, which leaves gaps out and evens out rounded timestamps
+fn shortest_step_ns(times_ns: &[u64]) -> u64 {
+    const SHORTEST_PERIOD_NS: u64 = NANOS_PER_SECOND / 1000;
+    let steps = || {
+        times_ns
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .filter(|step| *step >= SHORTEST_PERIOD_NS)
+    };
+    let Some(shortest) = steps().min() else {
+        return DEFAULT_FRAME_PERIOD_NS;
+    };
+    let single = || steps().filter(|step| *step <= shortest + shortest / 2);
+    single().sum::<u64>() / single().count() as u64
 }
 
 /// Builds a whole AVI in memory: the header needs each stream's sample count
@@ -1087,10 +1142,8 @@ pub(crate) struct AviWriter {
     streams: Vec<AviWriteStream>,
     chunks: Vec<PendingChunk>,
     movi_len: usize,
-    /// Per stream, the first and last pts seen and how many chunks: the sample
-    /// rate a stream declares in `strh` is reconstructed from these, since AVI
-    /// has no per-chunk timestamp to carry them.
-    spans: Vec<Option<(u64, u64, u64)>>,
+    // by stream, how far its timestamps are behind those of the file
+    behind_ns: Vec<u64>,
 }
 
 /// The frame period a stream declares when it carried too few chunks to measure
@@ -1100,12 +1153,12 @@ const DEFAULT_FRAME_PERIOD_NS: u64 = NANOS_PER_SECOND / 25;
 
 impl AviWriter {
     pub(crate) fn new(streams: Vec<AviWriteStream>) -> Self {
-        let spans = alloc::vec![None; streams.len()];
+        let behind_ns = alloc::vec![0; streams.len()];
         Self {
             streams,
             chunks: Vec::new(),
             movi_len: 0,
-            spans,
+            behind_ns,
         }
     }
 
@@ -1131,48 +1184,73 @@ impl AviWriter {
         if self.movi_len > MAX_MOVI_LEN {
             return Err(G2gError::CapsMismatch);
         }
-        self.spans[stream] = Some(match self.spans[stream] {
-            Some((first, _, count)) => (first, pts_ns, count + 1),
-            None => (pts_ns, pts_ns, 1),
-        });
         self.chunks.push(PendingChunk {
             stream,
             data,
+            pts_ns,
             keyframe,
         });
         Ok(())
     }
 
-    /// The mean interval between a stream's chunks, or the default when it
-    /// carried fewer than two.
-    fn chunk_period_ns(&self, stream: usize) -> u64 {
-        match self.spans[stream] {
-            Some((first, last, count)) if count > 1 && last > first => (last - first) / (count - 1),
-            _ => DEFAULT_FRAME_PERIOD_NS,
-        }
+    pub(crate) fn set_behind_ns(&mut self, stream: usize, behind_ns: u64) {
+        self.behind_ns[stream] = behind_ns;
     }
 
-    /// The number of chunks written for a stream.
-    fn chunk_count(&self, stream: usize) -> u32 {
-        self.spans[stream]
-            .map(|(_, _, count)| count.min(u32::MAX as u64) as u32)
-            .unwrap_or(0)
+    fn stream_slots(&self) -> Vec<StreamSlots> {
+        let mut times_ns: Vec<Vec<u64>> = alloc::vec![Vec::new(); self.streams.len()];
+        for chunk in &self.chunks {
+            let times_ns = &mut times_ns[chunk.stream];
+            // a chunk without a timestamp follows the one before it
+            let time_ns = if chunk.pts_ns == FrameTiming::PTS_NONE {
+                times_ns.last().copied().unwrap_or(0)
+            } else {
+                chunk.pts_ns.saturating_add(self.behind_ns[chunk.stream])
+            };
+            times_ns.push(time_ns);
+        }
+        let file_start_ns = times_ns.iter().flatten().min().copied().unwrap_or(0);
+        times_ns
+            .iter_mut()
+            .map(|times_ns| {
+                for time_ns in times_ns.iter_mut() {
+                    *time_ns -= file_start_ns;
+                }
+                times_ns.sort_unstable();
+                StreamSlots::new(times_ns)
+            })
+            .collect()
     }
 
     /// Serialize the file: `RIFF AVI ` + `LIST hdrl` + `LIST movi` + `idx1`.
     pub(crate) fn finish(&self) -> Result<Vec<u8>, G2gError> {
+        let slots = self.stream_slots();
+        let is_video = |stream: usize| matches!(self.streams[stream], AviWriteStream::Video { .. });
+        let empty_chunks: u64 = (0..self.streams.len())
+            .filter(|stream| is_video(*stream))
+            .map(|stream| slots[stream].count() - slots[stream].places.len() as u64)
+            .sum();
+        let movi_len = usize::try_from(empty_chunks)
+            .ok()
+            .and_then(|chunks| {
+                chunks
+                    .checked_mul(CHUNK_HEADER_LEN)?
+                    .checked_add(self.movi_len)
+            })
+            .filter(|len| *len <= MAX_MOVI_LEN)
+            .ok_or(G2gError::CapsMismatch)?;
         let mut hdrl = Vec::from(HDRL_FOURCC);
-        put_chunk(&mut hdrl, &AVIH_FOURCC, &self.avih());
-        for stream in 0..self.streams.len() {
+        put_chunk(&mut hdrl, &AVIH_FOURCC, &self.avih(&slots));
+        for (stream, slots) in slots.iter().enumerate() {
             let mut strl = Vec::from(STRL_FOURCC);
-            put_chunk(&mut strl, &STRH_FOURCC, &self.strh(stream)?);
-            put_chunk(&mut strl, &STRF_FOURCC, &self.strf(stream)?);
+            put_chunk(&mut strl, &STRH_FOURCC, &self.strh(stream, slots)?);
+            put_chunk(&mut strl, &STRF_FOURCC, &self.strf(stream, slots)?);
             put_chunk(&mut hdrl, &LIST_FOURCC, &strl);
         }
 
-        // `push` caps `movi_len`, so none of these sums can overflow.
-        let movi_body_len = FOURCC_LEN + self.movi_len;
-        let idx1_len = self.chunks.len() * IDX1_ENTRY_LEN;
+        // `movi_len` is capped, so none of these sums can overflow.
+        let movi_body_len = FOURCC_LEN + movi_len;
+        let idx1_len = (self.chunks.len() + empty_chunks as usize) * IDX1_ENTRY_LEN;
         let riff_body_len =
             FOURCC_LEN + chunk_len(hdrl.len()) + chunk_len(movi_body_len) + chunk_len(idx1_len);
         let mut file = Vec::with_capacity(CHUNK_HEADER_LEN + riff_body_len);
@@ -1184,16 +1262,29 @@ impl AviWriter {
         let movi_form_at = file.len();
         file.extend_from_slice(&MOVI_FOURCC);
         let mut idx1 = Vec::with_capacity(idx1_len);
-        for chunk in &self.chunks {
-            let video = matches!(self.streams[chunk.stream], AviWriteStream::Video { .. });
-            let id = chunk_id(chunk.stream, video);
+        let mut put_data_chunk = |id: FourCc, keyframe: bool, data: &[u8]| {
             idx1.extend_from_slice(&id);
-            idx1.extend_from_slice(
-                &(if chunk.keyframe { AVIIF_KEYFRAME } else { 0 }).to_le_bytes(),
-            );
+            idx1.extend_from_slice(&(if keyframe { AVIIF_KEYFRAME } else { 0 }).to_le_bytes());
             idx1.extend_from_slice(&((file.len() - movi_form_at) as u32).to_le_bytes());
-            idx1.extend_from_slice(&(chunk.data.len() as u32).to_le_bytes());
-            put_chunk(&mut file, &id, &chunk.data);
+            idx1.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            put_chunk(&mut file, &id, data);
+        };
+        let mut written = alloc::vec![0u64; self.streams.len()];
+        let mut places: Vec<_> = slots.iter().map(|slots| slots.places.iter()).collect();
+        for chunk in &self.chunks {
+            let video = is_video(chunk.stream);
+            let id = chunk_id(chunk.stream, video);
+            let place = places[chunk.stream]
+                .next()
+                .expect("every chunk of a stream has a place");
+            if video {
+                // a reader takes an empty video chunk for a slot without a picture, as ffmpeg writes them
+                for _ in written[chunk.stream]..*place {
+                    put_data_chunk(id, false, &[]);
+                }
+                written[chunk.stream] = place + 1;
+            }
+            put_data_chunk(id, chunk.keyframe, &chunk.data);
         }
         put_chunk(&mut file, &IDX1_FOURCC, &idx1);
         debug_assert_eq!(file.len(), CHUNK_HEADER_LEN + riff_body_len);
@@ -1202,12 +1293,12 @@ impl AviWriter {
 
     /// The main header. `dwMicroSecPerFrame` and `dwTotalFrames` describe the
     /// video stream; an audio-only file leaves them at the defaults.
-    fn avih(&self) -> Vec<u8> {
+    fn avih(&self, slots: &[StreamSlots]) -> Vec<u8> {
         let video = self
             .streams
             .iter()
             .position(|s| matches!(s, AviWriteStream::Video { .. }));
-        let period_ns = video.map_or(DEFAULT_FRAME_PERIOD_NS, |s| self.chunk_period_ns(s));
+        let period_ns = video.map_or(DEFAULT_FRAME_PERIOD_NS, |s| slots[s].period_ns);
         let (width, height) = match video.map(|s| &self.streams[s]) {
             Some(AviWriteStream::Video { width, height, .. }) => (*width, *height),
             _ => (0, 0),
@@ -1218,7 +1309,7 @@ impl AviWriter {
         put(0); // dwMaxBytesPerSec, advisory
         put(0); // dwPaddingGranularity
         put(AVIF_HASINDEX);
-        put(video.map_or(0, |s| self.chunk_count(s)));
+        put(video.map_or(0, |s| slots[s].count() as u32));
         put(0); // dwInitialFrames
         put(self.streams.len() as u32);
         put(0); // dwSuggestedBufferSize, advisory
@@ -1231,12 +1322,11 @@ impl AviWriter {
     }
 
     /// One stream's `strh`.
-    fn strh(&self, stream: usize) -> Result<Vec<u8>, G2gError> {
-        let period_ns = self.chunk_period_ns(stream);
+    fn strh(&self, stream: usize, slots: &StreamSlots) -> Result<Vec<u8>, G2gError> {
         let (kind, handler, scale, rate, sample_size) = match &self.streams[stream] {
             AviWriteStream::Video { codec, .. } => {
                 let fourcc = video_fourcc(*codec).ok_or(G2gError::CapsMismatch)?;
-                let (scale, rate) = frame_rate_fraction(period_ns);
+                let (scale, rate) = frame_rate_fraction(slots.period_ns);
                 (STREAM_TYPE_VIDEO, fourcc, scale, rate, 0)
             }
             AviWriteStream::Audio {
@@ -1249,9 +1339,18 @@ impl AviWriter {
                 // one frame per chunk and scales by that frame's sample count.
                 let (scale, size) = match sample_frame_len(*format, *channels) {
                     Some(align) => (1, align as u32),
-                    None => (samples_per_frame(period_ns, *sample_rate), 0),
+                    None => (samples_per_chunk(*format, *sample_rate, slots.period_ns), 0),
                 };
                 (STREAM_TYPE_AUDIO, [0; 4], scale, *sample_rate, size)
+            }
+        };
+        // empty chunks fill the time ahead of a video stream
+        let start = match &self.streams[stream] {
+            AviWriteStream::Video { .. } => 0,
+            AviWriteStream::Audio { .. } => {
+                let ticks_per_second = u128::from(NANOS_PER_SECOND) * u128::from(scale);
+                let start = u128::from(slots.lead_ns) * u128::from(rate) + ticks_per_second / 2;
+                u32::try_from(start / ticks_per_second).map_err(|_| G2gError::CapsMismatch)?
             }
         };
         let mut out = Vec::from(kind);
@@ -1262,8 +1361,8 @@ impl AviWriter {
         put(0); // dwInitialFrames
         put(scale);
         put(rate);
-        put(0); // dwStart
-        put(self.sample_length(stream, sample_size));
+        put(start);
+        put(self.sample_length(stream, slots, sample_size));
         put(0); // dwSuggestedBufferSize, advisory
         put(u32::MAX); // dwQuality: the codec default
         put(sample_size);
@@ -1274,9 +1373,12 @@ impl AviWriter {
 
     /// `dwLength`: the stream's length in the samples `dwSampleSize` names, so
     /// chunks for a compressed stream and sample frames for PCM.
-    fn sample_length(&self, stream: usize, sample_size: u32) -> u32 {
+    fn sample_length(&self, stream: usize, slots: &StreamSlots, sample_size: u32) -> u32 {
         if sample_size == 0 {
-            return self.chunk_count(stream);
+            return match self.streams[stream] {
+                AviWriteStream::Video { .. } => slots.count() as u32,
+                AviWriteStream::Audio { .. } => slots.places.len() as u32,
+            };
         }
         let bytes: usize = self
             .chunks
@@ -1289,7 +1391,7 @@ impl AviWriter {
 
     /// One stream's `strf`: a `BITMAPINFOHEADER` for video, a `WAVEFORMATEX`
     /// for audio.
-    fn strf(&self, stream: usize) -> Result<Vec<u8>, G2gError> {
+    fn strf(&self, stream: usize, slots: &StreamSlots) -> Result<Vec<u8>, G2gError> {
         Ok(match &self.streams[stream] {
             AviWriteStream::Video {
                 codec,
@@ -1316,9 +1418,10 @@ impl AviWriter {
                     pcm_align.unwrap_or_else(|| compressed_block_align(*format, *sample_rate));
                 let byte_rate = match pcm_align {
                     Some(align) => *sample_rate as usize * align,
-                    // A compressed stream's average rate is what it actually
-                    // wrote over the time its chunks covered.
-                    None => self.compressed_byte_rate(stream),
+                    None => {
+                        let samples = samples_per_chunk(*format, *sample_rate, slots.period_ns);
+                        self.compressed_byte_rate(stream, *sample_rate, samples)
+                    }
                 };
                 let wave_format = WaveFormatEx {
                     tag,
@@ -1335,19 +1438,20 @@ impl AviWriter {
     }
 
     /// A compressed audio stream's `nAvgBytesPerSec`, from what it wrote over
-    /// the span its chunks cover.
-    fn compressed_byte_rate(&self, stream: usize) -> usize {
-        let bytes: usize = self
-            .chunks
-            .iter()
-            .filter(|c| c.stream == stream)
-            .map(|c| c.data.len())
-            .sum();
-        let span_ns = self.chunk_period_ns(stream) * self.chunk_count(stream).max(1) as u64;
-        if span_ns == 0 {
-            return 0;
+    /// the time its chunks play.
+    fn compressed_byte_rate(
+        &self,
+        stream: usize,
+        sample_rate: u32,
+        samples_per_chunk: u32,
+    ) -> usize {
+        let (mut chunks, mut bytes) = (0, 0);
+        for chunk in self.chunks.iter().filter(|chunk| chunk.stream == stream) {
+            chunks += 1;
+            bytes += chunk.data.len() as u64;
         }
-        (bytes as u64 * NANOS_PER_SECOND / span_ns) as usize
+        let samples = (chunks * u64::from(samples_per_chunk)).max(1);
+        (bytes * u64::from(sample_rate) / samples) as usize
     }
 }
 
@@ -1404,12 +1508,19 @@ fn frame_rate_fraction(period_ns: u64) -> (u32, u32) {
     )
 }
 
-/// How many samples a compressed audio frame of `period_ns` covers at
-/// `sample_rate`, at least one.
-fn samples_per_frame(period_ns: u64, sample_rate: u32) -> u32 {
-    let samples = (period_ns as u128 * sample_rate as u128 + (NANOS_PER_SECOND as u128 / 2))
-        / NANOS_PER_SECOND as u128;
-    u32::try_from(samples).unwrap_or(u32::MAX).max(1)
+// how many samples a chunk of whole compressed frames covers, from the time between two chunks
+fn samples_per_chunk(format: AudioFormat, sample_rate: u32, period_ns: u64) -> u32 {
+    let frame_samples = match format {
+        AudioFormat::Mp3 => mp3_samples_per_frame(sample_rate),
+        AudioFormat::Ac3 => AC3_SAMPLES_PER_FRAME,
+        AudioFormat::Aac => SAMPLES_PER_ACCESS_UNIT,
+        _ => 1,
+    };
+    let samples = ns_to_ticks(period_ns, sample_rate);
+    let frames = (samples + u64::from(frame_samples / 2)) / u64::from(frame_samples);
+    u32::try_from(frames.max(1))
+        .unwrap_or(u32::MAX)
+        .saturating_mul(frame_samples)
 }
 
 fn mp3_samples_per_frame(sample_rate: u32) -> u32 {

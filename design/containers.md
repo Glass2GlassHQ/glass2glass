@@ -1872,6 +1872,14 @@ there. Audio in the other formats goes back by the overlap, as gst writes it
 (`m3239_later_segments_in_muxers`). `dashsink` and `hlssink` take their segments' times from the
 muxer ahead of them. A `Segment` that only lowers the start of the one in force changes
 no frame of the first segment.
+
+AVI has no timestamps, only one time slot per video chunk, so `avimux` gives a picture the
+slot nearest its time. The slot length is the mean step between pictures without the gaps.
+An empty chunk fills each slot without a picture, ahead of the first one too, as ffmpeg
+writes them inside a stream. The times are sorted first, since AVI stores B-frames in decode order.
+Late audio gets its start in `dwStart`, which ffmpeg reads and gst's `avidemux` ignores. A gap
+inside the audio is not written (`m3312_avimux_timing`).
+
 An audio track's priming in
 Matroska becomes its `CodecDelay` instead.
 `mpegtsmux` and `flvmux` count the opening frames back the same way

@@ -26,8 +26,8 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{
-    AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
-    ElementMetadata, G2gError, InputAggregator, MultiInputElement, OutputSink, PadTemplate,
+    shifted_ns, AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    Dim, ElementMetadata, G2gError, InputAggregator, MultiInputElement, OutputSink, PadTemplate,
     PadTemplates, PropError, PropValue, PropertySpec, VideoCodec,
 };
 
@@ -36,7 +36,7 @@ use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_PROPS};
 use crate::avi::{AviWriteStream, AviWriter};
 use crate::mux::{
     audio_layout_changed, audio_track_params, refused_input, refused_input_because,
-    AudioTrackParams, FirstSegmentTimeline,
+    AudioTrackParams, FirstSegmentTimeline, InputPriming,
 };
 use g2g_core::log::short_type_name;
 
@@ -373,7 +373,7 @@ pub struct AviMuxN {
     /// Per pad, the stream its caps described; `None` until it configures.
     streams: Vec<Option<AviWriteStream>>,
     aggregator: InputAggregator<Frame>,
-    timelines: Vec<FirstSegmentTimeline>,
+    priming: InputPriming,
     writer: Option<AviWriter>,
     finished: bool,
     deadline: LiveMuxDeadline,
@@ -386,7 +386,7 @@ impl AviMuxN {
             inputs,
             streams: alloc::vec![None; inputs],
             aggregator: InputAggregator::new(inputs),
-            timelines: alloc::vec![FirstSegmentTimeline::default(); inputs],
+            priming: InputPriming::new(inputs),
             writer: None,
             finished: false,
             deadline: LiveMuxDeadline::default(),
@@ -410,6 +410,21 @@ impl AviMuxN {
             self.writer = Some(AviWriter::new(streams));
         }
         self.writer.as_mut().ok_or(G2gError::NotConfigured)
+    }
+}
+
+impl AviMuxN {
+    // the streams line up where their segments start, as in the other muxers
+    fn line_up_streams(&mut self) -> Result<(), G2gError> {
+        let leads_ns: Vec<i128> = (0..self.inputs)
+            .map(|input| self.priming.segment_lead_ns(input).unwrap_or(0))
+            .collect();
+        let longest_lead_ns = leads_ns.iter().copied().max().unwrap_or(0);
+        let writer = self.writer()?;
+        for (stream, lead_ns) in leads_ns.into_iter().enumerate() {
+            writer.set_behind_ns(stream, shifted_ns(0, longest_lead_ns - lead_ns));
+        }
+        Ok(())
     }
 }
 
@@ -525,11 +540,14 @@ impl MultiInputElement for AviMuxN {
             let now_ns = wall_clock_ns();
             match packet {
                 PipelinePacket::DataFrame(mut frame) => {
-                    let timeline = &mut self.timelines[input];
-                    if timeline.is_ahead_of_later_segment(&frame.timing) {
+                    if self
+                        .priming
+                        .timeline(input)
+                        .is_ahead_of_later_segment(&frame.timing)
+                    {
                         return Ok(());
                     }
-                    timeline.move_to_first_segment(&mut frame.timing);
+                    self.priming.move_to_track_time(input, &mut frame.timing);
                     self.deadline.note_arrival(input, &frame, now_ns);
                     self.aggregator.push(input, frame);
                 }
@@ -547,7 +565,7 @@ impl MultiInputElement for AviMuxN {
                     return Ok(());
                 }
                 PipelinePacket::Segment(segment) => {
-                    self.timelines[input].note_segment(segment);
+                    self.priming.note_segment(input, segment);
                     return Ok(());
                 }
                 other => {
@@ -574,6 +592,7 @@ impl MultiInputElement for AviMuxN {
             }
             if self.aggregator.is_drained() && !self.finished {
                 self.finished = true;
+                self.line_up_streams()?;
                 let bytes = self.writer()?.finish()?;
                 out.push(PipelinePacket::DataFrame(file_frame(bytes)))
                     .await?;
