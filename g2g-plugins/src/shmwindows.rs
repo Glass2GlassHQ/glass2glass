@@ -311,15 +311,31 @@ mod tests {
         assert!(Mapping::open_readonly(&name, AREA_BYTES).is_err());
     }
 
+    fn access_text(descriptor: PSECURITY_DESCRIPTOR) -> String {
+        let mut sddl = PWSTR::null();
+        // SAFETY: the descriptor is valid for the call, and the text is freed once by its owner.
+        unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                descriptor,
+                SDDL_REVISION_1,
+                DACL_SECURITY_INFORMATION,
+                &mut sddl,
+                None,
+            )
+            .unwrap();
+            let _text = Owned::new(HLOCAL(sddl.0.cast()));
+            sddl.to_string().unwrap()
+        }
+    }
+
     #[test]
     fn only_the_current_user_is_granted_the_area() {
         let area = Mapping::create(&test_area_name("dacl"), AREA_BYTES, Access)
             .unwrap()
             .unwrap();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        let mut sddl = PWSTR::null();
         // SAFETY: the section handle is open and every out pointer is valid for its call.
-        let sddl = unsafe {
+        unsafe {
             GetSecurityInfo(
                 *area._section,
                 SE_KERNEL_OBJECT,
@@ -332,19 +348,20 @@ mod tests {
             )
             .ok()
             .unwrap();
-            ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                descriptor,
-                SDDL_REVISION_1,
-                DACL_SECURITY_INFORMATION,
-                &mut sddl,
-                None,
-            )
-            .unwrap();
-            sddl.to_string().unwrap()
-        };
-        assert_eq!(sddl.matches("(A;").count(), 1, "{sddl}");
-        assert!(sddl.contains(&current_user_sid().unwrap()), "{sddl}");
-        assert!(sddl.starts_with("D:P"), "{sddl}");
+        }
+        let granted = access_text(descriptor);
+        // windows writes the built-in administrator as LA instead of its SID
+        let to_current_user = with_current_user_only(|attributes| {
+            // SAFETY: the attributes are valid for the length of this closure.
+            Ok(access_text(PSECURITY_DESCRIPTOR(unsafe {
+                (*attributes).lpSecurityDescriptor
+            })))
+        })
+        .unwrap();
+        let grantee = |sddl: &str| sddl.rsplit(';').next().map(String::from);
+        assert_eq!(granted.matches("(A;").count(), 1, "{granted}");
+        assert_eq!(grantee(&granted), grantee(&to_current_user), "{granted}");
+        assert!(granted.starts_with("D:P"), "{granted}");
     }
 
     #[test]
