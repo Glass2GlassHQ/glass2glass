@@ -453,3 +453,53 @@ fn only_whole_frames_of_the_data_chunk_come_out() {
     );
     assert_eq!(frames.concat(), samples, "only the data chunk's samples");
 }
+
+fn configured(channels: u8) -> WavEnc {
+    let mut element = WavEnc::new();
+    element
+        .configure_pipeline(&Caps::Audio {
+            format: AudioFormat::PcmS16Le,
+            channels,
+            sample_rate: 48_000,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        })
+        .unwrap();
+    element
+}
+
+#[test]
+fn an_empty_stream_is_a_file_with_a_header() {
+    let mut element = configured(2);
+    let mut sink = CollectSink::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(element.process(PipelinePacket::Eos, &mut sink))
+        .unwrap();
+    let [PipelinePacket::CapsChanged(caps), PipelinePacket::DataFrame(header)] =
+        sink.packets.as_slice()
+    else {
+        panic!("the caps, then the header: {:?}", sink.packets);
+    };
+    assert_eq!(
+        *caps,
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::Wav
+        }
+    );
+    let with_samples = run(AudioFormat::PcmS16Le, 2, 48_000, vec![0; 4]);
+    assert_eq!(
+        header.domain.as_system_slice().unwrap(),
+        with_samples[0].as_slice(),
+        "the header a stream with samples starts with"
+    );
+}
+
+#[tokio::test]
+async fn a_buffer_that_ends_inside_a_sample_is_refused() {
+    let mut element = configured(2);
+    let mut sink = CollectSink::default();
+    let packet = PipelinePacket::DataFrame(frame(vec![0; 6]));
+    assert!(element.process(packet, &mut sink).await.is_err());
+}

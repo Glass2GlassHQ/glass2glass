@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! Shared PCM-file plumbing for AIFF and AU: caps sets, sample emission, and
+//! Shared PCM-file plumbing for WAV, AIFF and AU: caps sets, sample emission, and
 //! the muxer loop that writes a header then converts each buffer onto the wire.
 
 use core::future::Future;
@@ -27,11 +27,9 @@ pub(crate) const STREAMING_SIZE: u32 = u32::MAX;
 pub(crate) const MAX_SAMPLE_RATE: u32 = 384_000;
 /// Widest channel count these containers will accept.
 pub(crate) const MAX_CHANNELS: u16 = 16;
-/// AIFF and AU both write multi-byte samples big-endian.
-const MUX_BIG_ENDIAN: bool = true;
 
-/// What tells one PCM container apart from another. AIFF and AU each define a
-/// single `static` of this and hand it to the shared muxer.
+/// What tells one PCM container apart from another. WAV, AIFF and AU each define
+/// a single `static` of this and hand it to the shared muxer.
 #[derive(Debug)]
 pub(crate) struct PcmContainer {
     /// The kind of file with its article, for messages.
@@ -40,8 +38,11 @@ pub(crate) struct PcmContainer {
     pub encoding: ByteStreamEncoding,
     /// Whether this container can store a graph format.
     pub supported: fn(AudioFormat) -> bool,
-    /// Header bytes for a (format, channels, sample rate, payload size) file.
-    pub header: fn(AudioFormat, u16, u32, usize) -> Option<Vec<u8>>,
+    /// Header bytes for a (format, channels, sample rate, payload size, ADPCM
+    /// block size) file.
+    pub header: fn(AudioFormat, u16, u32, usize, usize) -> Option<Vec<u8>>,
+    /// Convert samples from the graph's layout to the file's.
+    pub to_wire: fn(&mut [u8], AudioFormat),
     /// Hold the samples until EOS so the header can carry final sizes.
     pub finalize_at_eos: bool,
     /// The sample payload is padded up to a multiple of this many bytes.
@@ -210,7 +211,12 @@ pub(crate) fn refuse_other_layout(
     Err(refused_input_because(muxer, caps, &reason))
 }
 
-/// Muxer state shared by AIFF and AU: header once, then converted samples.
+/// The sample layout of AIFF and AU, which both write big-endian.
+pub(crate) fn to_big_endian_wire(data: &mut [u8], format: AudioFormat) {
+    convert_wire_layout(data, format, true);
+}
+
+/// Muxer state shared by WAV, AIFF and AU: header once, then converted samples.
 #[derive(Debug, Default)]
 pub(crate) struct PcmMux {
     input: Option<PcmLayout>,
@@ -218,9 +224,16 @@ pub(crate) struct PcmMux {
     configured: bool,
     emitted: u64,
     pending: Vec<u8>,
+    /// ADPCM's block size, which the caps cannot carry.
+    pub(crate) block_align: usize,
 }
 
 impl PcmMux {
+    /// Count of packets pushed downstream, the header included.
+    pub(crate) fn emitted(&self) -> u64 {
+        self.emitted
+    }
+
     pub(crate) fn configure(
         &mut self,
         muxer: &'static str,
@@ -243,6 +256,9 @@ impl PcmMux {
         if !(container.supported)(*format) {
             return Err(G2gError::CapsMismatch);
         }
+        // A coded stream negotiates at the `ANY_CHANNELS` / `ANY_SAMPLE_RATE`
+        // sentinels and states its real layout in a runtime `CapsChanged`, which
+        // still arrives before the first frame, so the header can wait for it.
         self.input = Some((*format, *channels, *sample_rate));
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -271,9 +287,23 @@ impl PcmMux {
     async fn emit_header(
         &mut self,
         out: &mut dyn OutputSink,
-        caps: Caps,
-        bytes: Vec<u8>,
+        container: &PcmContainer,
+        payload_size: usize,
     ) -> Result<(), G2gError> {
+        let (format, channels, sample_rate) = self.input.ok_or(G2gError::NotConfigured)?;
+        // no header can say "unknown", so a layout that never arrived fails here
+        if channels == 0 || sample_rate == 0 {
+            return Err(G2gError::CapsMismatch);
+        }
+        let bytes = (container.header)(
+            format,
+            channels.into(),
+            sample_rate,
+            payload_size,
+            self.block_align,
+        )
+        .ok_or(G2gError::CapsMismatch)?;
+        let caps = container_caps(container.encoding);
         out.push(PipelinePacket::CapsChanged(caps)).await?;
         let packet = self.frame(bytes);
         out.push(packet).await?;
@@ -288,36 +318,29 @@ impl PcmMux {
         container: &'static PcmContainer,
     ) -> Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>> {
         Box::pin(async move {
-            let caps = container_caps(container.encoding);
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    let (format, channels, sample_rate) =
-                        self.input.ok_or(G2gError::NotConfigured)?;
+                    let (format, channels, _) = self.input.ok_or(G2gError::NotConfigured)?;
                     let samples = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let frame_bytes = format
-                        .bytes_per_sample()
-                        .and_then(|width| width.checked_mul(channels as usize))
-                        .ok_or(G2gError::CapsMismatch)?;
-                    if frame_bytes == 0 || samples.len() % frame_bytes != 0 {
-                        return Err(G2gError::CapsMismatch);
+                    // `None` for ADPCM, whose bytes are blocks and not samples
+                    if let Some(width) = format.bytes_per_sample() {
+                        let frame_bytes = width * usize::from(channels);
+                        if frame_bytes == 0 || samples.len() % frame_bytes != 0 {
+                            return Err(G2gError::CapsMismatch);
+                        }
                     }
                     let mut data = samples.to_vec();
-                    convert_wire_layout(&mut data, format, MUX_BIG_ENDIAN);
+                    (container.to_wire)(&mut data, format);
                     if container.finalize_at_eos {
                         self.pending.extend_from_slice(&data);
                     } else {
                         if !self.header_written {
-                            if channels == 0 || sample_rate == 0 {
-                                return Err(G2gError::CapsMismatch);
-                            }
-                            let bytes = (container.header)(format, channels.into(), sample_rate, 0)
-                                .ok_or(G2gError::CapsMismatch)?;
-                            self.emit_header(out, caps, bytes).await?;
+                            self.emit_header(out, container, 0).await?;
                         }
                         let packet = self.frame(data);
                         out.push(packet).await?;
@@ -340,17 +363,12 @@ impl PcmMux {
                 }
                 PipelinePacket::Eos if self.header_written => {}
                 PipelinePacket::Eos if container.finalize_at_eos => {
-                    let (format, channels, sample_rate) =
-                        self.input.ok_or(G2gError::NotConfigured)?;
                     let alignment = container.data_alignment;
-                    if channels == 0 || sample_rate == 0 || alignment == 0 {
+                    if alignment == 0 {
                         return Err(G2gError::CapsMismatch);
                     }
                     let payload_size = self.pending.len();
-                    let bytes =
-                        (container.header)(format, channels.into(), sample_rate, payload_size)
-                            .ok_or(G2gError::CapsMismatch)?;
-                    self.emit_header(out, caps, bytes).await?;
+                    self.emit_header(out, container, payload_size).await?;
                     let padding = (alignment - (payload_size % alignment)) % alignment;
                     let padded_size = payload_size
                         .checked_add(padding)
@@ -362,18 +380,7 @@ impl PcmMux {
                         out.push(packet).await?;
                     }
                 }
-                PipelinePacket::Eos => {
-                    if !self.header_written {
-                        let (format, channels, sample_rate) =
-                            self.input.ok_or(G2gError::NotConfigured)?;
-                        if channels == 0 || sample_rate == 0 {
-                            return Err(G2gError::CapsMismatch);
-                        }
-                        let bytes = (container.header)(format, channels.into(), sample_rate, 0)
-                            .ok_or(G2gError::CapsMismatch)?;
-                        self.emit_header(out, caps, bytes).await?;
-                    }
-                }
+                PipelinePacket::Eos => self.emit_header(out, container, 0).await?,
                 other => {
                     out.push(other).await?;
                 }

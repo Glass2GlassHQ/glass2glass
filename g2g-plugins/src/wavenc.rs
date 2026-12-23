@@ -29,7 +29,6 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::{
     pcm_formats, AsyncElement, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
     ConfigureOutcome, ElementMetadata, G2gError, OutputSink, PadTemplate, PadTemplates,
@@ -38,12 +37,8 @@ use g2g_core::{
 
 use g2g_mcu::adpcm::BLOCK_HEADER;
 
-use crate::audiocontainer::{refuse_other_layout, PcmLayout};
+use crate::audiocontainer::{container_caps, mux_constraint, PcmContainer, PcmMux, STREAMING_SIZE};
 use crate::waveformat::{wav_header, wave_format_ex, wave_format_tag};
-
-/// Size fields of a stream whose length is not known when the header is written.
-/// A reader takes the `data` chunk as running to the end of the file.
-const STREAMING_SIZE: u32 = u32::MAX;
 
 /// The coded payloads a WAV file can carry beside PCM.
 const CODED_FORMATS: [AudioFormat; 3] =
@@ -76,6 +71,7 @@ fn header(
     format: AudioFormat,
     channels: u16,
     sample_rate: u32,
+    _payload_size: usize,
     block_align_property: usize,
 ) -> Option<Vec<u8>> {
     wave_format(format)?;
@@ -93,12 +89,15 @@ fn header(
 /// The `fact` sample count of a stream whose length is not known up front.
 const UNKNOWN_SAMPLE_COUNT: u32 = 0;
 
-/// The WAV byte stream this element produces.
-fn wav_caps() -> Caps {
-    Caps::ByteStream {
-        encoding: ByteStreamEncoding::Wav,
-    }
-}
+static WAV_CONTAINER: PcmContainer = PcmContainer {
+    file: "a WAV file",
+    encoding: ByteStreamEncoding::Wav,
+    supported: |format| wave_format(format).is_some(),
+    header,
+    to_wire: |_, _| {},
+    finalize_at_eos: false,
+    data_alignment: 1,
+};
 
 /// # Example
 ///
@@ -109,26 +108,14 @@ fn wav_caps() -> Caps {
 /// ```
 #[derive(Debug)]
 pub struct WavEnc {
-    /// The negotiated stream, captured at configure time so the header can
-    /// describe it.
-    input: Option<PcmLayout>,
-    /// ADPCM's block size, which the `fmt ` chunk states and the caps cannot
-    /// carry. Ignored by every other format.
-    block_align: usize,
-    header_written: bool,
-    configured: bool,
-    emitted: u64,
+    inner: PcmMux,
 }
 
 impl Default for WavEnc {
     fn default() -> Self {
-        Self {
-            input: None,
-            block_align: crate::adpcm::DEFAULT_BLOCK_ALIGN,
-            header_written: false,
-            configured: false,
-            emitted: 0,
-        }
+        let mut inner = PcmMux::default();
+        inner.block_align = crate::adpcm::DEFAULT_BLOCK_ALIGN;
+        Self { inner }
     }
 }
 
@@ -141,23 +128,14 @@ impl WavEnc {
     /// produced the blocks.
     pub fn with_block_align(mut self, bytes: usize) -> Self {
         if bytes > BLOCK_HEADER {
-            self.block_align = bytes;
+            self.inner.block_align = bytes;
         }
         self
     }
 
     /// Count of packets pushed downstream, the header included.
     pub fn emitted_count(&self) -> u64 {
-        self.emitted
-    }
-
-    fn frame(&mut self, bytes: Vec<u8>) -> PipelinePacket {
-        self.emitted += 1;
-        PipelinePacket::DataFrame(Frame::from_system_bytes(
-            bytes,
-            Default::default(),
-            self.emitted,
-        ))
+        self.inner.emitted()
     }
 }
 
@@ -191,7 +169,7 @@ impl AsyncElement for WavEnc {
                 if bytes <= BLOCK_HEADER || u16::try_from(bytes).is_err() {
                     return Err(PropError::Value);
                 }
-                self.block_align = bytes;
+                self.inner.block_align = bytes;
                 Ok(())
             }
             _ => Err(PropError::Unknown),
@@ -200,7 +178,7 @@ impl AsyncElement for WavEnc {
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
-            "blockalign" => Some(PropValue::Uint(self.block_align as u64)),
+            "blockalign" => Some(PropValue::Uint(self.inner.block_align as u64)),
             _ => None,
         }
     }
@@ -214,47 +192,16 @@ impl AsyncElement for WavEnc {
     /// The input side: the PCM this can describe in a `fmt ` chunk, at the rate
     /// and channel count upstream negotiated.
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        match upstream_caps {
-            Caps::Audio { format, .. } if wave_format(*format).is_some() => {
-                Ok(upstream_caps.clone())
-            }
-            _ => Err(G2gError::CapsMismatch),
-        }
+        PcmMux::intercept(upstream_caps, &WAV_CONTAINER)
     }
 
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        CapsConstraint::DerivedOutput(Box::new(|input: &Caps| match input {
-            Caps::Audio { format, .. } if wave_format(*format).is_some() => {
-                CapsSet::one(wav_caps())
-            }
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
+        mux_constraint(&WAV_CONTAINER)
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let Caps::Audio {
-            format,
-            channels,
-            sample_rate,
-            ..
-        } = absolute_caps
-        else {
-            return Err(G2gError::CapsMismatch);
-        };
-        if wave_format(*format).is_none() {
-            return Err(G2gError::CapsMismatch);
-        }
-        if let Some(written) = self.input.filter(|_| self.header_written) {
-            let muxer = g2g_core::log::short_type_name::<Self>();
-            refuse_other_layout(muxer, "a WAV file", written, absolute_caps)?;
-            return Ok(ConfigureOutcome::Accepted);
-        }
-        // A coded stream negotiates at the `ANY_CHANNELS` / `ANY_SAMPLE_RATE`
-        // sentinels and states its real layout in a runtime `CapsChanged`, which
-        // still arrives before the first frame, so the header can wait for it.
-        self.input = Some((*format, *channels, *sample_rate));
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
+        let muxer = g2g_core::log::short_type_name::<Self>();
+        self.inner.configure(muxer, absolute_caps, &WAV_CONTAINER)
     }
 
     fn process<'a>(
@@ -262,61 +209,7 @@ impl AsyncElement for WavEnc {
         packet: PipelinePacket,
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let (format, channels, sample_rate) =
-                        self.input.ok_or(G2gError::NotConfigured)?;
-                    if !self.header_written {
-                        // Nothing in a `fmt ` chunk can say "unknown", so a
-                        // layout that never arrived fails here rather than
-                        // writing a header of zeroes.
-                        if channels == 0 || sample_rate == 0 {
-                            return Err(G2gError::CapsMismatch);
-                        }
-                        out.push(PipelinePacket::CapsChanged(wav_caps())).await?;
-                        let bytes = header(format, channels.into(), sample_rate, self.block_align)
-                            .ok_or(G2gError::CapsMismatch)?;
-                        let packet = self.frame(bytes);
-                        out.push(packet).await?;
-                        self.header_written = true;
-                    }
-                    let samples = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let packet = self.frame(samples.to_vec());
-                    out.push(packet).await?;
-                }
-                // The real layout of a coded stream arrives here, and the
-                // header needs it, so take it while the file can still change.
-                // Once written, a change would need a second header, which a
-                // written file cannot take: the output is the WAV stream this
-                // element already announced, so the caps are not forwarded.
-                PipelinePacket::CapsChanged(caps) => {
-                    if !self.header_written {
-                        if let Caps::Audio {
-                            format,
-                            channels,
-                            sample_rate,
-                            ..
-                        } = caps
-                        {
-                            if wave_format(format).is_some() {
-                                self.input = Some((format, channels, sample_rate));
-                            }
-                        }
-                    }
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
+        self.inner.process(packet, out, &WAV_CONTAINER)
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -333,7 +226,7 @@ impl PadTemplates for WavEnc {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([
             PadTemplate::sink(CapsSet::from_alternatives(input_alternatives())),
-            PadTemplate::source(CapsSet::one(wav_caps())),
+            PadTemplate::source(CapsSet::one(container_caps(ByteStreamEncoding::Wav))),
         ])
     }
 }
