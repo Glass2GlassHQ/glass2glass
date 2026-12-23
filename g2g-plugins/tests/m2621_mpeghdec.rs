@@ -8,6 +8,8 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/mpegh_decode.rs"]
+mod mpegh_decode;
 #[path = "common/mpegh_fixtures.rs"]
 mod mpegh_fixtures;
 
@@ -15,17 +17,15 @@ use std::time::Duration;
 
 use g2g_core::frame::PipelinePacket;
 use g2g_core::runtime::{parse_launch, RunBuilder};
-use g2g_core::{AsyncElement, AudioFormat, Caps, ChannelLayout, PropValue};
+use g2g_core::{AudioFormat, Caps, ChannelLayout};
 use g2g_plugins::clock::WallClock;
-use g2g_plugins::mpeghdec::MpeghDec;
 use g2g_plugins::registry::default_registry;
 
-use collect_sink::CollectSink;
+use mpegh_decode::{decode_mpegh, pcm_bytes, CICP_STEREO};
 use mpegh_fixtures::{
-    data_frames, demux_mp4_audio, demux_ts_mpegh, first_caps, mpegh_fixture, MHA1_MP4, STEREO_MP4,
+    demux_mp4_audio, demux_ts_mpegh, first_caps, mpegh_fixture, MHA1_MP4, STEREO_MP4,
 };
 
-const CICP_STEREO: i64 = 2;
 const CICP_5_1: i64 = 6;
 const SURROUND_MP4: &str = "mpegh_cicp_06_baseline_32kbps.mp4";
 // the elst of sample_mpegh_mha1.mp4: its encoder delay, then the samples it presents
@@ -40,32 +40,15 @@ struct Decoded {
 }
 
 async fn decode(demuxed: Vec<PipelinePacket>, target_layout: i64) -> Decoded {
-    let mut decoder = MpeghDec::new();
-    decoder
-        .set_property("target-layout", PropValue::Int(target_layout))
-        .expect("a CICP layout");
-    decoder
-        .configure_pipeline(&first_caps(&demuxed).expect("the demuxer announces caps"))
-        .expect("MPEG-H caps");
-    let mut sink = CollectSink::default();
-    for packet in demuxed {
-        decoder.process(packet, &mut sink).await.expect("decode");
-    }
-    decoder
-        .process(PipelinePacket::Eos, &mut sink)
-        .await
-        .expect("drain");
-    let samples = data_frames(&sink.packets)
-        .into_iter()
-        .flat_map(|(bytes, _)| bytes)
-        .collect::<Vec<u8>>()
+    let packets = decode_mpegh(&demuxed, target_layout).await;
+    let samples = pcm_bytes(&packets)
         .as_chunks::<4>()
         .0
         .iter()
         .map(|&sample| i32::from_le_bytes(sample))
         .collect();
     Decoded {
-        caps: first_caps(&sink.packets),
+        caps: first_caps(&packets),
         samples,
     }
 }

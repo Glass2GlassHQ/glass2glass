@@ -9,15 +9,17 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/mpegh_decode.rs"]
+mod mpegh_decode;
 #[path = "common/mpegh_fixtures.rs"]
 mod mpegh_fixtures;
 
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{AsyncElement, Bus, BusMessage, Caps, PropError, PropValue};
-use g2g_plugins::mpeghdec::MpeghDec;
 use g2g_plugins::mpeghuimanager::MpeghUiManager;
 
 use collect_sink::CollectSink;
+use mpegh_decode::{decode_mpegh, pcm_bytes, CICP_STEREO};
 use mpegh_fixtures::{
     data_frames, demux_mp4_audio, demux_ts_mpegh, first_caps, mpegh_fixture, MHA1_MP4, STEREO_MP4,
 };
@@ -30,7 +32,6 @@ const ACCESS_UNITS: usize = 100;
 const ACCESS_UNITS_BEFORE_ACTION: usize = 10;
 const DIALOG_PRESET: u32 = 1;
 const BUS_CAPACITY: usize = 4096;
-const CICP_STEREO: i64 = 2;
 
 fn select_preset(scene_uuid: &str, preset: u32) -> String {
     format!(
@@ -149,25 +150,7 @@ fn configs(messages: &[BusMessage]) -> Vec<&str> {
 }
 
 async fn decoded_samples(managed: Vec<PipelinePacket>) -> Vec<u8> {
-    let mut decoder = MpeghDec::new();
-    decoder
-        .set_property("target-layout", PropValue::Int(CICP_STEREO))
-        .expect("stereo");
-    decoder
-        .configure_pipeline(&first_caps(&managed).expect("MPEG-H caps"))
-        .expect("MHAS caps");
-    let mut sink = CollectSink::default();
-    for packet in managed {
-        decoder.process(packet, &mut sink).await.expect("decode");
-    }
-    decoder
-        .process(PipelinePacket::Eos, &mut sink)
-        .await
-        .expect("drain");
-    data_frames(&sink.packets)
-        .into_iter()
-        .flat_map(|(bytes, _)| bytes)
-        .collect()
+    pcm_bytes(&decode_mpegh(&managed, CICP_STEREO).await)
 }
 
 #[tokio::test]

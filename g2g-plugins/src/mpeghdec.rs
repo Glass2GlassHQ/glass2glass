@@ -18,7 +18,7 @@ use g2g_core::{
     PropValue, PropertySpec, Segment,
 };
 
-use crate::mhas::{MhasAccessUnit, MhasFramer, MPEGH_SAMPLES_PER_ACCESS_UNIT};
+use crate::mhas::{access_units_duration_ns, MhasAccessUnit, MhasFramer};
 use crate::mpeghconfig::{cicp_channel_count, mha_config_record};
 use crate::pcmoutput::{pcm_decoder_output, DecodedPcm, PcmOutput};
 
@@ -375,7 +375,7 @@ impl MpeghDec {
         let blocks = decoder.take_samples()?;
         if let Some(sample_rate) = decoder.sample_rate {
             self.next_untimed_pts_ns =
-                pts_ns.saturating_add(ticks_to_ns(MPEGH_SAMPLES_PER_ACCESS_UNIT, sample_rate));
+                pts_ns.saturating_add(access_units_duration_ns(1, sample_rate));
         }
         self.last_decoded_pts_ns = Some(pts_ns);
         self.push_blocks(blocks, out).await

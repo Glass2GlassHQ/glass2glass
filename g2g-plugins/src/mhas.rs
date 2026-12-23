@@ -17,9 +17,13 @@ const MHAS_PACKET_TYPE_FRAME: u64 = 2;
 // MHAS labels 1 to 16 belong to the main stream, higher ones to the sub-streams of a multi-stream
 const LAST_MAIN_STREAM_LABEL: u64 = 16;
 // mpeghdec only decodes coreSbrFrameLengthIndex 1, which is 1024 samples per access unit
-pub(crate) const MPEGH_SAMPLES_PER_ACCESS_UNIT: u64 = 1024;
+const MPEGH_SAMPLES_PER_ACCESS_UNIT: u64 = 1024;
 // MPEG-H level 5 caps an access unit at a few hundred kilobytes, so this much pending data is a corrupt stream
 const MAX_PENDING_BYTES: usize = 1 << 20;
+
+pub(crate) fn access_units_duration_ns(count: u64, sample_rate: u32) -> u64 {
+    ticks_to_ns(count * MPEGH_SAMPLES_PER_ACCESS_UNIT, sample_rate)
+}
 
 struct MhasPacketHeader {
     packet_type: u64,
@@ -182,7 +186,7 @@ impl MhasFramer {
         let (base_ns, count) = self.timeline.as_mut()?;
         *count += 1;
         let sample_rate = self.sample_rate?;
-        Some(*base_ns + ticks_to_ns(*count * MPEGH_SAMPLES_PER_ACCESS_UNIT, sample_rate))
+        Some(*base_ns + access_units_duration_ns(*count, sample_rate))
     }
 }
 

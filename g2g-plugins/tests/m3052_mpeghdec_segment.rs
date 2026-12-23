@@ -7,68 +7,28 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/mpegh_decode.rs"]
+mod mpegh_decode;
 #[path = "common/mpegh_fixtures.rs"]
 mod mpegh_fixtures;
 
 use g2g_core::frame::PipelinePacket;
-use g2g_core::{AsyncElement, PropValue, Segment};
-use g2g_plugins::mpeghdec::MpeghDec;
+use g2g_core::Segment;
 
-use collect_sink::CollectSink;
+use mpegh_decode::{decode_mpegh, pcm_bytes, CICP_STEREO};
 use mpegh_fixtures::{
-    data_frames, demux_mp4_audio, demux_ts_mpegh, first_caps, mpegh_fixture, MHA1_MP4, STEREO_MP4,
+    data_frames, demux_mp4_audio, demux_ts_mpegh, mpegh_fixture, MHA1_MP4, STEREO_MP4,
 };
 
-const CICP_STEREO: i64 = 2;
 const STEREO_TS: &str = "mpegh_cicp_02_baseline_32kbps_cont_2000.ts";
 const LATER_PERIOD_NS: u64 = 3_600_000_000_000;
 
-fn copied(packet: &PipelinePacket) -> PipelinePacket {
-    match packet {
-        PipelinePacket::DataFrame(frame) => PipelinePacket::DataFrame(frame.share()),
-        PipelinePacket::CapsChanged(caps) => PipelinePacket::CapsChanged(caps.clone()),
-        PipelinePacket::Segment(segment) => PipelinePacket::Segment(*segment),
-        PipelinePacket::Tags { tags, scope } => PipelinePacket::Tags {
-            tags: tags.clone(),
-            scope: *scope,
-        },
-        PipelinePacket::Flush => PipelinePacket::Flush,
-        PipelinePacket::Eos => PipelinePacket::Eos,
-        other => panic!("{other:?} from a demuxer"),
-    }
-}
-
 fn all_copied(packets: &[PipelinePacket]) -> Vec<PipelinePacket> {
-    packets.iter().map(copied).collect()
+    packets.iter().map(PipelinePacket::share).collect()
 }
 
-async fn decode(packets: &[PipelinePacket]) -> Vec<PipelinePacket> {
-    let mut decoder = MpeghDec::new();
-    decoder
-        .set_property("target-layout", PropValue::Int(CICP_STEREO))
-        .expect("a CICP layout");
-    decoder
-        .configure_pipeline(&first_caps(packets).expect("the demuxer announces caps"))
-        .expect("MPEG-H caps");
-    let mut sink = CollectSink::default();
-    for packet in packets {
-        decoder
-            .process(copied(packet), &mut sink)
-            .await
-            .expect("decode");
-    }
-    decoder
-        .process(PipelinePacket::Eos, &mut sink)
-        .await
-        .expect("drain");
-    sink.packets
-}
-
-fn samples(packets: &[PipelinePacket]) -> Vec<u8> {
-    data_frames(packets)
-        .into_iter()
-        .flat_map(|(bytes, _)| bytes)
-        .collect()
+async fn decode_stereo(packets: &[PipelinePacket]) -> Vec<PipelinePacket> {
+    decode_mpegh(packets, CICP_STEREO).await
 }
 
 fn segments(packets: &[PipelinePacket]) -> Vec<Segment> {
@@ -91,7 +51,7 @@ fn index_of_segment(packets: &[PipelinePacket], wanted: Segment) -> usize {
 fn shifted(packets: &[PipelinePacket], by_ns: u64) -> Vec<PipelinePacket> {
     packets
         .iter()
-        .map(copied)
+        .map(PipelinePacket::share)
         .map(|packet| match packet {
             PipelinePacket::DataFrame(mut frame) => {
                 if let Some(pts_ns) = frame.timing.pts() {
@@ -130,10 +90,10 @@ async fn assert_a_rate_change_loses_no_sample(demuxed: Vec<PipelinePacket>) {
     let mut packets = all_copied(&demuxed);
     packets.insert(middle, PipelinePacket::Segment(faster));
 
-    let uninterrupted = decode(&demuxed).await;
-    let decoded = decode(&packets).await;
+    let uninterrupted = decode_stereo(&demuxed).await;
+    let decoded = decode_stereo(&packets).await;
     assert!(
-        samples(&decoded) == samples(&uninterrupted),
+        pcm_bytes(&decoded) == pcm_bytes(&uninterrupted),
         "a new segment in a continuous stream changes no sample"
     );
     let changed_at = index_of_segment(&decoded, faster);
@@ -168,21 +128,21 @@ async fn assert_a_jump_loses_no_sample(first: Vec<PipelinePacket>, second: Vec<P
         packets
             .iter()
             .filter(|packet| matches!(packet, PipelinePacket::DataFrame(_)))
-            .map(copied)
+            .map(PipelinePacket::share)
             .collect::<Vec<_>>()
     };
     let mut packets = all_copied(&first);
     packets.push(PipelinePacket::Segment(new_segment));
     packets.extend(media(&second));
 
-    let decoded = decode(&packets).await;
+    let decoded = decode_stereo(&packets).await;
     let changed_at = index_of_segment(&decoded, new_segment);
     assert!(
-        samples(&decoded[..changed_at]) == samples(&decode(&first).await),
+        pcm_bytes(&decoded[..changed_at]) == pcm_bytes(&decode_stereo(&first).await),
         "the whole stream before the jump leaves ahead of the new segment"
     );
     assert!(
-        samples(&decoded[changed_at..]) == samples(&decode(&second).await),
+        pcm_bytes(&decoded[changed_at..]) == pcm_bytes(&decode_stereo(&second).await),
         "the stream after the jump decodes as it does alone"
     );
 }
@@ -212,13 +172,14 @@ async fn a_segment_at_the_end_or_ahead_of_a_flush_is_passed_on() {
     };
     let mut at_the_end = all_copied(&demuxed);
     at_the_end.push(PipelinePacket::Segment(last));
-    let decoded = decode(&at_the_end).await;
+    let decoded = decode_stereo(&at_the_end).await;
     assert!(
-        samples(&decoded[..index_of_segment(&decoded, last)]) == samples(&decode(&demuxed).await)
+        pcm_bytes(&decoded[..index_of_segment(&decoded, last)])
+            == pcm_bytes(&decode_stereo(&demuxed).await)
     );
 
     at_the_end.push(PipelinePacket::Flush);
-    let decoded = decode(&at_the_end).await;
+    let decoded = decode_stereo(&at_the_end).await;
     let flushed_at = decoded
         .iter()
         .position(|packet| matches!(packet, PipelinePacket::Flush))

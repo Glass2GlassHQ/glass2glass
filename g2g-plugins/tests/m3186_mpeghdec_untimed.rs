@@ -7,19 +7,18 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/mpegh_decode.rs"]
+mod mpegh_decode;
 #[path = "common/mpegh_fixtures.rs"]
 mod mpegh_fixtures;
 
-use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::{AsyncElement, PropValue};
-use g2g_plugins::mpeghdec::MpeghDec;
+use g2g_core::frame::{FrameTiming, PipelinePacket};
 
-use collect_sink::CollectSink;
+use mpegh_decode::{decode_mpegh, pcm_bytes, CICP_STEREO};
 use mpegh_fixtures::{
-    data_frames, demux_mp4_audio, demux_ts_mpegh, first_caps, mpegh_fixture, MHA1_MP4, STEREO_MP4,
+    data_frames, demux_mp4_audio, demux_ts_mpegh, mpegh_fixture, MHA1_MP4, STEREO_MP4,
 };
 
-const CICP_STEREO: i64 = 2;
 // one nanosecond for each access unit of these short streams
 const ROUNDING_NS: u64 = 1_000;
 
@@ -29,38 +28,28 @@ struct Decoded {
 }
 
 async fn decode(demuxed: &[PipelinePacket], timed: impl Fn(usize) -> bool) -> Decoded {
-    let mut decoder = MpeghDec::new();
-    decoder
-        .set_property("target-layout", PropValue::Int(CICP_STEREO))
-        .expect("a CICP layout");
-    decoder
-        .configure_pipeline(&first_caps(demuxed).expect("the demuxer announces caps"))
-        .expect("MPEG-H caps");
-    let mut sink = CollectSink::default();
-    for (index, (bytes, timing)) in data_frames(demuxed).into_iter().enumerate() {
-        let timing = if timed(index) {
-            timing
-        } else {
-            FrameTiming {
-                pts_ns: FrameTiming::PTS_NONE,
-                dts_ns: FrameTiming::PTS_NONE,
-                ..timing
-            }
-        };
-        let frame = Frame::from_system_bytes(bytes, timing, 0);
-        decoder
-            .process(PipelinePacket::DataFrame(frame), &mut sink)
-            .await
-            .expect("decode");
+    let mut packets: Vec<PipelinePacket> = demuxed
+        .iter()
+        .filter(|packet| !matches!(packet, PipelinePacket::Segment(_)))
+        .map(PipelinePacket::share)
+        .collect();
+    let frames = packets.iter_mut().filter_map(|packet| match packet {
+        PipelinePacket::DataFrame(frame) => Some(frame),
+        _ => None,
+    });
+    for (index, frame) in frames.enumerate() {
+        if !timed(index) {
+            frame.timing.pts_ns = FrameTiming::PTS_NONE;
+            frame.timing.dts_ns = FrameTiming::PTS_NONE;
+        }
     }
-    decoder
-        .process(PipelinePacket::Eos, &mut sink)
-        .await
-        .expect("drain");
-    let blocks = data_frames(&sink.packets);
+    let decoded = decode_mpegh(&packets, CICP_STEREO).await;
     Decoded {
-        start_times_ns: blocks.iter().map(|(_, timing)| timing.pts_ns).collect(),
-        samples: blocks.into_iter().flat_map(|(bytes, _)| bytes).collect(),
+        start_times_ns: data_frames(&decoded)
+            .iter()
+            .map(|(_, timing)| timing.pts_ns)
+            .collect(),
+        samples: pcm_bytes(&decoded),
     }
 }
 
