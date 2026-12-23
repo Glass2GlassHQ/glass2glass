@@ -128,6 +128,23 @@ struct Client {
     stream: platform::ServerStream,
     /// Acknowledgement bytes that did not complete a command yet.
     partial: Vec<u8>,
+    // the rest of a command the socket had no room for
+    unsent: Vec<u8>,
+}
+
+impl Client {
+    // `false` means the socket is gone
+    fn send_unsent(&mut self) -> bool {
+        while !self.unsent.is_empty() {
+            match self.stream.try_write(&self.unsent) {
+                Ok(0) => return false,
+                Ok(written) => drop(self.unsent.drain(..written)),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
 }
 
 /// A block the sink handed out and the clients that have not acknowledged it.
@@ -188,6 +205,7 @@ impl ShmServer {
             id,
             stream,
             partial: Vec::new(),
+            unsent: Vec::new(),
         });
     }
 
@@ -205,13 +223,13 @@ impl ShmServer {
         }
     }
 
-    /// Read every acknowledgement waiting on a client socket and free the blocks
-    /// they release. A client that closed, errored, or sent something other than
-    /// an acknowledgement is dropped.
-    fn drain_acks(&mut self) {
+    /// Send what a client socket has room for, then read every acknowledgement
+    /// waiting on it and free the blocks they release. A client that closed,
+    /// errored, or sent something other than an acknowledgement is dropped.
+    fn exchange_commands(&mut self) {
         let mut index = 0;
         while index < self.clients.len() {
-            if self.read_acks(index) {
+            if self.clients[index].send_unsent() && self.read_acks(index) {
                 index += 1;
             } else {
                 let client = self.clients.swap_remove(index);
@@ -275,8 +293,13 @@ impl ShmServer {
         }
     }
 
+    // a client that stops reading leaves a command in its queue
+    fn every_client_has_room(&self) -> bool {
+        self.clients.iter().all(|client| client.unsent.is_empty())
+    }
+
     /// Wake on the next thing that can make room: an acknowledgement from a
-    /// client, or a client arriving. An accepted client is attached here, so a
+    /// client, space in the socket of one that had none, or a client arriving. An accepted client is attached here, so a
     /// caller waiting for its first one gets it by waiting.
     async fn wait_for_progress(&mut self) -> Result<(), G2gError> {
         let accepted = {
@@ -286,7 +309,9 @@ impl ShmServer {
             let mut accept = pin!(listener.accept());
             core::future::poll_fn(|cx| {
                 for client in clients.iter() {
-                    if client.stream.poll_read_ready(cx).is_ready() {
+                    let writable =
+                        !client.unsent.is_empty() && client.stream.poll_write_ready(cx).is_ready();
+                    if writable || client.stream.poll_read_ready(cx).is_ready() {
                         return Poll::Ready(Ok(None));
                     }
                 }
@@ -302,54 +327,53 @@ impl ShmServer {
 
     /// Tell every client about the block at `offset`, and remember who owes an
     /// acknowledgement. Frees the block again when nobody took it.
-    async fn send_buffer(&mut self, offset: usize, size: usize) {
-        let command = Command::NewBuffer {
-            area_id: self.area.id(),
-            offset: offset as u64,
-            size: size as u64,
-        }
-        .encode();
-        let mut awaiting = Vec::new();
-        let mut index = 0;
-        while index < self.clients.len() {
-            match self.clients[index].stream.write_all(&command).await {
-                Ok(()) => {
-                    awaiting.push(self.clients[index].id);
-                    index += 1;
-                }
-                Err(_) => {
-                    let client = self.clients.swap_remove(index);
-                    self.forget_client(client.id);
-                }
-            }
-        }
-        if awaiting.is_empty() {
+    fn send_buffer(&mut self, offset: usize, size: usize) {
+        if self.clients.is_empty() {
             self.allocator.free(offset);
             return;
         }
-        self.sent.push(SentBuffer { offset, awaiting });
+        self.sent.push(SentBuffer {
+            offset,
+            awaiting: self.clients.iter().map(|client| client.id).collect(),
+        });
+        self.send_command(Command::NewBuffer {
+            area_id: self.area.id(),
+            offset: offset as u64,
+            size: size as u64,
+        });
+    }
+
+    fn send_command(&mut self, command: Command) {
+        for client in &mut self.clients {
+            client.unsent.extend_from_slice(&command.encode());
+        }
+        self.exchange_commands();
+    }
+
+    async fn wait_until(&mut self, deadline: tokio::time::Instant, settled: fn(&Self) -> bool) {
+        loop {
+            self.exchange_commands();
+            if self.clients.is_empty() || settled(self) {
+                return;
+            }
+            match tokio::time::timeout_at(deadline, self.wait_for_progress()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) | Err(_) => return,
+            }
+        }
     }
 
     /// Let the clients acknowledge what is still out, then tell them the area is
     /// going away.
     async fn close(&mut self) {
         let deadline = tokio::time::Instant::now() + EOS_DRAIN_WINDOW;
-        while !self.sent.is_empty() && !self.clients.is_empty() {
-            self.drain_acks();
-            if self.sent.is_empty() {
-                break;
-            }
-            match tokio::time::timeout_at(deadline, self.wait_for_progress()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) | Err(_) => break,
-            }
-        }
-        let command = Command::CloseShmArea {
+        self.wait_until(deadline, |server| server.sent.is_empty())
+            .await;
+        self.send_command(Command::CloseShmArea {
             area_id: self.area.id(),
-        }
-        .encode();
+        });
+        self.wait_until(deadline, Self::every_client_has_room).await;
         for client in &mut self.clients {
-            let _ = client.stream.write_all(&command).await;
             let _ = client.stream.shutdown().await;
         }
         self.clients.clear();
@@ -444,13 +468,14 @@ impl ShmSink {
         self.frames_sent
     }
 
-    /// Frames given up on because `buffer-time` elapsed with the area full.
+    /// Frames given up on because `buffer-time` elapsed with the area or a
+    /// client's socket full.
     pub fn frames_dropped(&self) -> u64 {
         self.frames_dropped
     }
 
     /// The offset of a block for `size` bytes, or `None` when `buffer-time`
-    /// elapsed with the area still full.
+    /// elapsed with the area or a client's socket still full.
     async fn claim_block(&mut self, size: usize) -> Result<Option<usize>, G2gError> {
         let deadline = self
             .buffer_time_ns
@@ -458,9 +483,11 @@ impl ShmSink {
         let server = self.server.as_mut().ok_or(G2gError::NotConfigured)?;
         loop {
             server.accept_pending().await?;
-            server.drain_acks();
-            if let Some(offset) = server.allocator.alloc(size) {
-                return Ok(Some(offset));
+            server.exchange_commands();
+            if server.every_client_has_room() {
+                if let Some(offset) = server.allocator.alloc(size) {
+                    return Ok(Some(offset));
+                }
             }
             match deadline {
                 None => server.wait_for_progress().await?,
@@ -494,7 +521,7 @@ impl ShmSink {
         };
         let server = self.server.as_mut().ok_or(G2gError::NotConfigured)?;
         server.area.write(offset, bytes).map_err(io_err)?;
-        server.send_buffer(offset, bytes.len()).await;
+        server.send_buffer(offset, bytes.len());
         self.frames_sent += 1;
         Ok(())
     }
@@ -651,7 +678,7 @@ static SINK_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "buffer-time",
         PropKind::Int,
-        "nanoseconds to wait for room in the area before dropping a frame (-1 = wait)",
+        "nanoseconds to wait for room in the area and in every client's socket before dropping a frame (-1 = wait)",
     )
     .with_default(BUFFER_TIME_DISABLED_TEXT)
     .with_range(BUFFER_TIME_DISABLED_TEXT, MAX_INT64_TEXT),

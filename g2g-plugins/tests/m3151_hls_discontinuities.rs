@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dash_fixture::work_dir;
 use hls_discontinuity::{
-    assert_plays_segments, complete_playlist, playlist, AUDIO_FRAMES, DISCONTINUITY, GAP, MAIN,
+    assert_plays_segments, complete_playlist, playlist, AUDIO_UNITS, DISCONTINUITY, GAP, MAIN,
     OTHER_PIDS, OVER_WRAP, STREAMS,
 };
 use http_faults::{serve_answers, Answer};
@@ -65,7 +65,7 @@ async fn a_pinned_pid_moves_to_its_counterpart() {
     let uri = complete_playlist(&dir, &[MAIN, DISCONTINUITY, OTHER_PIDS]);
     let line = format!("hlssrc location={uri} ! tsdemux stream=aac pid=257 ! {{sink}}");
     let presented = presented_frames(&line).await;
-    assert_plays_segments(&presented["audio"], &[0, 1], AUDIO_FRAMES);
+    assert_plays_segments(&presented["audio"], &[0, 1], AUDIO_UNITS);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -135,7 +135,7 @@ async fn a_dash_period_on_new_pids_plays_on() {
 ))]
 #[tokio::test]
 async fn playbin_plays_both_streams_over_discontinuities() {
-    use hls_discontinuity::{SEGMENT_NS, VIDEO_FRAMES};
+    use hls_discontinuity::{AUDIO_FRAMES, SEGMENT_NS, VIDEO_FRAMES};
     let dir = work_dir("m3151", "playbin");
     let entries = [
         OVER_WRAP,
@@ -146,7 +146,11 @@ async fn playbin_plays_both_streams_over_discontinuities() {
         DISCONTINUITY,
         MAIN,
     ];
-    let uri = complete_playlist(&dir, &entries);
+    let variant = complete_playlist(&dir, &entries);
+    let master = dir.join("master.m3u8");
+    let stream = "#EXT-X-STREAM-INF:BANDWIDTH=300000,CODECS=\"avc1.42c01e,mp4a.40.2\"";
+    std::fs::write(&master, format!("#EXTM3U\n{stream}\n{variant}\n")).unwrap();
+    let uri = file_uri(&master);
     let presented = presented_frames(&separate_audio::playbin_line(&uri)).await;
     assert_plays_segments(&presented["video"], &[0, 2, 3], VIDEO_FRAMES);
     for segment in [0, 2, 3] {
