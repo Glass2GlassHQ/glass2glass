@@ -136,6 +136,18 @@ impl AudioRate {
         Ok((*format, *channels, *sample_rate))
     }
 
+    // a new format or rate starts a new count of samples where the last one ended
+    fn adopt_input(&mut self, caps: &Caps) -> Result<(), G2gError> {
+        let input = self.accept_input(caps)?;
+        if let Some((_, _, last_rate)) = self.input.filter(|last| *last != input) {
+            self.base_pts = self.expected_pts(last_rate);
+            self.next_sample = 0;
+        }
+        self.input = Some(input);
+        self.channel_layout = declared_layout(caps)?;
+        Ok(())
+    }
+
     /// Timestamp the next output sample belongs at.
     fn expected_pts(&self, rate: u32) -> Option<u64> {
         self.base_pts
@@ -234,8 +246,7 @@ impl AsyncElement for AudioRate {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.input = Some(self.accept_input(absolute_caps)?);
-        self.channel_layout = declared_layout(absolute_caps)?;
+        self.adopt_input(absolute_caps)?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -312,16 +323,7 @@ impl AsyncElement for AudioRate {
                     self.emit_frame(frame.domain, samples, rate, source, out)
                         .await?;
                 }
-                PipelinePacket::CapsChanged(c) => {
-                    let new_input = self.accept_input(&c)?;
-                    if self.input != Some(new_input) {
-                        // a new format or rate ends the run: the sample grid
-                        // it was counted on is gone.
-                        self.input = Some(new_input);
-                        self.base_pts = None;
-                        self.next_sample = 0;
-                    }
-                }
+                PipelinePacket::CapsChanged(c) => self.adopt_input(&c)?,
                 PipelinePacket::Flush => {
                     self.base_pts = None;
                     self.next_sample = 0;
@@ -330,7 +332,10 @@ impl AsyncElement for AudioRate {
                     out.push(PipelinePacket::Flush).await?;
                 }
                 PipelinePacket::Segment(seg) => {
-                    self.segment_start = Some(seg.start);
+                    // a run that is under way goes on from the next frame, wherever the segment starts
+                    self.segment_start = self.base_pts.is_none().then_some(seg.start);
+                    self.base_pts = None;
+                    self.next_sample = 0;
                     out.push(PipelinePacket::Segment(seg)).await?;
                 }
                 // the transform arm forwards EOS.
