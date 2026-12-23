@@ -23,7 +23,7 @@
 //! instead, unless the gap exceeds `max-silence-time`.
 //!
 //! Alignment is measured against each frame's pts, not its running time: g2g
-//! forwards the [`Segment`](g2g_core::segment::Segment) unchanged, and the two
+//! forwards the [`Segment`] unchanged, and the two
 //! coincide for the ordinary rate-1 segment starting at 0. A new `Segment` ends
 //! the pending buffer and restarts the grid, like a discontinuity. Reverse
 //! playback is out of scope.
