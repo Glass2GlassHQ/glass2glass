@@ -454,6 +454,10 @@ impl<B: HardwareDecoder> HardwareDec<B> {
             if let Some(stamp) = stamp {
                 self.input_stamps.insert(timing.pts_ns, stamp);
             }
+            // the reorder buffer releases every earlier picture ahead of this one
+            if meta.is_keyframe {
+                self.held_pictures.start_sequence();
+            }
             self.held_pictures.fed(timing.pts_ns);
             let release = self.reorder.push(
                 &meta,

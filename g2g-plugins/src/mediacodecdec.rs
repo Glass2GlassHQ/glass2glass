@@ -433,7 +433,7 @@ impl MediaCodecDec {
         }
         self.input_stamps.insert(pts_ns, stamp);
         if pts_ns != FrameTiming::PTS_NONE {
-            self.held.fed(pts_ns);
+            self.held.fed_access_unit(self.codec, au, pts_ns);
         }
         self.queue_input(au, pts_ns / 1000, 0)?;
         self.pump_output(out, false)

@@ -323,7 +323,8 @@ impl AsyncElement for OpenH264Dec {
                         .require_system_slice(short_type_name::<Self>())?;
                     let pts_ns = frame.timing.pts_ns;
                     if pts_ns != FrameTiming::PTS_NONE {
-                        self.held.fed(pts_ns);
+                        self.held
+                            .fed_access_unit(VideoCodec::H264, access_unit, pts_ns);
                         self.input_stamps.insert(pts_ns, InputStamp::of(&frame));
                     }
                     let sps = sequence_parameter_set(access_unit);

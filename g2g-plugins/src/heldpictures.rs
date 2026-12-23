@@ -6,7 +6,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 
 #[derive(Debug, Default)]
 pub(crate) struct HeldPictures {
-    // how many units with each pts a decoder has taken and not yet output, before and after each jump back in time
+    // how many units with each pts a decoder has taken and not yet output, a map for each sequence
     pending_pts: VecDeque<BTreeMap<u64, usize>>,
     // the last pts to leave the newest map
     latest_output: Option<u64>,
@@ -23,11 +23,39 @@ impl HeldPictures {
         self.most_held = self.most_held.max(self.held());
         let jumps_back = self.latest_output.is_some_and(|latest| pts_ns < latest);
         if jumps_back || self.pending_pts.is_empty() {
-            self.pending_pts.push_back(BTreeMap::new());
-            self.latest_output = None;
+            self.start_sequence();
         }
         let newest = self.pending_pts.back_mut().expect("just filled");
         *newest.entry(pts_ns).or_default() += 1;
+    }
+
+    pub(crate) fn start_sequence(&mut self) {
+        // decoders output everything from before an IDR ahead of it, wherever its pts is
+        if self
+            .pending_pts
+            .back()
+            .is_none_or(|newest| !newest.is_empty())
+        {
+            self.pending_pts.push_back(BTreeMap::new());
+        }
+        self.latest_output = None;
+    }
+
+    #[cfg(any(
+        all(target_os = "linux", feature = "openh264"),
+        all(target_os = "android", feature = "mediacodec")
+    ))]
+    pub(crate) fn fed_access_unit(
+        &mut self,
+        codec: g2g_core::VideoCodec,
+        access_unit: &[u8],
+        pts_ns: u64,
+    ) {
+        use crate::annexb::{nal_units_any, nal_units_start_coded_video_sequence};
+        if nal_units_start_coded_video_sequence(codec, nal_units_any(access_unit)) {
+            self.start_sequence();
+        }
+        self.fed(pts_ns);
     }
 
     #[cfg(all(target_os = "linux", feature = "openh264"))]

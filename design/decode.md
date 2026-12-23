@@ -238,7 +238,9 @@ not the PTS of its own access unit, as gst's video decoder base class does. MP4s
 written with no composition offsets stamp a B-frame stream in decode order, and
 pictures taking their own PTS would leave with timestamps going backwards, which
 a sink drops as late. `openh264dec` and `mediacodecdec` stamp their pictures the same
-way, all through `HeldPictures`, which counts repeated PTS values.
+way, all through `HeldPictures`, which counts repeated PTS values. A picture that
+starts a coded video sequence, as an IDR does, takes its PTS after every picture fed
+before it, so a jump back in time mixes no timestamps (`m3184_decoder_backward_jump`).
 `vtdecode` gets pictures from VideoToolbox in decode order, each with its own PTS,
 and holds as many as the SPS says can be reordered. `HeldPictures` gives the order
 they leave in: a PTS below the last output starts another pass, and the pictures of
