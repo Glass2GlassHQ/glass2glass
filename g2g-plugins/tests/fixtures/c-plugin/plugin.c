@@ -32,6 +32,8 @@
 typedef struct {
     uint64_t seen;
     int enabled;
+    uint64_t finished;
+    uint64_t reset;
 } Counter;
 
 static void *counter_create(void) {
@@ -94,23 +96,9 @@ static void release_frame(G2gPacket *packet) {
     packet->tag = G2G_PACKET_NONE;
 }
 
-static G2gFuture counter_process(void *elem, G2gPacket packet, G2gOutputSink out) {
-    Counter *c = (Counter *)elem;
+static G2gFuture push_packet(G2gPacket packet, G2gOutputSink out) {
     G2gFuture future;
-    PushState *state;
-
-    if (packet.tag == G2G_PACKET_DATA_FRAME) {
-        c->seen += 1;
-        if (!c->enabled) {
-            release_frame(&packet);
-        }
-    } else if (packet.tag == G2G_PACKET_EOS) {
-        /* The runner emits the pipeline's single EOS; a transform must not push
-         * one of its own. */
-        packet.tag = G2G_PACKET_NONE;
-    }
-
-    state = (PushState *)calloc(1, sizeof *state);
+    PushState *state = (PushState *)calloc(1, sizeof *state);
     if (state) {
         state->packet = packet;
         state->sink = out;
@@ -123,6 +111,37 @@ static G2gFuture counter_process(void *elem, G2gPacket packet, G2gOutputSink out
     future.drop = push_drop;
     return future;
 }
+
+static G2gFuture counter_process(void *elem, G2gPacket packet, G2gOutputSink out) {
+    Counter *c = (Counter *)elem;
+
+    if (packet.tag == G2G_PACKET_DATA_FRAME) {
+        c->seen += 1;
+        if (!c->enabled) {
+            release_frame(&packet);
+        }
+    } else if (packet.tag == G2G_PACKET_EOS) {
+        /* The runner emits the pipeline's single EOS; a transform must not push
+         * one of its own. */
+        packet.tag = G2G_PACKET_NONE;
+    }
+
+    return push_packet(packet, out);
+}
+
+/* --- timeline ----------------------------------------------------------- */
+
+#ifndef G2G_PLUGIN_BEFORE_TIMELINE_ENTRIES
+static G2gFuture counter_finish_timeline(void *elem, G2gOutputSink out) {
+    G2gPacket nothing;
+    ((Counter *)elem)->finished += 1;
+    memset(&nothing, 0, sizeof nothing);
+    nothing.tag = G2G_PACKET_NONE;
+    return push_packet(nothing, out);
+}
+
+static void counter_reset_timeline(void *elem) { ((Counter *)elem)->reset += 1; }
+#endif
 
 /* --- properties --------------------------------------------------------- */
 
@@ -160,6 +179,16 @@ static G2gStatus counter_get_property(void *elem, G2gStr name, G2gPropValue *out
         out->body.uinteger = c->seen;
         return G2G_STATUS_OK;
     }
+    if (name_is(name, "finished")) {
+        out->kind = G2G_PROP_UINT;
+        out->body.uinteger = c->finished;
+        return G2G_STATUS_OK;
+    }
+    if (name_is(name, "reset")) {
+        out->kind = G2G_PROP_UINT;
+        out->body.uinteger = c->reset;
+        return G2G_STATUS_OK;
+    }
     if (name_is(name, "enabled")) {
         out->kind = G2G_PROP_BOOL;
         out->body.boolean = c->enabled ? 1u : 0u;
@@ -178,6 +207,10 @@ static const G2gPropertySpec PROPERTIES[] = {
      {NULL, 0}},
     {G2G_STR("enabled"), G2G_PROP_BOOL, 1u, 1u, 0u,
      G2G_STR("forward frames; drop them when false"), G2G_STR("true")},
+    {G2G_STR("finished"), G2G_PROP_UINT, 1u, 0u, 0u, G2G_STR("calls of finish_timeline"),
+     {NULL, 0}},
+    {G2G_STR("reset"), G2G_PROP_UINT, 1u, 0u, 0u, G2G_STR("calls of reset_timeline"),
+     {NULL, 0}},
 };
 
 /* `struct_size` deliberately stops before the reserved slots, so this element
@@ -199,7 +232,31 @@ static const G2gElementVtable VTABLE = {
 #endif
 };
 
+/* The whole table, with bytes behind it that are no function pointers. */
+static const struct {
+    G2gElementVtable vtable;
+    uintptr_t behind[2];
+} WHOLE = {
+    {
+        sizeof(G2gElementVtable),
+        1u,
+        counter_process,
+        counter_destroy,
+        NULL,
+        NULL,
+        counter_set_property,
+        counter_get_property,
+        {NULL, NULL, NULL, NULL, NULL, NULL},
+#ifndef G2G_PLUGIN_BEFORE_TIMELINE_ENTRIES
+        counter_finish_timeline,
+        counter_reset_timeline,
+#endif
+    },
+    {UINTPTR_MAX, UINTPTR_MAX},
+};
+
 static G2gStatus register_elements(const G2gRegistrar *registrar) {
+    G2gStatus status;
     G2gElementRegistration element;
     if (!registrar) {
         return G2G_STATUS_ERROR;
@@ -218,11 +275,18 @@ static G2gStatus register_elements(const G2gRegistrar *registrar) {
     element.property_count = sizeof PROPERTIES / sizeof PROPERTIES[0];
     element.vtable = &VTABLE;
     element.create = counter_create;
+    status = registrar->register_element(registrar->ctx, &element);
+    if (status != G2G_STATUS_OK) {
+        return status;
+    }
+    element.name = (G2gStr)G2G_STR("ctimeline");
+    element.vtable = &WHOLE.vtable;
     return registrar->register_element(registrar->ctx, &element);
 }
 
 static const G2gCapability CAPABILITIES[] = {
     {G2G_ELEMENT_TRANSFORM, 0u, G2G_STR("cpasser")},
+    {G2G_ELEMENT_TRANSFORM, 0u, G2G_STR("ctimeline")},
 };
 
 G2G_PLUGIN_EXPORT const G2gPluginDescriptor g2g_plugin_v2_descriptor = {

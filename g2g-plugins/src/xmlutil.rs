@@ -75,10 +75,21 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 
 /// An `xs:dateTime` as nanoseconds since the Unix epoch: `CCYY-MM-DDThh:mm:ss`
 /// with optional fractional seconds and an optional `Z` or `±hh:mm` zone. No
-/// zone means UTC. `None` for anything malformed, so a bad manifest gives no
-/// live edge instead of a wrong one.
+/// zone means UTC. `None` for anything malformed.
+#[cfg(feature = "onvif")]
+pub fn parse_utc_time(text: &str) -> Option<i64> {
+    let (seconds, nanoseconds) = parse_date_time(text)?;
+    seconds.checked_mul(NANOS_PER_SEC)?.checked_add(nanoseconds)
+}
+
+#[cfg(any(feature = "dash", feature = "speke"))]
+pub(crate) fn parse_xs_datetime(text: &str) -> Option<f64> {
+    let (seconds, nanoseconds) = parse_date_time(text)?;
+    Some(seconds as f64 + nanoseconds as f64 / NANOS_PER_SEC as f64)
+}
+
 #[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
-pub(crate) fn parse_utc_time(text: &str) -> Option<i64> {
+fn parse_date_time(text: &str) -> Option<(i64, i64)> {
     let text = text.trim();
     let (date, rest) = text.split_once('T')?;
     let mut ymd = date.splitn(3, '-');
@@ -117,15 +128,10 @@ pub(crate) fn parse_utc_time(text: &str) -> Option<i64> {
     }
 
     let days = days_from_civil(year.into(), month, day);
-    let secs = days
-        .checked_mul(SECS_PER_DAY)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?
-        .checked_sub(zone_secs)?;
-    secs.checked_mul(NANOS_PER_SEC)?
-        .checked_add(parse_fraction_nanos(fraction_text)?)
+    let seconds = days * SECS_PER_DAY + hour * 3_600 + minute * 60 + second - zone_secs;
+    Some((seconds, parse_fraction_nanos(fraction_text)?))
 }
 
-/// An unsigned number, without the sign `parse` takes.
 #[cfg(any(feature = "dash", feature = "speke", feature = "onvif"))]
 fn digits(text: &str) -> Option<u32> {
     let all_digits = text.bytes().all(|byte| byte.is_ascii_digit());
@@ -161,15 +167,6 @@ fn parse_zone_offset_secs(text: &str) -> Option<i64> {
     Some(sign * (hours * 3_600 + minutes * 60))
 }
 
-/// [`parse_utc_time`] in seconds.
-#[cfg(any(feature = "dash", feature = "speke"))]
-pub(crate) fn parse_xs_datetime(text: &str) -> Option<f64> {
-    let unix_nanos = parse_utc_time(text)?;
-    let whole_seconds = unix_nanos.div_euclid(NANOS_PER_SEC) as f64;
-    let nanoseconds = unix_nanos.rem_euclid(NANOS_PER_SEC) as f64;
-    Some(whole_seconds + nanoseconds / NANOS_PER_SEC as f64)
-}
-
 /// Format a UNIX timestamp as an ISO-8601 UTC `xsd:dateTime` (no fractional
 /// seconds, `Z` zone), the form ONVIF expects for `Created`.
 #[cfg(feature = "onvif")]
@@ -199,11 +196,11 @@ pub(crate) fn iso8601_utc_us(unix_us: u64) -> String {
 
 #[cfg(all(test, any(feature = "dash", feature = "speke", feature = "onvif")))]
 mod tests {
-    use super::parse_utc_time;
+    use super::parse_date_time;
 
     #[test]
     fn a_number_with_a_second_sign_is_refused() {
-        assert!(parse_utc_time("2008-10-10T12:24:57-05:00").is_some());
+        assert!(parse_date_time("2008-10-10T12:24:57-05:00").is_some());
         for text in [
             "2008-10-10T12:24:57+-5:00",
             "2008-10-10T12:24:57++5:00",
@@ -211,7 +208,15 @@ mod tests {
             "2008-+1-10T12:24:57Z",
             "2008-10-10T+1:24:57Z",
         ] {
-            assert_eq!(parse_utc_time(text), None, "{text}");
+            assert_eq!(parse_date_time(text), None, "{text}");
         }
+    }
+
+    #[cfg(any(feature = "dash", feature = "speke"))]
+    #[test]
+    fn years_outside_the_range_of_i64_nanoseconds_are_read() {
+        let seconds = |text| super::parse_xs_datetime(text).unwrap();
+        assert_eq!(seconds("9999-12-31T23:59:59Z"), 253_402_300_799.0);
+        assert_eq!(seconds("0001-01-01T00:00:00Z"), -62_135_596_800.0);
     }
 }

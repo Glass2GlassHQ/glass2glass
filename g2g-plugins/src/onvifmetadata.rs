@@ -66,6 +66,7 @@ use g2g_core::{
 
 use crate::st2038ancdemux::{forward_to_every_port, push_to_ports};
 use crate::st2038extractor::{extractor_ports, name_extractor_ports, ports_where, ExtractorPort};
+pub use crate::xmlutil::parse_utc_time;
 
 /// The ONVIF schema namespace every scene-description element lives in.
 /// Elements are matched by namespace and local name, never by the `tt:` prefix
@@ -197,10 +198,6 @@ impl ParsedMetadata {
         self.frames.len() >= MAX_FRAMES_PER_DOCUMENT
             && self.events.len() >= MAX_EVENT_MESSAGES_PER_DOCUMENT
     }
-}
-
-pub fn parse_utc_time(text: &str) -> Option<i64> {
-    crate::xmlutil::parse_utc_time(text)
 }
 
 // ---- document parsing ----

@@ -321,8 +321,6 @@ pub(crate) fn accept_offer_sdp(rtc: &mut Rtc, offer_sdp: &str) -> Result<SdpAnsw
         .map_err(|e| format!("offer rejected: {e:?}\n{offer_sdp}"))
 }
 
-/// The payload type to send `codec` with on `mid`, `None` before the m-line is
-/// negotiated or when the peer does not take the codec.
 pub(crate) fn send_payload_type(rtc: &mut Rtc, mid: Mid, codec: Codec) -> Option<Pt> {
     let writer = rtc.writer(mid)?;
     // str0m sends H.264 as STAP-A and FU-A, which Chrome drops on a packetization-mode=0 payload type

@@ -1009,9 +1009,6 @@ impl Mp4DemuxN {
         self.progressive.is_none() && self.fragmented != Some(true)
     }
 
-    /// Take the tracks of a `moov` that has just parsed: find each port's track,
-    /// announce the `StreamCollection`, apply a selection made ahead of it and
-    /// post the tags, which name stream ids and go to the ports of their tracks.
     fn take_header(&mut self, tracks: &[TrackHeader]) -> Result<(), G2gError> {
         self.resolve_ports(tracks)?;
         if self.bus.is_some() {

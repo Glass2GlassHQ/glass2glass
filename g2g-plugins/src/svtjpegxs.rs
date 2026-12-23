@@ -307,7 +307,6 @@ fn interlace_of(fields_per_frame: u32) -> g2g_core::Interlace {
     }
 }
 
-/// `caps` with the colour and pixel shape of `input`, which no codestream has.
 fn with_display_fields_of(input: &Caps, mut caps: Caps) -> Caps {
     if let (
         Caps::RawVideo {

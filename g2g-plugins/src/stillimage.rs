@@ -72,15 +72,12 @@ pub(crate) fn rgba_byte_size(width: u32, height: u32) -> Result<usize, G2gError>
     packed_byte_size(width, height, 4)
 }
 
-/// What a still's file does not carry: the fields of its input caps that the
-/// decoded picture has too.
 #[derive(Clone, Debug)]
 struct StreamFields {
     framerate: Rate,
     pixel_aspect: PixelAspect,
 }
 
-/// The constraint of a decoder from the still format `codec` to `format`.
 pub(crate) fn still_decoder_constraint(
     codec: VideoCodec,
     format: RawVideoFormat,
@@ -119,7 +116,6 @@ pub(crate) struct StillImageOutput {
 }
 
 impl StillImageOutput {
-    /// Take the input caps, which must be the still format `codec`.
     pub(crate) fn configure(&mut self, caps: &Caps, codec: VideoCodec) -> Result<(), G2gError> {
         let Caps::CompressedVideo {
             codec: input_codec,

@@ -2,8 +2,6 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-//! The bytes of an AV1 or AV2 stream on their way into temporal units.
-
 use alloc::vec::Vec;
 
 use g2g_core::{FrameTiming, G2gError};
@@ -25,7 +23,6 @@ impl PendingUnits {
         self.starts.last().map_or(0, |&(start, _)| start)
     }
 
-    /// Take the units left at the end of the stream, an error inside an OBU.
     pub(crate) fn finish(&mut self) -> Result<Vec<TimedTemporalUnit>, G2gError> {
         if self.walked != self.bytes.len() {
             return Err(G2gError::CapsMismatch);
@@ -33,7 +30,6 @@ impl PendingUnits {
         Ok(self.split_off(self.bytes.len()))
     }
 
-    /// Take the units that end by `complete_through`.
     pub(crate) fn split_off(&mut self, complete_through: usize) -> Vec<TimedTemporalUnit> {
         let complete_count = self
             .starts
