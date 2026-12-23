@@ -24,7 +24,7 @@ use stream_events::verdict::Difference::{
     ShowsNewestOverlay, WritesOneFile,
 };
 use stream_events::verdict::On::{Every, Only};
-use stream_events::verdict::Reason::{Deliberate, NewBug};
+use stream_events::verdict::Reason::Deliberate;
 use stream_events::verdict::{known, Known, Verdicts};
 
 // the streams on the two inputs
@@ -111,7 +111,12 @@ const KNOWN: &[Known<Scenario>] = &[
         Every,
         Deliberate(OwnTimeline),
     ),
-    known("avimux", Scenario::CapsChange, Every, NewBug),
+    known(
+        "avimux",
+        Scenario::CapsChange,
+        Every,
+        Deliberate(RefusesNewCaps),
+    ),
     known(
         "avimux",
         Scenario::FlushingSeek,
