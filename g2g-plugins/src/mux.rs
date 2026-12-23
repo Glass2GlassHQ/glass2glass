@@ -408,7 +408,7 @@ impl InputPriming {
         self.timelines[input].shift_ns() - i128::from(zero_ns)
     }
 
-    #[cfg(feature = "metadata")]
+    #[cfg(all(feature = "std", feature = "metadata"))]
     pub(crate) fn has_frame(&self, input: usize) -> bool {
         self.first_media_ns[input].is_some()
     }

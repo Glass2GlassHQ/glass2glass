@@ -72,18 +72,6 @@ impl<T> Default for MuxInput<T> {
 }
 
 impl<T> MuxInput<T> {
-    pub(crate) fn note_segment(&mut self, segment: Segment) {
-        let last = self.segment;
-        if follow_segment(&mut self.segment, segment) {
-            let shift_ns = shift_onto(last, self.segment.as_ref());
-            self.quiet = self.quiet.map(|quiet| quiet.shifted_by(shift_ns));
-        }
-    }
-
-    pub(crate) fn segment(&self) -> Option<OpenedSegment> {
-        self.segment
-    }
-
     pub(crate) fn push(&mut self, timing: FrameTiming, payload: T) {
         self.queue.push_back(QueuedPayload {
             timing,
@@ -127,6 +115,21 @@ impl<T> MuxInput<T> {
     pub(crate) fn quiet_under(&self, followed: Option<&OpenedSegment>) -> Option<QuietPeriod> {
         let shift_ns = shift_onto(self.segment, followed);
         self.quiet.map(|quiet| quiet.shifted_by(shift_ns))
+    }
+}
+
+#[cfg(feature = "std")]
+impl<T> MuxInput<T> {
+    pub(crate) fn note_segment(&mut self, segment: Segment) {
+        let last = self.segment;
+        if follow_segment(&mut self.segment, segment) {
+            let shift_ns = shift_onto(last, self.segment.as_ref());
+            self.quiet = self.quiet.map(|quiet| quiet.shifted_by(shift_ns));
+        }
+    }
+
+    pub(crate) fn segment(&self) -> Option<OpenedSegment> {
+        self.segment
     }
 
     // a graph with a muxer reads nothing more from an input after its Eos
