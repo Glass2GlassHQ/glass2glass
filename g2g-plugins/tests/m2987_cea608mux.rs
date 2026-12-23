@@ -6,13 +6,16 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/scripted_source.rs"]
+mod scripted_source;
 
 use collect_sink::CollectSink;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::runtime::{parse_launch, run_graph};
+use g2g_core::runtime::{parse_launch, run_graph, SourceFactory};
 use g2g_core::{Caps, ClosedCaptionFormat, MultiInputElement, PipelineClock, PropError, PropValue};
 use g2g_plugins::cea608mux::Cea608Mux;
 use g2g_plugins::registry::default_registry;
+use scripted_source::ScriptedSource;
 
 const RAW: Caps = Caps::ClosedCaption {
     format: ClosedCaptionFormat::Cea608Raw,
@@ -247,4 +250,65 @@ async fn a_launch_line_names_the_pads_by_channel() {
     assert!(written
         .chunks(6)
         .all(|frame| frame[0] == 0x80 && frame[3..] == [0x00, 0x80, 0x80]));
+}
+
+// the byte pairs `12`, `23`, `34`, `45` with no timestamp, as gst's filesrc sends them
+fn raw_pairs() -> ScriptedSource {
+    let timing = FrameTiming {
+        pts_ns: FrameTiming::PTS_NONE,
+        ..FrameTiming::default()
+    };
+    let packets = (0..4)
+        .map(|index| Frame::from_system_bytes(field_2(index).1, timing, index.into()))
+        .map(PipelinePacket::DataFrame)
+        .collect();
+    ScriptedSource { caps: RAW, packets }
+}
+
+// the same pairs through gst-launch-1.0 1.28.10:
+// `filesrc blocksize=2 ! closedcaption/x-cea-608,format=raw ! m.<pad> cea608mux name=m ! filesink`
+#[tokio::test]
+async fn one_linked_pad_writes_the_field_it_is_named_for() {
+    let both_fields_per_frame = "framerate=25/1";
+    for (pad, properties, sent_by_gst) in [
+        (
+            "cc3",
+            "",
+            "8080800031328080800032b380808000b3348080800034b5",
+        ),
+        (
+            "cc3",
+            both_fields_per_frame,
+            "8080800031328080800032b380808000b3348080800034b5",
+        ),
+        ("cc1", "", "8031320080808032b300808080b3340080808034b5"),
+        (
+            "cc1",
+            both_fields_per_frame,
+            "8031320080808032b300808080b3340080808034b5008080",
+        ),
+        ("", "", "8031320080808032b300808080b3340080808034b5"),
+    ] {
+        let written = written_by_launch(&format!("m.{pad} cea608mux name=m {properties}")).await;
+        assert_eq!(written, sent_by_gst, "{pad} {properties}");
+    }
+}
+
+async fn written_by_launch(mux: &str) -> String {
+    let mut registry = default_registry();
+    registry.register_source(SourceFactory::new(
+        "rawpairs",
+        RAW,
+        || Box::new(raw_pairs()),
+    ));
+    let output = std::env::temp_dir().join(format!("g2g-m2987-one-{}", std::process::id()));
+    let line =
+        format!("rawpairs ! {mux} ! filesink location={}", output.display()).replace('\\', "/");
+    let graph = parse_launch(&registry, &line).unwrap_or_else(|e| panic!("{line}: {e}"));
+    run_graph(graph, &ZeroClock, 4)
+        .await
+        .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+    let written = std::fs::read(&output).unwrap();
+    std::fs::remove_file(&output).ok();
+    written.iter().map(|byte| format!("{byte:02x}")).collect()
 }

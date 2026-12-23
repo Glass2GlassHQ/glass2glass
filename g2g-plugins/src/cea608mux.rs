@@ -72,10 +72,11 @@ struct OutputFrame {
     end_ns: u64,
 }
 
-// `cc1` is input 0 and line-21 field 1, `cc3` input 1 and field 2
 #[derive(Debug)]
 pub struct Cea608Mux {
     inputs: Vec<MuxInput<Vec<CcTriple>>>,
+    // per input, 0 for `cc1` and 1 for `cc3`
+    fields: Vec<usize>,
     waiting: [VecDeque<CcTriple>; FIELDS],
     framerate: (u32, u32),
     start_time_selection: StartTimeSelection,
@@ -92,6 +93,7 @@ impl Cea608Mux {
     pub fn new(inputs: usize) -> Self {
         Self {
             inputs: (0..inputs).map(|_| MuxInput::default()).collect(),
+            fields: (0..inputs).collect(),
             waiting: Default::default(),
             framerate: FRAME_RATES[0],
             start_time_selection: StartTimeSelection::Zero,
@@ -140,12 +142,12 @@ impl Cea608Mux {
     }
 
     fn take_pairs_before(&mut self, end_ns: u64) {
-        for (input, waiting) in self.inputs.iter_mut().zip(&mut self.waiting) {
+        for (input, &field) in self.inputs.iter_mut().zip(&self.fields) {
             while let Some(queued) = input
                 .queue
                 .pop_front_if(|queued| queued.timing.pts_ns < end_ns)
             {
-                waiting.extend(queued.payload);
+                self.waiting[field].extend(queued.payload);
             }
         }
     }
@@ -203,11 +205,12 @@ impl Cea608Mux {
     }
 
     fn queue(&mut self, input: usize, timing: FrameTiming, payload: &[u8], now_ns: Option<u64>) {
-        let mut pairs = parse_cea608_raw(payload, input as u8);
+        let field = self.fields[input];
+        let mut pairs = parse_cea608_raw(payload, field as u8);
         // padding is written again wherever a field has nothing to send
         pairs.retain(|pair| (pair.b0 | pair.b1) & 0x7F != 0);
         let Some(pts_ns) = timing.pts() else {
-            self.waiting[input].extend(pairs);
+            self.waiting[field].extend(pairs);
             return;
         };
         if self.frames_sent == 0 {
@@ -239,7 +242,13 @@ impl MultiInputElement for Cea608Mux {
     }
 
     fn input_pad_index(&self, request: &PadRequest, _ordinal: usize) -> Option<usize> {
-        (request.kind == PadKind::Any).then_some(request.index)
+        // the pad of field 2 is the only input when nothing is linked to that of field 1
+        (request.kind == PadKind::Any && request.index < FIELDS)
+            .then(|| request.index.min(self.inputs.len() - 1))
+    }
+
+    fn set_input_pad_request(&mut self, input: usize, request: &PadRequest) {
+        self.fields[input] = request.index;
     }
 
     fn tick_interval_ns(&self) -> Option<u64> {
@@ -364,7 +373,7 @@ impl MultiInputElement for Cea608Mux {
                 PipelinePacket::Segment(_) if input != 0 => return Ok(()),
                 PipelinePacket::Flush => {
                     self.inputs[input] = MuxInput::default();
-                    self.waiting[input].clear();
+                    self.waiting[self.fields[input]].clear();
                     // the first input's flush restarts the output
                     if input != 0 {
                         return Ok(());

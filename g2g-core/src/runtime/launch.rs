@@ -4569,6 +4569,7 @@ fn build_graph(
                 if core::mem::replace(&mut used[idx], true) {
                     return Err(ParseError::DuplicateInputPad(spec.name.clone()));
                 }
+                mux.set_input_pad_request(idx, req);
                 mux_pad_of_link[k] = Some(idx as u8);
             }
             let typed_bare =

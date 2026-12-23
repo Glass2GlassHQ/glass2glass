@@ -512,6 +512,7 @@ pub trait DynMultiInputElement: ElementBound {
     /// Dyn-safe mirror of [`MultiInputElement::input_pad_index`]: map a
     /// named request pad to the concrete input index, for the launch parser.
     fn input_pad_index(&self, req: &PadRequest, ordinal: usize) -> Option<usize>;
+    fn set_input_pad_request(&mut self, input: usize, request: &PadRequest);
     fn caps_constraint_as_input(&self, input: usize) -> CapsConstraint<'_>;
     fn caps_constraint_for_output(&self) -> Result<CapsConstraint<'_>, G2gError>;
     /// Dyn-safe mirror of [`MultiInputElement::input_domains`]. Default
@@ -665,6 +666,10 @@ impl<T: MultiInputElement> DynMultiInputElement for T {
 
     fn input_pad_index(&self, req: &PadRequest, ordinal: usize) -> Option<usize> {
         MultiInputElement::input_pad_index(self, req, ordinal)
+    }
+
+    fn set_input_pad_request(&mut self, input: usize, request: &PadRequest) {
+        MultiInputElement::set_input_pad_request(self, input, request);
     }
 
     fn caps_constraint_as_input(&self, input: usize) -> CapsConstraint<'_> {
@@ -903,6 +908,10 @@ impl MultiInputElement for MuxRef<'_> {
         self.0.input_pad_index(req, ordinal)
     }
 
+    fn set_input_pad_request(&mut self, input: usize, request: &PadRequest) {
+        self.0.set_input_pad_request(input, request);
+    }
+
     fn accepts_runtime_input(&self, pad: usize, caps: &Caps) -> bool {
         self.0.accepts_runtime_input(pad, caps)
     }
@@ -1024,6 +1033,10 @@ impl<'b> DynMultiInputElement for &'b mut (dyn DynMultiInputElement + 'b) {
 
     fn input_pad_index(&self, req: &PadRequest, ordinal: usize) -> Option<usize> {
         (**self).input_pad_index(req, ordinal)
+    }
+
+    fn set_input_pad_request(&mut self, input: usize, request: &PadRequest) {
+        (**self).set_input_pad_request(input, request);
     }
 
     fn caps_constraint_as_input(&self, input: usize) -> CapsConstraint<'_> {

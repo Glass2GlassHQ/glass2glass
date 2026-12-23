@@ -1039,6 +1039,13 @@ pub trait MultiInputElement: ElementBound {
         }
     }
 
+    /// The pad name a launch line gave input `input`, set once before negotiation
+    /// for each input linked by name. [`input_pad_index`](Self::input_pad_index)
+    /// maps a name to an input. An element whose inputs differ by more than their
+    /// index stores here what this one is, such as `cea608mux`, whose only input is
+    /// field 2 when just `cc3` is linked. Default: ignored.
+    fn set_input_pad_request(&mut self, _input: usize, _request: &PadRequest) {}
+
     /// Whether this element takes another input at runtime, asked before a
     /// source added through
     /// [`DynamicFaninHandle::add_input`](crate::runtime::DynamicFaninHandle::add_input)

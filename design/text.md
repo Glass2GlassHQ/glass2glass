@@ -547,7 +547,7 @@ clears the reserved bit A/53 sets in the `cc_data` header
 ### cea608mux
 
 `cea608mux` (`Cea608Mux`) joins the bare byte pairs of the two line-21 fields into
-one S334-1A stream: `m.cc1` takes field 1, `m.cc3` field 2. It writes one output
+one S334-1A stream: `m.cc1` takes field 1, `m.cc3` field 2, and either can be linked alone. It writes one output
 frame per period of `framerate` from time zero on. Above 30 fps a frame has one
 field's pair and the fields take turns, otherwise it has both. A field with nothing
 to send gets padding, and a payload of several pairs is spread over the frames
