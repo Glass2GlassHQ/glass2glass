@@ -616,8 +616,11 @@ pub(crate) async fn all_media(registry: &Registry) -> Vec<Media> {
 
     let s16 = pcm("s16", AudioFormat::PcmS16Le, 2, [48_000, 44_100]);
     media.push(coded_with(registry, "adpcm", "adpcmenc", s16).await);
-    let rgba = raw_video("rgba", RawVideoFormat::Rgba8);
-    media.push(coded_with(registry, "gif", "gifenc", rgba).await);
+    #[cfg(feature = "gif")]
+    {
+        let rgba = raw_video("rgba", RawVideoFormat::Rgba8);
+        media.push(coded_with(registry, "gif", "gifenc", rgba).await);
+    }
     media.push(frames(
         "teletext",
         Caps::Text {
