@@ -396,9 +396,6 @@ libraries installed.
 
 ## Codecs
 
-- `mfaacdec` (`mf-aac`): send the samples it holds ahead of a `Gap` and a new `Segment`. Run
-  `m3147_stream_events_through_transforms` with `mf-aac` on Windows, and add the
-  deliberate `Gap` difference of `mfaacenc` to its table.
 - **V4L2 mem2mem decode and encode**, the hardware codec path on Raspberry Pi
   and most ARM SoCs: stateful decode and encode (gst `v4l2h264dec`,
   `v4l2h264enc`), and stateless H.265 and VP8 decode.

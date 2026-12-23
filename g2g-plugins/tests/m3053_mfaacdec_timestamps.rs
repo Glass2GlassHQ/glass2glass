@@ -6,6 +6,8 @@
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
+#[path = "common/runner_order.rs"]
+mod runner_order;
 
 use collect_sink::{feed_in_chunks, CollectSink};
 use g2g_core::frame::{Frame, PipelinePacket};
@@ -13,6 +15,7 @@ use g2g_core::{AsyncElement, AudioFormat, Segment};
 use g2g_plugins::aacparse::AacParse;
 use g2g_plugins::mfaacdecode::MfAacDecode;
 use g2g_plugins::typefind::elementary_audio_caps;
+use runner_order::RunnerOrder;
 
 const ADTS: &[u8] = include_bytes!("fixtures/aac_stereo_44100_adts.aac");
 // ffmpeg's decode of ADTS
@@ -107,7 +110,7 @@ fn assert_decodes(frames: &[Frame], access_units: &[Frame], start_ns: u64) {
 #[tokio::test]
 async fn pcm_keeps_the_timestamps_of_its_access_units_on_each_side_of_a_segment() {
     let access_units = access_units().await;
-    let mut decoder = MfAacDecode::new();
+    let mut decoder = RunnerOrder::new(MfAacDecode::new());
     decoder
         .configure_pipeline(&elementary_audio_caps(AudioFormat::Aac))
         .expect("configure the decoder");

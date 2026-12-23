@@ -43,10 +43,11 @@ use crate::mfcommon::{
     read_sample_bytes, send_drain_command, OutputPull,
 };
 use crate::pcmoutput::{pcm_decoder_output, DecodedPcm, PcmOutput};
+use g2g_core::element::BoxFuture;
 use g2g_core::{
     pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet,
     ChannelLayout, ConfigureOutcome, FrameTiming, G2gError, HardwareError, OutputSink, PadTemplate,
-    PadTemplates, PipelinePacket, Segment, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    PadTemplates, PipelinePacket, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 const PCM_BITS: u32 = 16;
@@ -58,12 +59,6 @@ struct DecoderState {
     out_size: u32,
     provides_samples: bool,
     channel_layout: ChannelLayout,
-}
-
-#[derive(Debug)]
-enum HeldInput {
-    AccessUnit(FrameTiming),
-    Segment(Segment),
 }
 
 /// # Example
@@ -85,7 +80,7 @@ pub struct MfAacDecode {
     // read from the last ADTS header, a supplied `asc` can say more than one does
     adts_config: Option<[u8; ADTS_AUDIO_SPECIFIC_CONFIG_LEN]>,
     // media foundation's aac decoder outputs one sample per access unit, one access unit late
-    held: VecDeque<HeldInput>,
+    held: VecDeque<FrameTiming>,
     output: PcmOutput,
 }
 
@@ -142,9 +137,7 @@ impl MfAacDecode {
     ) -> Result<(), G2gError> {
         let changed = self.adts_config.is_some_and(|last| last != config);
         if changed {
-            let mut decoded = Vec::new();
-            self.drain_eos(&mut decoded)?;
-            self.push_decoded(decoded, out).await?;
+            self.finish_stream(out).await?;
         }
         if changed || self.state.is_none() {
             self.open(&config)?;
@@ -187,6 +180,25 @@ impl MfAacDecode {
         self.drain(decoded)
     }
 
+    fn flush_decoder(&mut self) -> Result<(), G2gError> {
+        self.held.clear();
+        if let Some(st) = self.state.as_ref() {
+            // SAFETY: flush message on the owning thread.
+            unsafe { st.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) }.map_err(mf_err)?;
+        }
+        Ok(())
+    }
+
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.state.is_none() {
+            return Ok(());
+        }
+        let mut decoded = Vec::new();
+        self.drain_eos(&mut decoded)?;
+        self.push_decoded(decoded, out).await?;
+        self.flush_decoder()
+    }
+
     fn process_output(&self) -> Result<Option<Vec<u8>>, G2gError> {
         let st = self.state.as_ref().ok_or(G2gError::NotConfigured)?;
         // The first output is a stream change re-asserting the PCM type.
@@ -209,8 +221,7 @@ impl MfAacDecode {
             .as_ref()
             .map_or(ChannelLayout::UNSPECIFIED, |state| state.channel_layout);
         for pcm in decoded {
-            self.push_held_segments(out).await?;
-            let Some(HeldInput::AccessUnit(timing)) = self.held.pop_front() else {
+            let Some(timing) = self.held.pop_front() else {
                 return Err(G2gError::Hardware(HardwareError::Other));
             };
             if pcm.is_empty() {
@@ -224,15 +235,6 @@ impl MfAacDecode {
                 channel_layout,
             };
             self.output.push(timing, decoded, out).await?;
-        }
-        Ok(())
-    }
-
-    // the segments ahead of the oldest access unit still in the decoder
-    async fn push_held_segments(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        while let Some(&HeldInput::Segment(segment)) = self.held.front() {
-            self.held.pop_front();
-            self.output.forward_segment(segment, out).await?;
         }
         Ok(())
     }
@@ -300,6 +302,13 @@ impl AsyncElement for MfAacDecode {
         )
     }
 
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         if !matches!(
             absolute_caps,
@@ -350,7 +359,7 @@ impl AsyncElement for MfAacDecode {
                         self.follow_adts_config(config, out).await?;
                     }
                     let access_unit = crate::aacparse::strip_adts(slice);
-                    self.held.push_back(HeldInput::AccessUnit(frame.timing));
+                    self.held.push_back(frame.timing);
                     self.feed(access_unit, frame.timing.pts_ns, &mut decoded)?;
                 }
                 PipelinePacket::CapsChanged(c) => match &c {
@@ -365,34 +374,25 @@ impl AsyncElement for MfAacDecode {
                     _ => return Err(G2gError::CapsMismatch),
                 },
                 PipelinePacket::Flush => {
-                    if let Some(st) = self.state.as_ref() {
-                        // SAFETY: flush message on the owning thread.
-                        unsafe {
-                            st.transform
-                                .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)
-                                .map_err(mf_err)?;
-                        }
-                    }
-                    self.held
-                        .retain(|held| matches!(held, HeldInput::Segment(_)));
-                    self.push_held_segments(out).await?;
+                    self.flush_decoder()?;
                     self.output.forget_caps();
                     out.push(PipelinePacket::Flush).await?;
                     return Ok(());
                 }
-                PipelinePacket::Eos => {
-                    self.drain_eos(&mut decoded)?;
+                PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
                 }
-                PipelinePacket::Segment(seg) => {
-                    self.held.push_back(HeldInput::Segment(seg));
+                PipelinePacket::Segment(segment) => {
+                    self.output.forward_segment(segment, out).await?;
                 }
                 other => {
                     out.push(other).await?;
                 }
             }
 
-            self.push_decoded(decoded, out).await?;
-            self.push_held_segments(out).await
+            self.push_decoded(decoded, out).await
         })
     }
 }
