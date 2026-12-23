@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3038: `pulsesink` keeps its clock on real time on PipeWire, and a pause corks the stream.
 - M3037: the H.264, H.265, AV1, MPEG-1/2, MPEG-4 and VC-1 parsers send the picture they hold before a new segment.
 - M3036: `avenc_aac` and `mfaacenc` keep the timestamps of their input.
 - M3035: `opusenc` and `avenc_aac` encode a decoder's audio whose channel count is known only once it decodes.
