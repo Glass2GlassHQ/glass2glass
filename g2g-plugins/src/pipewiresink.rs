@@ -55,8 +55,8 @@ use g2g_core::{
 };
 
 use crate::audiooutput::{
-    DeviceCmd, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd, PlayoutGate,
-    PlayoutLink,
+    DeviceCmd, DevicePlayback, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd,
+    PlayoutGate,
 };
 use crate::audioworker::CommandReceiver;
 use crate::pwaudio::{format_pod_bytes, frame_bytes, pw_params, ticks_to_ns, FORMATS};
@@ -104,14 +104,11 @@ impl StreamShared {
 ///
 /// let sink = PipeWireSink::new().with_target("alsa_output.pci-0000_00_1f.3.analog-stereo");
 /// ```
+#[derive(Debug)]
 pub struct PipeWireSink {
     /// Node to play to (`node.name` or object serial); empty = the default sink
     /// the session manager picks.
-    output: OutputDevice,
-    link: PlayoutLink,
-    caps: Option<Caps>,
-    bytes_queued: Arc<AtomicU64>,
-    playout: crate::audioskew::PlayoutClock,
+    playback: DevicePlayback,
 }
 
 /// What the loop thread needs to open the playback stream.
@@ -126,16 +123,6 @@ struct StreamCfg {
     clock: Arc<DriftClock>,
 }
 
-impl core::fmt::Debug for PipeWireSink {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PipeWireSink")
-            .field("output", &self.output)
-            .field("caps", &self.caps)
-            .field("bytes_queued", &self.bytes_queued.load(Ordering::Relaxed))
-            .finish()
-    }
-}
-
 impl Default for PipeWireSink {
     fn default() -> Self {
         Self::new()
@@ -145,17 +132,13 @@ impl Default for PipeWireSink {
 impl PipeWireSink {
     pub fn new() -> Self {
         Self {
-            output: OutputDevice::new("target-object", ""),
-            link: PlayoutLink::new(pipewire_err()),
-            caps: None,
-            bytes_queued: Arc::new(AtomicU64::new(0)),
-            playout: crate::audioskew::PlayoutClock::default(),
+            playback: DevicePlayback::new(OutputDevice::new("target-object", ""), pipewire_err()),
         }
     }
 
     /// Play to a specific node: its `node.name` or its object serial.
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
-        self.output = OutputDevice::new("target-object", target);
+        self.playback.output = OutputDevice::new("target-object", target);
         self
     }
 
@@ -163,18 +146,18 @@ impl PipeWireSink {
     /// tests / introspection; its `now_ns()` tracks the stream's graph time
     /// once the realtime callback has observed the device.
     pub fn clock(&self) -> Arc<DriftClock> {
-        self.playout.clock()
+        self.playback.playout.clock()
     }
 
     /// Total PCM bytes handed to the stream's queue.
     pub fn bytes_queued(&self) -> u64 {
-        self.bytes_queued.load(Ordering::Relaxed)
+        self.playback.rendered.load(Ordering::Relaxed)
     }
 }
 
 impl AsyncElement for PipeWireSink {
     fn latency(&self) -> g2g_core::LatencyReport {
-        self.link.latency()
+        self.playback.link.latency()
     }
 
     type ProcessFuture<'a>
@@ -204,11 +187,10 @@ impl AsyncElement for PipeWireSink {
             Caps::Audio { channel_layout, .. } => *channel_layout,
             _ => return Err(G2gError::CapsMismatch),
         };
-        if self.link.is_running() && self.caps.as_ref() == Some(absolute_caps) {
+        if self.playback.is_playing(absolute_caps) {
             return Ok(ConfigureOutcome::Accepted);
         }
 
-        self.playout.configure(absolute_caps)?;
         let stride = frame_bytes(format, channels);
         let cfg = StreamCfg {
             format,
@@ -217,27 +199,16 @@ impl AsyncElement for PipeWireSink {
             channel_layout,
             stride,
             // disciplined even when not offered, skew slaving reads it
-            clock: self.playout.clock(),
+            clock: self.playback.playout.clock(),
         };
         let geometry = PcmGeometry::of(absolute_caps)?;
         let queue_capacity =
             crate::audioconvert::ns_to_samples(QUEUED_AUDIO_NS, rate) as usize * stride;
-        let fallback = self.output.fallback(
-            (stride * rate as usize) as u64,
-            Arc::clone(&self.bytes_queued),
-            1,
-            |frame| {
-                crate::dmabufmap::frame_bytes(frame, ELEMENT_NAME)
-                    .ok()
-                    .map(|bytes| bytes.as_slice().len())
-            },
-        );
-        let bytes_queued = Arc::clone(&self.bytes_queued);
-        self.link.open(
+        let bytes_queued = Arc::clone(&self.playback.rendered);
+        self.playback.open(
             "g2g-pipewiresink",
             absolute_caps,
-            &mut self.output,
-            fallback,
+            1,
             move |target| PwStream::open(&cfg, target),
             move |stream, rx, gate| {
                 let queue = QueuedStream {
@@ -248,7 +219,6 @@ impl AsyncElement for PipeWireSink {
                 play(queue, rx, gate, &bytes_queued)
             },
         )?;
-        self.caps = Some(absolute_caps.clone());
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -256,23 +226,22 @@ impl AsyncElement for PipeWireSink {
     /// [`AudioProvider`](g2g_core::ClockPriority::AudioProvider) so audio becomes the
     /// pipeline master (video slaves to it), unless `provide-clock` is off.
     fn provide_clock(&self) -> Option<ClockCandidate> {
-        self.playout.candidate()
+        self.playback.playout.candidate()
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.link.set_clock_sync(sync.clone());
-        self.playout.set_clock_sync(sync);
+        self.playback.set_clock_sync(sync);
     }
 
     fn adopt_position(
         &mut self,
         position: g2g_core::progress::SinkPosition,
     ) -> Option<g2g_core::progress::SinkPosition> {
-        self.link.adopt_position(position)
+        self.playback.link.adopt_position(position)
     }
 
     fn set_bus(&mut self, bus: g2g_core::bus::BusHandle) {
-        self.output.set_bus(bus);
+        self.playback.output.set_bus(bus);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -302,25 +271,13 @@ impl AsyncElement for PipeWireSink {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if let Some(result) = self.playout.set_property(name, &value) {
-            return result;
-        }
-        if let Some(result) = self.link.set_property(name, &value) {
-            return result;
-        }
-        self.output
-            .set_property(name, &value, self.link.is_running())
+        self.playback
+            .set_property(name, &value)
             .unwrap_or(Err(PropError::Unknown))
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if let Some(value) = self.link.get_property(name) {
-            return Some(value);
-        }
-        if let Some(value) = self.playout.get_property(name) {
-            return Some(value);
-        }
-        self.output.get_property(name)
+        self.playback.get_property(name)
     }
 
     fn process<'a>(
@@ -329,27 +286,11 @@ impl AsyncElement for PipeWireSink {
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    crate::dmabufmap::require_readable_domain(&frame, ELEMENT_NAME)?;
-                    let frame = self.playout.correct_frame(frame, ELEMENT_NAME)?;
-                    self.link.send(frame, &mut self.output).await
-                }
-                // A mid-stream format change can't be honoured on an open stream;
-                // only a caps identical to the configured one passes.
-                PipelinePacket::CapsChanged(c) => {
-                    pw_params(&c)?;
-                    Ok(())
-                }
-                PipelinePacket::Flush => self.link.flush().await,
-                PipelinePacket::Segment(segment) => {
-                    self.link.set_segment(segment);
-                    Ok(())
-                }
-                PipelinePacket::Eos => self.link.finish().await,
-                // future PipelinePacket variants: no-op (terminal sink).
-                _ => Ok(()),
+            // open devices keep their format
+            if let PipelinePacket::CapsChanged(caps) = &packet {
+                pw_params(caps)?;
             }
+            self.playback.process(packet, ELEMENT_NAME).await
         })
     }
 }
@@ -704,7 +645,7 @@ mod tests {
         );
         sink.set_property("target-object", PropValue::Str(String::from("spk0")))
             .expect("known prop");
-        assert_eq!(sink.output.name(), "spk0");
+        assert_eq!(sink.playback.output.name(), "spk0");
         assert_eq!(
             sink.get_property("target-object"),
             Some(PropValue::Str(String::from("spk0")))
@@ -719,7 +660,11 @@ mod tests {
         );
         // the builder is the same knob
         assert_eq!(
-            PipeWireSink::new().with_target("spk1").output.name(),
+            PipeWireSink::new()
+                .with_target("spk1")
+                .playback
+                .output
+                .name(),
             "spk1"
         );
         // every declared property is handled by both halves

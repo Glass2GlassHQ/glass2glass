@@ -64,8 +64,8 @@ use g2g_core::{
 };
 
 use crate::audiooutput::{
-    DeviceCmd, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd, PlayoutGate,
-    PlayoutLink,
+    DeviceCmd, DevicePlayback, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd,
+    PlayoutGate,
 };
 use crate::audioworker::CommandReceiver;
 use crate::pulsepcm::{pulse_map, pulse_spec, FORMATS};
@@ -104,29 +104,11 @@ const ELEMENT_NAME: &str = "PulseSink";
 ///
 /// let sink = PulseSink::with_app_name("my-player");
 /// ```
+#[derive(Debug)]
 pub struct PulseSink {
     app_name: String,
     buffer_us: u32,
-    output: OutputDevice,
-    /// Bounded, non-blocking link to the device thread. The executor is
-    /// cooperative, so neither the hand-off nor the end-of-stream drain may
-    /// block it (see [`crate::audioworker`]).
-    link: PlayoutLink,
-    caps: Option<Caps>,
-    bytes_written: Arc<AtomicU64>,
-    playout: crate::audioskew::PlayoutClock,
-}
-
-impl core::fmt::Debug for PulseSink {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PulseSink")
-            .field("app_name", &self.app_name)
-            .field("buffer_us", &self.buffer_us)
-            .field("output", &self.output)
-            .field("caps", &self.caps)
-            .field("bytes_written", &self.bytes_written.load(Ordering::Relaxed))
-            .finish()
-    }
+    playback: DevicePlayback,
 }
 
 impl Default for PulseSink {
@@ -146,30 +128,29 @@ impl PulseSink {
         Self {
             app_name: name.into(),
             buffer_us: DEFAULT_BUFFER_US,
-            output: OutputDevice::new("device", ""),
-            link: PlayoutLink::new(G2gError::Hardware(HardwareError::PulseAudio(-1))),
-            caps: None,
-            bytes_written: Arc::new(AtomicU64::new(0)),
-            playout: crate::audioskew::PlayoutClock::default(),
+            playback: DevicePlayback::new(
+                OutputDevice::new("device", ""),
+                G2gError::Hardware(HardwareError::PulseAudio(-1)),
+            ),
         }
     }
 
     /// Total PCM bytes written to the server. Useful in tests.
     pub fn bytes_written(&self) -> u64 {
-        self.bytes_written.load(Ordering::Relaxed)
+        self.playback.rendered.load(Ordering::Relaxed)
     }
 
     /// The playout-disciplined clock this sink offers to election. Exposed for
     /// tests / introspection; its `now_ns()` tracks real playout once the worker
     /// has observed the server.
     pub fn clock(&self) -> Arc<DriftClock> {
-        self.playout.clock()
+        self.playback.playout.clock()
     }
 }
 
 impl AsyncElement for PulseSink {
     fn latency(&self) -> g2g_core::LatencyReport {
-        self.link.latency()
+        self.playback.link.latency()
     }
 
     type ProcessFuture<'a>
@@ -198,36 +179,22 @@ impl AsyncElement for PulseSink {
         let spec = pulse_spec(absolute_caps)?;
         let map = pulse_map(absolute_caps);
 
-        if self.link.is_running() && self.caps.as_ref() == Some(absolute_caps) {
+        if self.playback.is_playing(absolute_caps) {
             return Ok(ConfigureOutcome::Accepted);
         }
 
-        let written = Arc::clone(&self.bytes_written);
+        let written = Arc::clone(&self.playback.rendered);
         let app_name = self.app_name.clone();
         let buffer_us = self.buffer_us;
         // disciplined even when not offered, skew slaving reads it
-        let clock = self.playout.clock();
-        self.playout.configure(absolute_caps)?;
-        let fallback = self.output.fallback(
-            spec.bytes_per_second() as u64,
-            Arc::clone(&self.bytes_written),
-            1,
-            |frame| {
-                crate::dmabufmap::frame_bytes(frame, ELEMENT_NAME)
-                    .ok()
-                    .map(|bytes| bytes.as_slice().len())
-            },
-        );
-
-        self.link.open(
+        let clock = self.playback.playout.clock();
+        self.playback.open(
             "g2g-pulsesink",
             absolute_caps,
-            &mut self.output,
-            fallback,
+            1,
             move |device| PlaybackStream::open(&app_name, device, &spec, map.as_ref(), buffer_us),
             move |stream, rx, gate| play(stream, &spec, rx, gate, &written, &clock),
         )?;
-        self.caps = Some(absolute_caps.clone());
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -235,23 +202,22 @@ impl AsyncElement for PulseSink {
     /// [`AudioProvider`](g2g_core::ClockPriority::AudioProvider) so audio becomes the
     /// pipeline master (video slaves to it), unless `provide-clock` is off.
     fn provide_clock(&self) -> Option<ClockCandidate> {
-        self.playout.candidate()
+        self.playback.playout.candidate()
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.link.set_clock_sync(sync.clone());
-        self.playout.set_clock_sync(sync);
+        self.playback.set_clock_sync(sync);
     }
 
     fn adopt_position(
         &mut self,
         position: g2g_core::progress::SinkPosition,
     ) -> Option<g2g_core::progress::SinkPosition> {
-        self.link.adopt_position(position)
+        self.playback.link.adopt_position(position)
     }
 
     fn set_bus(&mut self, bus: g2g_core::bus::BusHandle) {
-        self.output.set_bus(bus);
+        self.playback.output.set_bus(bus);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -293,16 +259,7 @@ impl AsyncElement for PulseSink {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if let Some(result) = self.playout.set_property(name, &value) {
-            return result;
-        }
-        if let Some(result) = self.link.set_property(name, &value) {
-            return result;
-        }
-        if let Some(result) = self
-            .output
-            .set_property(name, &value, self.link.is_running())
-        {
+        if let Some(result) = self.playback.set_property(name, &value) {
             return result;
         }
         match name {
@@ -320,13 +277,7 @@ impl AsyncElement for PulseSink {
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if let Some(value) = self.link.get_property(name) {
-            return Some(value);
-        }
-        if let Some(value) = self.playout.get_property(name) {
-            return Some(value);
-        }
-        if let Some(value) = self.output.get_property(name) {
+        if let Some(value) = self.playback.get_property(name) {
             return Some(value);
         }
         match name {
@@ -342,27 +293,11 @@ impl AsyncElement for PulseSink {
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    crate::dmabufmap::require_readable_domain(&frame, ELEMENT_NAME)?;
-                    let frame = self.playout.correct_frame(frame, ELEMENT_NAME)?;
-                    self.link.send(frame, &mut self.output).await
-                }
-                // A mid-stream format change can't be honoured on an open
-                // stream; only a caps identical to the configured one passes.
-                PipelinePacket::CapsChanged(c) => {
-                    pulse_spec(&c)?;
-                    Ok(())
-                }
-                PipelinePacket::Flush => self.link.flush().await,
-                PipelinePacket::Segment(segment) => {
-                    self.link.set_segment(segment);
-                    Ok(())
-                }
-                PipelinePacket::Eos => self.link.finish().await,
-                // future PipelinePacket variants: no-op (terminal sink).
-                _ => Ok(()),
+            // open devices keep their format
+            if let PipelinePacket::CapsChanged(caps) = &packet {
+                pulse_spec(caps)?;
             }
+            self.playback.process(packet, ELEMENT_NAME).await
         })
     }
 }

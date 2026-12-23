@@ -47,8 +47,8 @@ use alloc::vec::Vec;
 
 use crate::audiocapture::{capture_queue, run_capture, CaptureLoopSettings, CaptureSender};
 use crate::audiooutput::{
-    DeviceCmd, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd, PlayoutGate,
-    PlayoutLink,
+    DeviceCmd, DevicePlayback, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd,
+    PlayoutGate,
 };
 use crate::audioworker::CommandReceiver;
 use g2g_core::pcm_caps_any_rate_and_channels;
@@ -134,25 +134,10 @@ fn pcm_params(caps: &Caps) -> Result<(AudioFormat, u8, u32), G2gError> {
 ///
 /// let sink = AAudioSink::new();
 /// ```
+#[derive(Debug)]
 pub struct AAudioSink {
     /// AAudio device id to render on; empty takes the default output.
-    output: OutputDevice,
-    /// Bounded, non-blocking link to the thread that owns the stream and makes
-    /// the blocking writes (see [`crate::audioworker`]).
-    link: PlayoutLink,
-    caps: Option<Caps>,
-    rendered: Arc<AtomicU64>,
-    playout: crate::audioskew::PlayoutClock,
-}
-
-impl core::fmt::Debug for AAudioSink {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("AAudioSink")
-            .field("output", &self.output)
-            .field("caps", &self.caps)
-            .field("rendered", &self.rendered())
-            .finish_non_exhaustive()
-    }
+    playback: DevicePlayback,
 }
 
 impl Default for AAudioSink {
@@ -164,24 +149,20 @@ impl Default for AAudioSink {
 impl AAudioSink {
     pub fn new() -> Self {
         Self {
-            output: OutputDevice::new("device", ""),
-            link: PlayoutLink::new(audio_err(())),
-            caps: None,
-            rendered: Arc::new(AtomicU64::new(0)),
-            playout: crate::audioskew::PlayoutClock::default(),
+            playback: DevicePlayback::new(OutputDevice::new("device", ""), audio_err(())),
         }
     }
 
     /// Render on the device with this AAudio id instead of the default output.
     /// Also settable as the `device` property.
     pub fn with_device(mut self, id: impl Into<String>) -> Self {
-        self.output = OutputDevice::new("device", id);
+        self.playback.output = OutputDevice::new("device", id);
         self
     }
 
     /// Count of PCM frames written to the device. Useful in tests.
     pub fn rendered(&self) -> u64 {
-        self.rendered.load(Ordering::Relaxed)
+        self.playback.rendered.load(Ordering::Relaxed)
     }
 }
 
@@ -307,7 +288,7 @@ fn play(
     let Ok(rate) = u32::try_from(stream.sample_rate()) else {
         return PlayEnd::Failed(G2gError::CapsMismatch);
     };
-    let frame_bytes = geometry.bytes_per_frame();
+    let frame_bytes = geometry.bytes_per_frame;
     let mut device = AAudioPause {
         stream: &stream,
         rate,
@@ -366,7 +347,7 @@ fn discipline_clock(
 
 impl AsyncElement for AAudioSink {
     fn latency(&self) -> g2g_core::LatencyReport {
-        self.link.latency()
+        self.playback.link.latency()
     }
 
     type ProcessFuture<'a>
@@ -391,27 +372,17 @@ impl AsyncElement for AAudioSink {
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         let (format, channels, sample_rate) = pcm_params(absolute_caps)?;
-        if self.link.is_running() && self.caps.as_ref() == Some(absolute_caps) {
+        if self.playback.is_playing(absolute_caps) {
             return Ok(ConfigureOutcome::Accepted);
         }
-        self.playout.configure(absolute_caps)?;
         let geometry = PcmGeometry::of(absolute_caps)?;
-        let frame_bytes =
-            format.bytes_per_sample().ok_or(G2gError::CapsMismatch)? as u64 * u64::from(channels);
-        let fallback = self.output.fallback(
-            frame_bytes * u64::from(sample_rate),
-            Arc::clone(&self.rendered),
-            frame_bytes,
-            |frame| frame.domain.as_system_slice().map(<[u8]>::len),
-        );
-        let rendered = Arc::clone(&self.rendered);
-        let clock = self.playout.clock();
+        let rendered = Arc::clone(&self.playback.rendered);
+        let clock = self.playback.playout.clock();
         let mut clock_offset = DeviceClockOffset::default();
-        self.link.open(
+        self.playback.open(
             "g2g-aaudiosink",
             absolute_caps,
-            &mut self.output,
-            fallback,
+            geometry.bytes_per_frame,
             move |device| open_stream(format, channels, sample_rate, device),
             move |stream, rx, gate| {
                 play(
@@ -425,28 +396,26 @@ impl AsyncElement for AAudioSink {
                 )
             },
         )?;
-        self.caps = Some(absolute_caps.clone());
         Ok(ConfigureOutcome::Accepted)
     }
 
     fn provide_clock(&self) -> Option<ClockCandidate> {
-        self.playout.candidate()
+        self.playback.playout.candidate()
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.link.set_clock_sync(sync.clone());
-        self.playout.set_clock_sync(sync);
+        self.playback.set_clock_sync(sync);
     }
 
     fn adopt_position(
         &mut self,
         position: g2g_core::progress::SinkPosition,
     ) -> Option<g2g_core::progress::SinkPosition> {
-        self.link.adopt_position(position)
+        self.playback.link.adopt_position(position)
     }
 
     fn set_bus(&mut self, bus: g2g_core::bus::BusHandle) {
-        self.output.set_bus(bus);
+        self.playback.output.set_bus(bus);
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -467,24 +436,13 @@ impl AsyncElement for AAudioSink {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        if let Some(result) = self.playout.set_property(name, &value) {
-            return result;
-        }
-        if let Some(result) = self.link.set_property(name, &value) {
-            return result;
-        }
-        self.output
-            .set_property(name, &value, self.link.is_running())
+        self.playback
+            .set_property(name, &value)
             .unwrap_or(Err(PropError::Unknown))
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        if let Some(value) = self.link.get_property(name) {
-            return Some(value);
-        }
-        self.playout
-            .get_property(name)
-            .or_else(|| self.output.get_property(name))
+        self.playback.get_property(name)
     }
 
     fn process<'a>(
@@ -492,27 +450,8 @@ impl AsyncElement for AAudioSink {
         packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let element = g2g_core::log::short_type_name::<Self>();
-                    frame.domain.require_system_slice(element)?;
-                    let frame = self.playout.correct_frame(frame, element)?;
-                    self.link.send(frame, &mut self.output).await
-                }
-                PipelinePacket::Flush => self.link.flush().await,
-                PipelinePacket::Segment(segment) => {
-                    self.link.set_segment(segment);
-                    Ok(())
-                }
-                PipelinePacket::Eos => self.link.finish().await,
-                // PCM caps are fixed at configure; a mid-stream change would need a
-                // stream rebuild (not in v1).
-                PipelinePacket::CapsChanged(_) => Ok(()),
-                // future PipelinePacket variants: no-op (terminal sink).
-                _ => Ok(()),
-            }
-        })
+        let element = g2g_core::log::short_type_name::<Self>();
+        Box::pin(self.playback.process(packet, element))
     }
 }
 
