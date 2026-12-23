@@ -6,10 +6,70 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3180: the Vulkan, D3D12 and Media Foundation decoders report the field order of interlaced pictures.
+- M3179: the Vulkan and D3D12 AV1 decoders take frames that leave out their reference list.
+- M3178: `vulkanvideodec` refuses an AV1 profile the driver does not decode.
+- M3177: the Vulkan and D3D12 H.265 decoders refuse parameter sets with sizes out of range.
+- M3176: the Vulkan AV1 decoder plays on after damaged data.
+- M3175: the Vulkan H.265 decoder plays on after a lost PPS.
+- M3174: the video parsers reset at a new segment and at new caps.
+- M3173: the encoders announce a new picture size and start again after a flush.
+- M3172: `h265parse` keeps the layers above the base layer in their access unit.
+- M3171: `av1parse` gives raw streams timestamps and marks keyframes.
+- M3170: `config-interval` counts again after a seek back.
+- M3169: the video parsers keep the container's frame rate, pixel aspect ratio and colorimetry.
+- M3168: a segment loop starts at timestamp 0 again in the video parsers.
+- M3167: the video parsers skip a NAL unit with its forbidden bit set.
+- M3166: timestamps of captured audio follow the pipeline clock.
+- M3165: `audioresample`, `opusenc` and `livesync` send what they hold before new caps.
+- M3164: `tsdemux` times each Opus packet of a PES, and `aacparse` reads ADTS with a program config element in the first frame only.
+- M3163: `opusdec` applies the header gain, `opusparse` passes the header on and `opusenc` encodes the last samples.
+- M3162: `audiorate` keeps its timestamps over a rate change and a segment loop.
+- M3161: the audio sinks play a gap as silence and catch up after a stall.
+- M3160: `audiomixer` refuses inputs of another rate or channel count and keeps its samples in a seek.
+- M3159: `deinterleave channel=` works in a running graph.
+- M3158: the audio decoders and filters keep the speaker layout.
+- M3150: `flactag` and `vorbistag` keep the file's own comments.
+- M3128: `mfaacdec` follows a new ADTS configuration.
+- M3127: the audio encoders keep a gap in their input.
+- M3126: the audio sinks take the speakers from the caps' channel layout.
+- M3125: `audiobuffersplit` and `scaletempo` play queued audio out before new caps.
+- M3124: `flacparse` and `wavpackparse` keep their times after lost frames.
+- M3123: the audio parsers keep the last frame before another stream.
+- M3122: the audio parsers keep their times over a rate change and a new segment.
+- M3121: `ccinsert` writes cues that have no end time.
+- M3120: the caption elements start again at a seek.
+- M3119: `matroskademux` reads markup in subtitle tracks.
+- M3118: the CEA-708 decoder keeps a window whose definition is repeated.
+- M3117: `ccinsert` writes two-line and long cues.
+- M3116: the CEA-608 decoder reads CC3 and CC4.
+- M3108: `httpclientsink` answers Digest authentication.
+- M3107: `httpsrc` plays SHOUTcast 1 servers.
+- M3106: `httpsrc` takes its caps from the `Content-Type`.
 - M3089: `vtencode` passes captions and HDR10+ on to the elements after it.
 - M3088: `vtencode` writes the caps pixel aspect ratio into the bitstream.
 - M3087: `vtdecode` tags its output with the stream's colorimetry and `vtencode` writes it into the bitstream.
 - M3086: `vtdecode` keeps pictures in order when timestamps jump back.
+- M3079: `mxfmux` writes colorimetry labels.
+- M3078: `mxfmux` writes D-10 and VC-3 pictures.
+- M3077: `mxfmux` writes A-law and AES3 sound.
+- M3076: `3gppmux` writes AMR tracks.
+- M3075: `atscmux` and `dashsink` announce the next daylight saving change, from a `time-zone` and `atsc-time-zone` property that replaces the old offset and flag.
+- M3074: `atscmux` writes E-AC-3.
+- M3073: `mfh264dec` keeps the pictures it holds at new caps.
+- M3072: `wgpusink` shows P010 textures at full brightness.
+- M3071: the Vulkan and D3D12 H.264 decoders show fields that have no other field.
+- M3070: `mfh264dec` counts a pair of fields as one picture.
+- M3069: `mfh264dec` decodes pictures cropped at the left or top edge.
+- M3067: `pcapparse`.
+- M3066: `audiointerleave`.
+- M3065: `intervideosink`, `interaudiosink`, `intersubsink` and their sources.
+- M3064: DTS in program streams, MP4 and WAV, and `playbin` skips audio it has no decoder for.
+- M3063: DTS in `tsdemux` and `mpegtsmux`.
+- M3061: packets of a fan-in input keep their place among its frames.
+- M3060: the byte stream demuxers play at a seek's rate.
+- M3059: `matroskademux` seeks sound past its codec delay.
+- M3058: `teletextdec` keeps a page up when the header of another page arrives.
 - M3057: `teletextdec open-ended=true` sends a page when it goes up, so an overlay does not hold the pictures.
 - M3056: `qtdemux` seeks each track to the target on its own edit list, so sound and subtitles stay in sync after a seek.
 - M3055: `gopbuffer` keeps sending after the timestamps jump back.
