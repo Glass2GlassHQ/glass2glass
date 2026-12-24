@@ -18,11 +18,13 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use g2g_core::element::BoxFuture;
+use g2g_core::g2g_warn;
+use g2g_core::log::Target;
 use g2g_core::rtp::CaptureTimeExtensionIds;
 use g2g_core::runtime::join_all;
 use g2g_core::{
@@ -58,8 +60,26 @@ const CTRL_BUF: usize = 8192;
 /// dripping a never-terminating request (or an oversized Content-Length) is
 /// dropped instead of growing the buffer without bound.
 const MAX_PENDING: usize = 64 * 1024;
+const LOG_CATEGORY: &str = "rtspingest";
 /// How long a refused publisher is given to send the request its 503 answers.
 const REFUSE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+type RtpSocketPair = (tokio::net::UdpSocket, tokio::net::UdpSocket);
+
+// one RTP and RTCP pair per track, and the port of each RTP socket
+async fn bind_track_sockets(
+    tracks: usize,
+    control: IpAddr,
+) -> Result<(Vec<RtpSocketPair>, Vec<u16>), G2gError> {
+    let mut sockets = Vec::with_capacity(tracks);
+    let mut ports = Vec::with_capacity(tracks);
+    for _ in 0..tracks {
+        let pair = bind_rtp_pair(control).await?;
+        ports.push(pair.0.local_addr().map_err(io_err)?.port());
+        sockets.push(pair);
+    }
+    Ok((sockets, ports))
+}
 
 /// Drive one accepted publisher's RTSP handshake to RECORD: run
 /// OPTIONS/ANNOUNCE/SETUP/RECORD over the TCP control channel, binding an
@@ -72,24 +92,23 @@ const REFUSE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// transport, and any bytes already buffered past RECORD are handed on so a
 /// pipelined first frame is not lost.
 ///
-/// `Ok(None)` means this publisher went away before RECORD (closed, tore down, or
-/// overflowed the control buffer): the caller drops it and listens for the next
-/// one rather than failing the graph.
+/// `None` means this publisher went away before RECORD (closed, tore down,
+/// overflowed the control buffer, or no sockets were left for its tracks): the
+/// caller drops it and listens for the next one rather than failing the graph.
 pub(crate) async fn handshake(
     mut control: tokio::net::TcpStream,
     mut responder: RtspResponder,
     activity: &Cell<u64>,
-) -> Result<Option<RecordSession>, G2gError> {
+) -> Option<RecordSession> {
+    let local_ip = control.local_addr().ok()?.ip();
     let mut track_sockets = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = [0u8; CTRL_BUF];
 
     loop {
-        let Ok(n) = control.read(&mut buf).await else {
-            return Ok(None);
-        };
+        let n = control.read(&mut buf).await.ok()?;
         if n == 0 {
-            return Ok(None); // publisher closed before RECORD
+            return None; // publisher closed before RECORD
         }
         activity.set(g2g_core::metrics::monotonic_ns());
         pending.extend_from_slice(&buf[..n]);
@@ -97,36 +116,35 @@ pub(crate) async fn handshake(
         while let Some((req, consumed)) = RtspRequest::parse(&pending) {
             pending.drain(..consumed);
             let (response, event) = responder.handle_request(&req);
-            if control.write_all(&response).await.is_err() {
-                return Ok(None);
-            }
+            control.write_all(&response).await.ok()?;
             match event {
                 RtspEvent::Announce { tracks } => {
-                    track_sockets = Vec::with_capacity(tracks);
-                    for _ in 0..tracks {
-                        track_sockets.push(bind_rtp_pair().await?);
-                    }
-                    let ports = track_sockets
-                        .iter()
-                        .map(|(rtp, _)| rtp.local_addr().map(|addr| addr.port()))
-                        .collect::<Result<Vec<u16>, _>>()
-                        .map_err(io_err)?;
+                    let ports;
+                    (track_sockets, ports) = bind_track_sockets(tracks, local_ip)
+                        .await
+                        .inspect_err(|error| {
+                            g2g_warn!(
+                                &Target::category(LOG_CATEGORY),
+                                "publisher dropped, no sockets for its {tracks} tracks: {error:?}"
+                            );
+                        })
+                        .ok()?;
                     responder.set_track_server_ports(ports);
                 }
                 RtspEvent::Record => {
-                    return Ok(Some(RecordSession {
+                    return Some(RecordSession {
                         control,
                         responder,
                         track_sockets,
                         leftover: pending,
-                    }));
+                    });
                 }
-                RtspEvent::Teardown => return Ok(None),
+                RtspEvent::Teardown => return None,
                 _ => {}
             }
         }
         if pending.len() > MAX_PENDING {
-            return Ok(None);
+            return None;
         }
     }
 }
@@ -140,7 +158,7 @@ pub(crate) struct RecordSession {
     control: tokio::net::TcpStream,
     responder: RtspResponder,
     // the RTP and RTCP sockets of each announced track, in announce order
-    track_sockets: Vec<(tokio::net::UdpSocket, tokio::net::UdpSocket)>,
+    track_sockets: Vec<RtpSocketPair>,
     // bytes read past RECORD, such as a pipelined first interleaved frame
     leftover: Vec<u8>,
 }
@@ -843,7 +861,7 @@ async fn receive_interleaved(
 /// Receive one UDP track through the jitter + (optional) RTCP + depayload path
 /// shared with UdpSrc until it has emitted `frame_limit` access units.
 async fn receive_udp_track(
-    (rtp_socket, rtcp_socket): (tokio::net::UdpSocket, tokio::net::UdpSocket),
+    (rtp_socket, rtcp_socket): RtpSocketPair,
     cfg: &RtpRecvConfig,
     frame_limit: u64,
     seq_base: u64,

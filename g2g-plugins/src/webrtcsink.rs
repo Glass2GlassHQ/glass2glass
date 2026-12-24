@@ -256,22 +256,14 @@ impl WebRtcSink {
         self
     }
 
-    /// Set a TURN relay (`host:port`) with long-term credentials. The relay is
-    /// the fallback for NAT/firewall situations a STUN server-reflexive
-    /// candidate cannot traverse (symmetric NAT, restrictive networks); LiveKit
-    /// Cloud and other SFUs sometimes require it. Compose with
-    /// [`Self::with_stun_server`]: ICE picks the relay only if the direct paths
-    /// fail.
-    pub fn with_turn_server(
-        mut self,
-        server: impl Into<String>,
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Self {
-        self.settings.endpoint.ice.turn_server = Some(server.into());
-        self.settings.endpoint.ice.turn_user = username.into();
-        self.settings.endpoint.ice.turn_pass = password.into();
-        self
+    crate::webrtc_util::with_turn_server! {
+        /// Set a TURN relay (`host:port`) with long-term credentials. The relay is
+        /// the fallback for NAT/firewall situations a STUN server-reflexive
+        /// candidate cannot traverse (symmetric NAT, restrictive networks); LiveKit
+        /// Cloud and other SFUs sometimes require it. Compose with
+        /// [`Self::with_stun_server`]: ICE picks the relay only if the direct paths
+        /// fail.
+        settings.endpoint.ice
     }
 
     /// Number of access units handed to the WebRTC session so far.

@@ -38,8 +38,8 @@ use g2g_core::{
     PropError, PropKind, PropValue, PropertySpec,
 };
 
+use crate::moqt::session_err;
 use crate::moqt::subscriber::{byte_frame, connect, Pumped, SubscriberConfig};
-use crate::moqt::{parse_versions, session_err};
 
 /// Subscribes to several tracks of one MoQ Transport broadcast and emits each
 /// on its own output pad.
@@ -279,56 +279,24 @@ impl MultiOutputSource for MoqtSessionSrc {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        let string = |v: &PropValue| v.as_str().map(ToString::to_string).ok_or(PropError::Type);
-        let uint = |v: &PropValue| v.as_uint().ok_or(PropError::Type);
         match name {
-            "location" => self.cfg.location = string(&value)?,
-            "namespace" => self.cfg.namespace = string(&value)?,
             "tracks" => {
-                self.tracks = string(&value)?;
+                self.tracks = value.as_str().ok_or(PropError::Type)?.to_string();
                 // The named tracks are also the ones a publisher-initiated
                 // PUBLISH may establish here.
                 self.cfg.wanted_tracks = self.named_tracks();
+                Ok(())
             }
-            "init-track-name" => self.cfg.init_track = string(&value)?,
-            "catalog-track-name" => self.cfg.catalog_track = string(&value)?,
-            "server-certificate-hashes" => self.cfg.cert_hashes = string(&value)?,
-            "catalog" => self.cfg.use_catalog = value.as_bool().ok_or(PropError::Type)?,
-            "max-request-id" => self.cfg.max_request_id = uint(&value)?,
-            "versions" => {
-                let list = string(&value)?;
-                parse_versions(&list).map_err(|_| PropError::Value)?;
-                self.cfg.versions = list;
-            }
-            "max-groups" => self.cfg.max_groups = uint(&value)?,
-            "max-buffer-bytes" => self.cfg.max_buffer_bytes = uint(&value)?,
-            "max-object-size" => self.cfg.max_object_bytes = uint(&value)?,
-            "catchup-groups" => self.cfg.catchup_groups = uint(&value)?,
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.num_buffers, &value)?,
-            "timeout" => self.cfg.timeout_ms = uint(&value)?,
-            _ => return Err(PropError::Unknown),
+            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.num_buffers, &value),
+            _ => self.cfg.set_property(name, &value),
         }
-        Ok(())
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
-            "location" => Some(PropValue::Str(self.cfg.location.clone())),
-            "namespace" => Some(PropValue::Str(self.cfg.namespace.clone())),
             "tracks" => Some(PropValue::Str(self.tracks.clone())),
-            "init-track-name" => Some(PropValue::Str(self.cfg.init_track.clone())),
-            "catalog-track-name" => Some(PropValue::Str(self.cfg.catalog_track.clone())),
-            "server-certificate-hashes" => Some(PropValue::Str(self.cfg.cert_hashes.clone())),
-            "catalog" => Some(PropValue::Bool(self.cfg.use_catalog)),
-            "max-request-id" => Some(PropValue::Uint(self.cfg.max_request_id)),
-            "versions" => Some(PropValue::Str(self.cfg.versions.clone())),
-            "max-groups" => Some(PropValue::Uint(self.cfg.max_groups)),
-            "max-buffer-bytes" => Some(PropValue::Uint(self.cfg.max_buffer_bytes)),
-            "max-object-size" => Some(PropValue::Uint(self.cfg.max_object_bytes)),
-            "catchup-groups" => Some(PropValue::Uint(self.cfg.catchup_groups)),
             "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.num_buffers)),
-            "timeout" => Some(PropValue::Uint(self.cfg.timeout_ms)),
-            _ => None,
+            _ => self.cfg.get_property(name),
         }
     }
 }

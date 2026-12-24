@@ -48,7 +48,7 @@ use g2g_core::{
     PropError, PropKind, PropValue, PropertySpec,
 };
 
-use crate::httperror::http_err;
+use crate::httperror::{http_err, signalling_client};
 use crate::rtspsrc::RtspSrc;
 use crate::xmlutil::{iso8601_utc, xml_escape};
 
@@ -118,7 +118,7 @@ pub async fn resolve_stream_uri(
     user: &str,
     pass: &str,
 ) -> Result<String, G2gError> {
-    let client = reqwest::Client::new();
+    let client = signalling_client();
 
     // 1. GetCapabilities(Media) -> media service XAddr.
     let caps_resp = soap_call(&client, service_url, user, pass, &get_capabilities_body()).await?;

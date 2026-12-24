@@ -59,6 +59,7 @@ use g2g_core::{
     PropError, PropKind, PropValue, PropertySpec, Rate, VideoCodec,
 };
 
+use crate::acceptclient::accept_client;
 use crate::filesink::io_err;
 use crate::oneport::OnePortSink;
 use crate::padforward::{forward_pads, PadSink, PAD_QUEUE};
@@ -239,12 +240,12 @@ impl RtspServerSrc {
             let mut sinks = sinks;
             let mut pads = ingest_pads(&mut sinks, &formats, &activity, server.frame_period_ns());
             loop {
-                let (control, _peer) = listener.accept().await.map_err(io_err)?;
+                let control = accept_client(&listener).await;
                 activity.set(g2g_core::metrics::monotonic_ns());
                 // Anyone connecting during the handshake is refused too, so a
                 // second publisher never waits in the backlog.
                 let session = tokio::select! {
-                    r = handshake(control, server.responder(VIDEO_PORT), &activity) => r?,
+                    session = handshake(control, server.responder(VIDEO_PORT), &activity) => session,
                     _ = inactive_for(&activity, timeout_ns) => None,
                     _ = refuse_extras(&listener, &refused) => unreachable!("refusal never ends"),
                 };
@@ -288,11 +289,7 @@ impl RtspServerSrc {
 /// forever; the caller runs it as a `select!` arm alongside the live session.
 async fn refuse_extras(listener: &tokio::net::TcpListener, refused: &Cell<u64>) {
     loop {
-        let Ok((sock, _peer)) = listener.accept().await else {
-            // A listener that cannot accept right now must not spin the task.
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            continue;
-        };
+        let sock = accept_client(listener).await;
         refused.set(refused.get().saturating_add(1));
         // Answer on a detached task: this loop is cancelled the instant the live
         // session ends, and a publisher that connected in that same instant must

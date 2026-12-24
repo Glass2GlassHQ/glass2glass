@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+use crate::acceptclient::REQUEST_DEADLINE;
 use crate::httphead::{head_len, HEAD_TERMINATOR, MAX_HEAD_BYTES};
 
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -27,6 +28,7 @@ pub(crate) struct HttpRequest {
 pub(crate) enum RequestError {
     Malformed,
     TooLarge,
+    TimedOut,
 }
 
 /// One complete request from `buf`, `None` until the head and body have arrived.
@@ -84,6 +86,14 @@ pub(crate) fn parse_request(buf: &[u8]) -> Result<Option<HttpRequest>, RequestEr
 }
 
 pub(crate) async fn read_request<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<HttpRequest, RequestError> {
+    tokio::time::timeout(REQUEST_DEADLINE, receive_request(stream))
+        .await
+        .unwrap_or(Err(RequestError::TimedOut))
+}
+
+async fn receive_request<S: AsyncRead + Unpin>(
     stream: &mut S,
 ) -> Result<HttpRequest, RequestError> {
     let mut buf = Vec::new();

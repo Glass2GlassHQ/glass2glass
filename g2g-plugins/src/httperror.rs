@@ -2,6 +2,9 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(any(feature = "webrtc", feature = "onvif"))]
+use core::time::Duration;
+
 use g2g_core::{G2gError, HardwareError, HttpTransportFailure};
 
 type FailedAt = fn(&reqwest::Error) -> bool;
@@ -19,6 +22,18 @@ const TRANSPORT_FAILURES: [(FailedAt, HttpTransportFailure); 6] = [
 #[cfg(feature = "http-src")]
 pub(crate) const HTTP_STALLED: G2gError =
     G2gError::Hardware(HardwareError::HttpTransport(HttpTransportFailure::Timeout));
+
+#[cfg(any(feature = "webrtc", feature = "onvif"))]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+// for requests with one short answer, the limit covers the whole exchange
+#[cfg(any(feature = "webrtc", feature = "onvif"))]
+pub(crate) fn signalling_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .expect("the TLS backend starts")
+}
 
 /// reqwest transport / status failures map to a hardware-ish I/O error; the run
 /// fails loud and the pipeline surfaces it, naming the HTTP status when the

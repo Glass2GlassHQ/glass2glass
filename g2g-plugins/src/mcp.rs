@@ -191,17 +191,23 @@ impl McpServer {
             if line.trim().is_empty() {
                 continue;
             }
-            let request: Value = match serde_json::from_str(&line) {
-                Ok(request) => request,
-                Err(_) => continue,
+            let (id, result) = match serde_json::from_str::<Value>(&line) {
+                Ok(request) => {
+                    let method = request
+                        .get("method")
+                        .and_then(|method| method.as_str())
+                        .unwrap_or("");
+                    let result = self.dispatch(method, request.get("params"));
+                    let Some(id) = request.get("id").cloned() else {
+                        continue;
+                    };
+                    (id, result)
+                }
+                Err(error) => (
+                    Value::Null,
+                    Err((-32700, format!("the line is not JSON: {error}"))),
+                ),
             };
-            let method = request
-                .get("method")
-                .and_then(|method| method.as_str())
-                .unwrap_or("");
-            let id = request.get("id").cloned();
-            let result = self.dispatch(method, request.get("params"));
-            let Some(id) = id else { continue };
             let envelope = match result {
                 Ok(value) => json!({ "jsonrpc": "2.0", "id": id, "result": value }),
                 Err((code, message)) => {

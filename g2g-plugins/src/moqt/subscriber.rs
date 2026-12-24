@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::log::LogSource;
-use g2g_core::{g2g_debug, FrameTiming, G2gError};
+use g2g_core::{g2g_debug, FrameTiming, G2gError, PropError, PropValue};
 
 use web_transport_quinn::SendStream;
 
@@ -75,6 +75,58 @@ impl Default for SubscriberConfig {
             catchup_groups: 0,
             timeout_ms: 15_000,
             wanted_tracks: Vec::new(),
+        }
+    }
+}
+
+impl SubscriberConfig {
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        let string = || {
+            value
+                .as_str()
+                .map(ToString::to_string)
+                .ok_or(PropError::Type)
+        };
+        let uint = || value.as_uint().ok_or(PropError::Type);
+        match name {
+            "location" => self.location = string()?,
+            "namespace" => self.namespace = string()?,
+            "init-track-name" => self.init_track = string()?,
+            "catalog-track-name" => self.catalog_track = string()?,
+            "server-certificate-hashes" => self.cert_hashes = string()?,
+            "catalog" => self.use_catalog = value.as_bool().ok_or(PropError::Type)?,
+            "max-request-id" => self.max_request_id = uint()?,
+            "versions" => {
+                let list = string()?;
+                parse_versions(&list).map_err(|_| PropError::Value)?;
+                self.versions = list;
+            }
+            "max-groups" => self.max_groups = uint()?,
+            "max-buffer-bytes" => self.max_buffer_bytes = uint()?,
+            "max-object-size" => self.max_object_bytes = uint()?,
+            "catchup-groups" => self.catchup_groups = uint()?,
+            "timeout" => self.timeout_ms = uint()?,
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "location" => Some(PropValue::Str(self.location.clone())),
+            "namespace" => Some(PropValue::Str(self.namespace.clone())),
+            "init-track-name" => Some(PropValue::Str(self.init_track.clone())),
+            "catalog-track-name" => Some(PropValue::Str(self.catalog_track.clone())),
+            "server-certificate-hashes" => Some(PropValue::Str(self.cert_hashes.clone())),
+            "catalog" => Some(PropValue::Bool(self.use_catalog)),
+            "max-request-id" => Some(PropValue::Uint(self.max_request_id)),
+            "versions" => Some(PropValue::Str(self.versions.clone())),
+            "max-groups" => Some(PropValue::Uint(self.max_groups)),
+            "max-buffer-bytes" => Some(PropValue::Uint(self.max_buffer_bytes)),
+            "max-object-size" => Some(PropValue::Uint(self.max_object_bytes)),
+            "catchup-groups" => Some(PropValue::Uint(self.catchup_groups)),
+            "timeout" => Some(PropValue::Uint(self.timeout_ms)),
+            _ => None,
         }
     }
 }
@@ -239,6 +291,14 @@ impl Subscription {
     }
 }
 
+fn held_bytes(event: &DataEvent) -> usize {
+    let payload = match event {
+        DataEvent::Object { object, .. } => object.payload.len(),
+        _ => 0,
+    };
+    size_of::<DataEvent>().saturating_add(payload)
+}
+
 /// The subscriptions and the reorder state they share, identical whichever
 /// draft delivers the events: ordering is not version-specific.
 #[derive(Debug)]
@@ -385,18 +445,13 @@ impl SubsState {
     /// Hold a data event for an alias no subscription has yet, bounded by the
     /// same byte budget the reassembler uses.
     pub fn hold_orphan(&mut self, event: DataEvent) {
-        if let DataEvent::Object { object, .. } = &event {
-            self.orphan_bytes = self.orphan_bytes.saturating_add(object.payload.len());
-        }
+        self.orphan_bytes = self.orphan_bytes.saturating_add(held_bytes(&event));
         self.orphans.push_back(event);
         while self.orphan_bytes > self.max_bytes {
-            match self.orphans.pop_front() {
-                Some(DataEvent::Object { object, .. }) => {
-                    self.orphan_bytes = self.orphan_bytes.saturating_sub(object.payload.len());
-                }
-                Some(_) => {}
-                None => break,
-            }
+            let Some(dropped) = self.orphans.pop_front() else {
+                break;
+            };
+            self.orphan_bytes = self.orphan_bytes.saturating_sub(held_bytes(&dropped));
         }
     }
 
@@ -415,9 +470,7 @@ impl SubsState {
                 DataEvent::FetchObject { .. } | DataEvent::FetchClosed { .. } => false,
             };
             if matches {
-                if let DataEvent::Object { object, .. } = &event {
-                    self.orphan_bytes = self.orphan_bytes.saturating_sub(object.payload.len());
-                }
+                self.orphan_bytes = self.orphan_bytes.saturating_sub(held_bytes(&event));
                 self.apply(at, event);
             } else {
                 self.orphans.push_back(event);
@@ -1063,5 +1116,30 @@ impl AnyDriver {
             self.fetch_joining(at, catchup_groups).await?;
         }
         Ok(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_without_a_payload_count_toward_the_orphan_budget() {
+        const MAX_BYTES: usize = 64 * 1024;
+        const UNKNOWN_TRACK: u64 = 7;
+        let namespace = TrackNamespace::from_path("g2g");
+        let mut state = SubsState::new(8, MAX_BYTES, namespace, Vec::new(), true);
+        for group_id in 0..100_000 {
+            state.handle_data(DataEvent::StreamOpened {
+                track_alias: UNKNOWN_TRACK,
+                group_id,
+            });
+        }
+        assert!(!state.orphans.is_empty());
+        assert!(state.orphans.len() * size_of::<DataEvent>() <= MAX_BYTES);
+
+        state.establish_published(1, "video", UNKNOWN_TRACK);
+        assert!(state.orphans.is_empty());
+        assert_eq!(state.orphan_bytes, 0);
     }
 }

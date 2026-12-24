@@ -428,21 +428,13 @@ impl WebRtcDuplexSession {
         self
     }
 
-    /// Set a TURN relay (a `host:port` / `turn:` / `turns:` server, or a
-    /// comma-separated list) + long-term credentials, as on the WHIP/WHEP
-    /// elements. The relayed candidates ride in the offer/answer SDP (the
-    /// duplex signal channel has no trickle), so allocation happens before the
-    /// exchange.
-    pub fn with_turn_server(
-        mut self,
-        server: impl Into<String>,
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Self {
-        self.ice.turn_server = Some(server.into());
-        self.ice.turn_user = username.into();
-        self.ice.turn_pass = password.into();
-        self
+    crate::webrtc_util::with_turn_server! {
+        /// Set a TURN relay (a `host:port` / `turn:` / `turns:` server, or a
+        /// comma-separated list) + long-term credentials, as on the WHIP/WHEP
+        /// elements. The relayed candidates ride in the offer/answer SDP (the
+        /// duplex signal channel has no trickle), so allocation happens before the
+        /// exchange.
+        ice
     }
 
     /// Override the post-send linger window (default 1.5 s).

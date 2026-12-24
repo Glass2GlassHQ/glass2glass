@@ -24,6 +24,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::accept_client;
 use crate::filesink::io_err;
 use crate::fmp4segment::{fragment_info, track_timelines};
 use crate::httprequest::{read_request, HttpRequest};
@@ -361,7 +362,8 @@ impl FileServer {
 }
 
 async fn accept_file_requests(listener: TcpListener, publisher: FilePublisher) {
-    while let Ok((stream, _peer)) = listener.accept().await {
+    loop {
+        let stream = accept_client(&listener).await;
         tokio::spawn(answer_file_request(stream, publisher.clone()));
     }
 }
@@ -725,7 +727,8 @@ async fn accept_stream_requests(
     content_type: &'static str,
     arrived: mpsc::UnboundedSender<TcpStream>,
 ) {
-    while let Ok((stream, _peer)) = listener.accept().await {
+    loop {
+        let stream = accept_client(&listener).await;
         tokio::spawn(answer_stream_request(stream, content_type, arrived.clone()));
     }
 }

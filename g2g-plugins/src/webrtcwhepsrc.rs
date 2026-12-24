@@ -179,20 +179,12 @@ impl WebRtcWhepSrc {
         self
     }
 
-    /// Set a TURN relay (`host:port`) with long-term credentials, the fallback
-    /// for NAT/firewall situations a STUN server-reflexive candidate cannot
-    /// traverse. Composes with [`Self::with_stun_server`]; ICE prefers the
-    /// direct paths and falls back to the relay only if they fail.
-    pub fn with_turn_server(
-        mut self,
-        server: impl Into<String>,
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Self {
-        self.endpoint.ice.turn_server = Some(server.into());
-        self.endpoint.ice.turn_user = username.into();
-        self.endpoint.ice.turn_pass = password.into();
-        self
+    crate::webrtc_util::with_turn_server! {
+        /// Set a TURN relay (`host:port`) with long-term credentials, the fallback
+        /// for NAT/firewall situations a STUN server-reflexive candidate cannot
+        /// traverse. Composes with [`Self::with_stun_server`]; ICE prefers the
+        /// direct paths and falls back to the relay only if they fail.
+        endpoint.ice
     }
 
     /// Subscribe to the Opus audio track instead of H.264 video. The source

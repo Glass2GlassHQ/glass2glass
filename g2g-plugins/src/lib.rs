@@ -1573,6 +1573,13 @@ pub use webrtc_util::IceTransportPolicy;
     all(target_os = "linux", feature = "local-dmabuf")
 ))]
 mod abortondrop;
+#[cfg(any(
+    feature = "webrtc",
+    feature = "http-server",
+    feature = "observe",
+    feature = "rtsp-server"
+))]
+mod acceptclient;
 #[cfg(all(feature = "http-server", feature = "dash"))]
 mod growingfile;
 #[cfg(any(feature = "webrtc", feature = "http-server", feature = "http-src"))]
@@ -1619,6 +1626,8 @@ pub mod whipserversrc;
 // (JWT + hand-rolled protobuf), `livekitsink` the publish element, `livekitsrc`
 // the room subscriber (answers the server-offered subscriber PC). Gated behind
 // `webrtc-livekit` (implies `webrtc`, adds the WebSocket client + JWT crypto).
+#[cfg(any(feature = "webrtc-janus", feature = "webrtc-kvs"))]
+mod webrtc_publisher;
 // Janus VideoRoom publisher and subscriber over the Janus WebSocket API.
 #[cfg(feature = "webrtc-janus")]
 mod janus_signal;

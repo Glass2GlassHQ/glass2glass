@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -49,7 +49,7 @@ use str0m::media::MediaKind;
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc, RtcConfig};
 
 use g2g_core::clock::ClockSync;
-use g2g_core::log::{short_type_name, LogName, LogSource, Target};
+use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::query::LatencyReport;
 use g2g_core::{
     g2g_debug, g2g_info, g2g_warn, Caps, G2gError, HardwareError, MultiOutputSink,
@@ -57,6 +57,7 @@ use g2g_core::{
 };
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::{accept_client, REQUEST_DEADLINE};
 use crate::arrivalstamp::ArrivalStamp;
 use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
@@ -81,6 +82,8 @@ const PORTS_PER_PUBLISHER: usize = 2;
 const DEFAULT_MAX_PUBLISHERS: usize = 1;
 // pad indices are u8 in the graph
 const MAX_PUBLISHERS: usize = u8::MAX as usize / PORTS_PER_PUBLISHER;
+// str0m reports an ICE disconnect after about 20 s, but only once it has a remote candidate
+const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
 const DATAGRAM_QUEUE_DEPTH: usize = 256;
 pub const DEFAULT_HOST_ADDR: &str = "http://127.0.0.1:8080";
 const HTTP_SCHEME: &str = "http://";
@@ -196,7 +199,7 @@ impl WhipServerSrc {
 
     /// Accept up to `n` publishers at once, each on its own pad pair (slot `i`
     /// emits video on output `2i` and Opus on `2i + 1`). The run ends when the
-    /// last connected publisher leaves.
+    /// last publisher leaves, not counting publishers that never connected.
     pub fn with_max_publishers(mut self, n: usize) -> Self {
         self.set_max_publishers(n);
         self
@@ -362,6 +365,7 @@ impl WhipServerSrc {
             offer_sdp: request.body.clone(),
             resource_id,
             media_receiver: MediaReceiver::new(self.video_codec),
+            connect_by: Some(Instant::now() + CONNECT_DEADLINE),
         });
         response
     }
@@ -395,7 +399,7 @@ static WHIPSERVERSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "max-publishers",
         PropKind::Uint,
-        "publishers accepted at once, each on its own video + audio pad pair (slot i = outputs 2i, 2i+1); the run ends when the last one leaves",
+        "publishers accepted at once, each on its own video + audio pad pair (slot i = outputs 2i, 2i+1); the run ends when the last one that connected leaves",
     )
     .with_default("1")
     .with_range("1", "127"),
@@ -531,6 +535,7 @@ impl MultiOutputSource for WhipServerSrc {
             let mut data_channels = core::mem::take(&mut self.data_channels);
             let mut turn = TurnSet::empty();
             let mut seq = 0u64;
+            let mut publisher_connected = false;
             let mut stamp = ArrivalStamp::new(self.clock_sync.clone());
             macro_rules! finish {
                 () => {{
@@ -541,7 +546,7 @@ impl MultiOutputSource for WhipServerSrc {
                 }};
             }
             // a freed slot keeps its pads for the next publisher; the run ends
-            // with the last connected publisher
+            // with the last publisher once one has connected
             macro_rules! release {
                 ($slot:expr, $reason:expr) => {{
                     let slot: usize = $slot;
@@ -550,7 +555,7 @@ impl MultiOutputSource for WhipServerSrc {
                         lane.detach();
                     }
                     g2g_info!(self, "publisher on slot {slot} left ({})", $reason);
-                    if sessions.iter().all(Option::is_none) {
+                    if publisher_connected && sessions.iter().all(Option::is_none) {
                         g2g_info!(self, "last publisher left, ending run");
                         finish!();
                     }
@@ -606,9 +611,21 @@ impl MultiOutputSource for WhipServerSrc {
                                 ended.push((slot, "publisher closed the session"));
                                 break Instant::now();
                             }
-                            Ok(Output::Timeout(t)) => break t,
+                            Ok(Output::Timeout(_))
+                                if s.connect_by.is_some_and(|limit| limit <= Instant::now()) =>
+                            {
+                                ended.push((slot, "never connected"));
+                                break Instant::now();
+                            }
+                            Ok(Output::Timeout(t)) => {
+                                break s.connect_by.map_or(t, |limit| limit.min(t))
+                            }
                             Ok(Output::Transmit(t)) => {
                                 send_transmit(&s.socket, &mut turn, &t).await
+                            }
+                            Ok(Output::Event(Event::Connected)) => {
+                                s.connect_by = None;
+                                publisher_connected = true;
                             }
                             Ok(Output::Event(Event::MediaAdded(m))) => {
                                 g2g_debug!(
@@ -789,6 +806,8 @@ struct Session {
     remote_ufrag: Option<String>,
     offer_sdp: String,
     media_receiver: MediaReceiver,
+    // `None` once connected
+    connect_by: Option<Instant>,
 }
 
 impl Session {
@@ -969,6 +988,7 @@ enum Status {
     Unauthorized,
     NotFound,
     MethodNotAllowed,
+    RequestTimeout,
     Conflict,
     PreconditionFailed,
     PayloadTooLarge,
@@ -987,6 +1007,7 @@ impl Status {
             Status::Unauthorized => (401, "Unauthorized"),
             Status::NotFound => (404, "Not Found"),
             Status::MethodNotAllowed => (405, "Method Not Allowed"),
+            Status::RequestTimeout => (408, "Request Timeout"),
             Status::Conflict => (409, "Conflict"),
             Status::PreconditionFailed => (412, "Precondition Failed"),
             Status::PayloadTooLarge => (413, "Payload Too Large"),
@@ -1064,6 +1085,7 @@ impl RequestError {
         match self {
             RequestError::Malformed => HttpResponse::new(Status::BadRequest),
             RequestError::TooLarge => HttpResponse::new(Status::PayloadTooLarge),
+            RequestError::TimedOut => HttpResponse::new(Status::RequestTimeout),
         }
     }
 }
@@ -1107,29 +1129,21 @@ async fn accept_connections(
     requests: mpsc::Sender<PendingRequest>,
 ) {
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let requests = requests.clone();
-                match tls.clone() {
-                    Some(acceptor) => {
-                        tokio::spawn(async move {
-                            // a failed handshake is the client's problem, nothing to answer
-                            if let Ok(stream) = acceptor.accept(stream).await {
-                                serve_connection(stream, requests).await;
-                            }
-                        });
+        let stream = accept_client(&listener).await;
+        let requests = requests.clone();
+        match tls.clone() {
+            Some(acceptor) => {
+                tokio::spawn(async move {
+                    let handshake = acceptor.accept(stream);
+                    // a failed handshake is the client's problem, nothing to answer
+                    if let Ok(Ok(stream)) = tokio::time::timeout(REQUEST_DEADLINE, handshake).await
+                    {
+                        serve_connection(stream, requests).await;
                     }
-                    None => {
-                        tokio::spawn(serve_connection(stream, requests));
-                    }
-                }
+                });
             }
-            Err(e) => {
-                g2g_warn!(
-                    &Target::category(short_type_name::<WhipServerSrc>()),
-                    "accept failed: {e}"
-                );
-                return;
+            None => {
+                tokio::spawn(serve_connection(stream, requests));
             }
         }
     }
