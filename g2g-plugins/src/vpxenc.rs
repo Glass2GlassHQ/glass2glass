@@ -282,9 +282,6 @@ impl VpxContext {
         bitrate_kbps: u32,
     ) -> Result<Self, G2gError> {
         let interface = codec_interface(codec)?;
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
         // SAFETY: `vpx_codec_enc_cfg_t` is a plain C struct of integers, rationals
         // and pointers, for which all-zero is a valid value.
         let mut config: ffi::vpx_codec_enc_cfg_t = unsafe { core::mem::zeroed() };
@@ -343,9 +340,9 @@ impl VpxContext {
         // SAFETY: `vpx_image_t` is a plain C struct, all-zero is valid before
         // `vpx_img_wrap` fills it.
         let mut image: ffi::vpx_image_t = unsafe { core::mem::zeroed() };
-        // SAFETY: `i420` holds `width * height * 3 / 2` bytes and outlives the
-        // `vpx_codec_encode` call below. libvpx only reads the wrapped pixels, so
-        // the `*mut` cast never leads to a write.
+        // SAFETY: `i420` holds a full frame and outlives the `vpx_codec_encode`
+        // call below. libvpx only reads the wrapped pixels, so the `*mut` cast
+        // never leads to a write.
         let wrapped = unsafe {
             ffi::vpx_img_wrap(
                 &mut image,
@@ -358,6 +355,18 @@ impl VpxContext {
         };
         if wrapped.is_null() {
             return Err(G2gError::Hardware(HardwareError::Other));
+        }
+        // vpx_img_wrap rounds an odd luma width and height up to even ones
+        for plane in 0..RawVideoFormat::I420.plane_count() {
+            let (offset, stride, _) = crate::pixel::tight_plane(
+                RawVideoFormat::I420,
+                plane,
+                self.width as usize,
+                self.height as usize,
+            )
+            .ok_or(G2gError::CapsMismatch)?;
+            image.planes[plane] = i420[offset..].as_ptr().cast_mut();
+            image.stride[plane] = stride as c_int;
         }
         // SAFETY: the context is initialized and `image` wraps live pixel data.
         check_vpx(unsafe {
