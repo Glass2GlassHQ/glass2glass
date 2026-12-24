@@ -156,6 +156,7 @@ pub enum PipelinePacket {
     /// an element that passes its input stream on: a transform whose output caps
     /// are its input caps, or the followed input of a fan-in. A tag writer moves
     /// the offset by the bytes it adds, and `aesenc` and `aesdec` drop the packet.
+    /// `valve` and `trim` drop it once they have dropped bytes.
     Overwrite { offset: u64, frame: Frame },
     /// One SCTE-35 `splice_info_section`, its splice times on the pipeline's
     /// 90 kHz clock. It travels with the video like gst's SCTE-35 event: an

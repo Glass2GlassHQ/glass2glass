@@ -45,6 +45,7 @@ pub struct Trim {
     stop_ns: u64,
     kept: u64,
     ended: bool,
+    start_cut: bool,
     configured: bool,
 }
 
@@ -61,6 +62,7 @@ impl Trim {
             stop_ns: DEFAULT_STOP_NS,
             kept: 0,
             ended: false,
+            start_cut: false,
             configured: false,
         }
     }
@@ -146,12 +148,14 @@ impl AsyncElement for Trim {
                         return Ok(());
                     }
                     if pts_ns < self.start_ns {
+                        self.start_cut = true;
                         return Ok(());
                     }
                     frame.timing = self.rebased(frame.timing);
                     self.kept += 1;
                     out.push(PipelinePacket::DataFrame(frame)).await?;
                 }
+                PipelinePacket::Overwrite { .. } if self.start_cut => {}
                 // The runner's transform arm forwards EOS; don't double it.
                 PipelinePacket::Eos => {}
                 other => {

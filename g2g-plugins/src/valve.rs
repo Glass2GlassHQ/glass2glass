@@ -132,6 +132,7 @@ impl AsyncElement for Valve {
                 }
                 PipelinePacket::CapsChanged(caps) if hold_state => self.held_caps = Some(caps),
                 PipelinePacket::Segment(segment) if hold_state => self.held_segment = Some(segment),
+                PipelinePacket::Overwrite { .. } if self.dropped > 0 => {}
                 PipelinePacket::Eos => {}
                 other => {
                     out.push(other).await?;

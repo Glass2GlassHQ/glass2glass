@@ -203,3 +203,18 @@ async fn a_muxed_file_is_not_patched_by_a_track() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_stream_with_missing_bytes_is_not_patched() {
+    let files = Files::new("cut");
+    for runner in RUNNERS {
+        let closed = files.encoded(runner, "valve drop=true").await;
+        assert!(closed.is_empty(), "{runner:?}: {} bytes", closed.len());
+
+        let whole = files.encoded(runner, "identity").await;
+        let trimmed = files.encoded(runner, "trim start=200000000").await;
+        assert!(!trimmed.is_empty(), "{runner:?}");
+        assert!(trimmed.len() < whole.len(), "{runner:?}");
+        assert!(whole.ends_with(&trimmed), "{runner:?}");
+    }
+}
