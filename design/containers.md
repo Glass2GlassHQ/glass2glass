@@ -1672,6 +1672,9 @@ under a `text` handler, because CMAF allows only WebVTT and IMSC1 text. Each cue
 is a `vttc` holding a `payl`, the time between cues is an empty `vtte`, and the
 `ftyp` lists the `cwvt` brand. ffmpeg 9 reads a `wvtt` track as an unknown data
 stream, so only g2g's demuxer reads it back (`m2785_mp4mux_wvtt`).
+A text track shows one sample at a time, so a cue that starts before the last one ends
+cuts the last one short, as in ffmpeg. With a fragment per cue the last one has left
+already, and the new cue follows on behind it. The first pause brings the cues back on time.
 
 A `Caps::Text{Ttml}` pad, one TTML document per frame as `ttmlenc` writes and
 `mp4demux` reads, becomes an `stpp` track under a `subt` handler with an `sthd`
@@ -2231,7 +2234,8 @@ channel is silently dropped.
 
 `interleave` and `audiointerleave` make input pad `i` channel `i` of the output, with the
 PCM shape set by `format` and `rate`, since a fan-in declares its output before its pads
-negotiate. `interleave` joins the pads by sample count, so it takes no notice of a `Gap`. `audiointerleave` puts each
+negotiate. `interleave` joins the pads by sample count, so it takes no notice of a `Gap`. `audiomixer` and `audiointerleave`
+play only the samples inside an input's segment. `audiointerleave` puts each
 buffer at its running time, from 0: a pad that starts late is silent until then, and a
 timestamp more than `alignment-threshold` (40 ms) off the sample count moves the pad once
 it has been off for `discont-wait` (1 s), as in gst. It sends `output-buffer-duration`

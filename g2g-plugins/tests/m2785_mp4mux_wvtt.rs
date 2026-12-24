@@ -123,8 +123,7 @@ async fn parsed_cues() -> Vec<Cue> {
     sink.cues
 }
 
-async fn mux_cmaf_text(cues: &[Cue]) -> Vec<u8> {
-    let mut mux = Mp4MuxN::new(1).with_cmaf(true);
+async fn mux_text(mut mux: Mp4MuxN, cues: &[Cue]) -> Vec<u8> {
     mux.configure_pipeline(0, &text_caps()).unwrap();
     let mut sink = Bytes::default();
     for cue in cues {
@@ -148,14 +147,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         .any(|window| window == needle)
 }
 
-#[tokio::test]
-async fn a_cmaf_text_track_is_wvtt_and_round_trips_with_empty_gap_cues() {
-    let cues = parsed_cues().await;
-    let file = mux_cmaf_text(&cues).await;
-    assert!(contains(&file, b"cwvt"), "the CMAF WebVTT brand is listed");
-    assert!(contains(&file, b"wvtt") && contains(&file, b"vttCWEBVTT"));
-    assert!(!contains(&file, b"tx3g"), "CMAF allows no tx3g track");
-
+async fn demuxed_cues(file: Vec<u8>) -> Vec<Cue> {
     let mut demux = Mp4DemuxN::new(Vec::from([Mp4Port {
         track_id: 1,
         caps: text_caps(),
@@ -166,8 +158,58 @@ async fn a_cmaf_text_track_is_wvtt_and_round_trips_with_empty_gap_cues() {
         .await
         .unwrap();
     demux.process(PipelinePacket::Eos, &mut sink).await.unwrap();
+    sink.cues
+}
+
+#[tokio::test]
+async fn overlapping_cues_do_not_move_the_later_ones() {
+    const SECOND_NS: u64 = 1_000_000_000;
+    let cues: Vec<Cue> = [
+        ("one", 0, 5),
+        ("two", 2, 6),
+        ("three", 10, 12),
+        ("four", 11, 13),
+        ("five", 20, 21),
+    ]
+    .into_iter()
+    .map(|(text, start_s, end_s)| Cue {
+        text: text.into(),
+        pts_ns: start_s * SECOND_NS,
+        duration_ns: (end_s - start_s) * SECOND_NS,
+    })
+    .collect();
+    let cut = [(0, 2), (2, 6), (10, 11), (11, 13), (20, 21)];
+    // each cue leaves at once as a fragment, so the earlier one stays whole
+    let sent_whole = [(0, 5), (5, 9), (10, 12), (12, 14), (20, 21)];
+    for (mux, expected) in [
+        (Mp4MuxN::new(1).with_cmaf(true), cut),
+        (Mp4MuxN::new(1).with_fragmented(false), cut),
+        (Mp4MuxN::new(1), sent_whole),
+    ] {
+        let written: Vec<(u64, u64)> = demuxed_cues(mux_text(mux, &cues).await)
+            .await
+            .into_iter()
+            .filter(|cue| !cue.text.is_empty())
+            .map(|cue| {
+                let end_ns = cue.pts_ns + cue.duration_ns;
+                (cue.pts_ns / SECOND_NS, end_ns / SECOND_NS)
+            })
+            .collect();
+        assert_eq!(written, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_cmaf_text_track_is_wvtt_and_round_trips_with_empty_gap_cues() {
+    let cues = parsed_cues().await;
+    let file = mux_text(Mp4MuxN::new(1).with_cmaf(true), &cues).await;
+    assert!(contains(&file, b"cwvt"), "the CMAF WebVTT brand is listed");
+    assert!(contains(&file, b"wvtt") && contains(&file, b"vttCWEBVTT"));
+    assert!(!contains(&file, b"tx3g"), "CMAF allows no tx3g track");
+
     assert_eq!(
-        sink.cues
+        demuxed_cues(file)
+            .await
             .iter()
             .map(|cue| (cue.text.as_str(), cue.pts_ns, cue.duration_ns))
             .collect::<Vec<_>>(),
