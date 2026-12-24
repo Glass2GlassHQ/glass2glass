@@ -40,11 +40,10 @@ use g2g_core::log::Target;
 use g2g_core::runtime::{ElementSeekRoute, SeekController, StreamSelectController};
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use g2g_core::{
-    g2g_error, AsyncElement, AudioFormat, BusHandle, ByteStreamEncoding, Caps, CapsConstraint,
-    CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, LatencyReport,
-    MultiOutputElement, MultiOutputSink, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PropError, PropKind, PropValue, PropertySpec, Rate, Seek, Segment, Stream, StreamType,
-    SubPictureFormat, VideoCodec,
+    g2g_error, AudioFormat, BusHandle, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
+    ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, LatencyReport,
+    MultiOutputElement, MultiOutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, Rate, Stream, StreamType, SubPictureFormat, VideoCodec,
 };
 
 use crate::access_unit::AccessUnitFramer;
@@ -63,6 +62,7 @@ use crate::mpegts::{
     STREAM_TYPE_MPEG2_VIDEO, STREAM_TYPE_MPEG4P2,
 };
 use crate::nalparse::NalCodec;
+use crate::oneport::OnePortElement;
 use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::outputselector::push_to_every_port;
 use crate::typefind::elementary_audio_caps;
@@ -1605,33 +1605,7 @@ impl HeldUntilFirstStamp {
 /// let demux = PsDemux::new().with_stream(PsStream::Ac3);
 /// assert_eq!(demux.stream(), PsStream::Ac3);
 /// ```
-#[derive(Debug)]
-pub struct PsDemux {
-    demux: PsDemuxer,
-    /// The elementary stream this instance forwards (the single output pad).
-    stream: PsStream,
-    // the `selection_id` among the streams carrying `stream`, `None` for the first of them
-    stream_id: Option<u8>,
-    configured: bool,
-    emitted: u64,
-    /// Pipeline bus, for announcing the file's `StreamCollection`. Inert unless
-    /// `with_bus` wired it.
-    bus: Option<BusHandle>,
-    /// Set once the `StreamCollection` has been announced, so it posts once.
-    collection_posted: bool,
-    /// The output caps last announced, so the sequence header's geometry emits
-    /// one `CapsChanged` and no more.
-    last_caps: Option<Caps>,
-    /// Subpicture only: whether the synthesized `.idx` config has gone out in
-    /// band ahead of the first cue.
-    config_sent: bool,
-    /// Set once the stream-start `Segment` has gone out. A DVD title's PTS
-    /// starts wherever the disc puts it (a mid-title slice can open at hundreds
-    /// of seconds), so the first frame's PTS must be mapped to running time 0
-    /// or a paced sink holds every frame until that wall-clock offset passes.
-    segment_sent: bool,
-    held_until_first_stamp: HeldUntilFirstStamp,
-}
+pub type PsDemux = OnePortElement<PsDemuxN>;
 
 impl Default for PsDemux {
     fn default() -> Self {
@@ -1641,195 +1615,94 @@ impl Default for PsDemux {
 
 impl PsDemux {
     pub fn new() -> Self {
-        Self {
-            demux: PsDemuxer::new(),
-            stream: PsStream::Mpeg2,
-            stream_id: None,
-            configured: false,
-            emitted: 0,
-            bus: None,
-            collection_posted: false,
-            last_caps: None,
-            config_sent: false,
-            segment_sent: false,
-            held_until_first_stamp: HeldUntilFirstStamp::default(),
-        }
+        let mut demux = PsDemuxN::new(Vec::from([PsStream::Mpeg2]));
+        demux.announces_negotiated_caps = false;
+        Self::wrap(demux, "PsDemux")
     }
 
     /// Select which elementary stream to forward (default [`PsStream::Mpeg2`]).
-    pub fn with_stream(mut self, stream: PsStream) -> Self {
-        self.stream = stream;
-        self
+    pub fn with_stream(self, stream: PsStream) -> Self {
+        self.map(|mut demux| {
+            demux.ports[0] = stream;
+            demux
+        })
     }
 
     /// Attach the pipeline bus so the file's `StreamCollection` is announced once
     /// the first packets of each stream have been seen, the program stream
     /// sibling of [`TsDemux::with_bus`](crate::tsdemux::TsDemux::with_bus).
-    pub fn with_bus(mut self, bus: BusHandle) -> Self {
-        self.bus = Some(bus);
-        self
+    pub fn with_bus(self, bus: BusHandle) -> Self {
+        self.map(|demux| demux.with_bus(bus))
     }
 
     /// The elementary stream this instance forwards.
     pub fn stream(&self) -> PsStream {
-        self.stream
+        self.element.ports[0]
     }
 
     /// Count of frames forwarded.
     pub fn emitted(&self) -> u64 {
-        self.emitted
+        self.element.emitted()
     }
+}
 
-    /// The input this element accepts: an MPEG program stream.
-    fn input_caps() -> Caps {
-        Caps::ByteStream {
-            encoding: ByteStreamEncoding::MpegPs,
+/// The input a program stream demuxer accepts.
+fn input_caps() -> Caps {
+    Caps::ByteStream {
+        encoding: ByteStreamEncoding::MpegPs,
+    }
+}
+
+/// The output caps for a selection, at the placeholder geometry the sequence
+/// header refines via `CapsChanged` (never `Dim::Any`, which cannot fixate).
+fn output_caps(stream: PsStream) -> Caps {
+    match stream {
+        PsStream::Mpeg2 => crate::typefind::elementary_video_caps(VideoCodec::Mpeg2),
+        PsStream::H264 => crate::typefind::elementary_video_caps(VideoCodec::H264),
+        PsStream::Mp2 => elementary_audio_caps(AudioFormat::Mp2),
+        PsStream::Aac => elementary_audio_caps(AudioFormat::Aac),
+        PsStream::Ac3 => elementary_audio_caps(AudioFormat::Ac3),
+        PsStream::Dts => elementary_audio_caps(AudioFormat::Dts),
+        PsStream::Lpcm => audio_caps(AudioFormat::PcmS16Le, 2, 48_000),
+        PsStream::SubPicture => Caps::SubPicture {
+            format: SubPictureFormat::VobSub,
+        },
+    }
+}
+
+/// The video caps a sequence header fixes, or `None` for a non-video
+/// selection or a unit seen before any header parsed.
+fn refined_video_caps(stream: PsStream, seq: Option<SequenceHeader>) -> Option<Caps> {
+    if stream != PsStream::Mpeg2 {
+        return None;
+    }
+    let seq = seq?;
+    Some(Caps::CompressedVideo {
+        codec: VideoCodec::Mpeg2,
+        width: Dim::Fixed(seq.width),
+        height: Dim::Fixed(seq.height),
+        framerate: Rate::Fixed(seq.framerate_q16),
+        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        pixel_aspect: seq.pixel_aspect,
+        alignment: g2g_core::BitstreamAlignment::Unspecified,
+    })
+}
+
+/// Map one observed elementary stream to a [`Stream`] for the collection.
+fn es_to_stream(demux: &PsDemuxer, es: &PsElementaryStream) -> Option<Stream> {
+    let kind = demux.stream_kind(es)?;
+    let stream_type = match kind {
+        PsStream::Mpeg2 | PsStream::H264 => StreamType::Video,
+        PsStream::Mp2 | PsStream::Aac | PsStream::Ac3 | PsStream::Dts | PsStream::Lpcm => {
+            StreamType::Audio
         }
-    }
-
-    /// The output caps for a selection, at the placeholder geometry the sequence
-    /// header refines via `CapsChanged` (never `Dim::Any`, which cannot fixate).
-    fn output_caps(stream: PsStream) -> Caps {
-        match stream {
-            PsStream::Mpeg2 => crate::typefind::elementary_video_caps(VideoCodec::Mpeg2),
-            PsStream::H264 => crate::typefind::elementary_video_caps(VideoCodec::H264),
-            PsStream::Mp2 => elementary_audio_caps(AudioFormat::Mp2),
-            PsStream::Aac => elementary_audio_caps(AudioFormat::Aac),
-            PsStream::Ac3 => elementary_audio_caps(AudioFormat::Ac3),
-            PsStream::Dts => elementary_audio_caps(AudioFormat::Dts),
-            PsStream::Lpcm => audio_caps(AudioFormat::PcmS16Le, 2, 48_000),
-            PsStream::SubPicture => Caps::SubPicture {
-                format: SubPictureFormat::VobSub,
-            },
-        }
-    }
-
-    /// The video caps a sequence header fixes, or `None` for a non-video
-    /// selection or a unit seen before any header parsed.
-    fn refined_video_caps(stream: PsStream, seq: Option<SequenceHeader>) -> Option<Caps> {
-        if stream != PsStream::Mpeg2 {
-            return None;
-        }
-        let seq = seq?;
-        Some(Caps::CompressedVideo {
-            codec: VideoCodec::Mpeg2,
-            width: Dim::Fixed(seq.width),
-            height: Dim::Fixed(seq.height),
-            framerate: Rate::Fixed(seq.framerate_q16),
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: seq.pixel_aspect,
-            alignment: g2g_core::BitstreamAlignment::Unspecified,
-        })
-    }
-
-    /// Announce the observed elementary streams as a
-    /// [`BusMessage::StreamCollection`], once. A program stream has no table to
-    /// read, so the collection is what the parser has seen packets of by now.
-    fn post_stream_collection(&mut self) {
-        let streams = self.demux.streams().iter();
-        post_collection(
-            &mut self.collection_posted,
-            self.bus.as_ref(),
-            "mpegps-0",
-            streams.filter_map(|es| Self::es_to_stream(&self.demux, es)),
-        );
-    }
-
-    /// Map one observed elementary stream to a [`Stream`] for the collection.
-    fn es_to_stream(demux: &PsDemuxer, es: &PsElementaryStream) -> Option<Stream> {
-        let kind = demux.stream_kind(es)?;
-        let stream_type = match kind {
-            PsStream::Mpeg2 | PsStream::H264 => StreamType::Video,
-            PsStream::Mp2 | PsStream::Aac | PsStream::Ac3 | PsStream::Dts | PsStream::Lpcm => {
-                StreamType::Audio
-            }
-            PsStream::SubPicture => StreamType::Text,
-        };
-        Some(Stream::new(
-            stream_id(es),
-            stream_type,
-            observed_caps(demux, es, kind)?,
-        ))
-    }
-
-    fn selected_stream(&self) -> Option<PsElementaryStream> {
-        let Some(id) = self.stream_id else {
-            return first_stream_of_kind(&self.demux, self.stream);
-        };
-        self.demux
-            .streams()
-            .iter()
-            .copied()
-            .find(|es| self.demux.stream_kind(es) == Some(self.stream) && es.selection_id() == id)
-    }
-
-    /// Emit each completed access unit of the selected stream as a frame.
-    async fn emit_units(
-        &mut self,
-        units: Vec<PsUnit>,
-        out: &mut dyn OutputSink,
-    ) -> Result<(), G2gError> {
-        for u in units {
-            let es = PsElementaryStream {
-                stream_id: u.stream_id,
-                substream_id: u.substream_id,
-            };
-            if self.selected_stream() != Some(es) {
-                continue; // a stream other than the selected one
-            }
-            let pts_ns = ns_from_90khz(u.pts_90khz);
-            // Reordered video carries a separate DTS; fall back to the PTS when
-            // the packet had none (the convention the TS / mkv demuxers share).
-            let dts_ns = ns_from_90khz(u.dts_90khz).or(pts_ns);
-            // the DTS, since open-GOP B frames after the first I frame present before it
-            if !self.segment_sent {
-                let start_ns = dts_ns.unwrap_or(self.held_until_first_stamp.opening_ns());
-                self.segment_sent = true;
-                let seg = Segment::for_flush_seek(&Seek::flush_to(start_ns), None);
-                out.push(PipelinePacket::Segment(seg)).await?;
-            }
-            let pts_ns = pts_ns.unwrap_or(FrameTiming::PTS_NONE);
-            let dts_ns = dts_ns.unwrap_or(FrameTiming::DTS_NONE);
-            // The sequence header is only known once a video packet has been
-            // parsed, so the refinement rides ahead of the frame it describes,
-            // and follows a mid-stream splice that changes it.
-            if let Some(caps) = u.refined_caps(self.stream) {
-                if self.last_caps.as_ref() != Some(&caps) {
-                    out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                    self.last_caps = Some(caps);
-                }
-            }
-            // The `.idx` needs the video's geometry, which is only known once a
-            // video access unit has completed. A cue can arrive first (a stream
-            // joined mid-title), so the send is only marked done once it really
-            // went out: a later cue then still gets the geometry rather than the
-            // decoder keeping its default forever.
-            if self.stream == PsStream::SubPicture && !self.config_sent {
-                if let Some(blob) = idx_config_blob(&self.demux) {
-                    self.config_sent = true;
-                    let frame = config_frame(blob, pts_ns, self.emitted);
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(frame)).await?;
-                }
-            }
-            let duration_ns = u.duration_ns(self.stream);
-            let keyframe = unit_is_keyframe(self.stream, &u.data);
-            let frame = Frame::from_system_bytes(
-                u.data,
-                FrameTiming {
-                    pts_ns,
-                    dts_ns,
-                    duration_ns,
-                    keyframe,
-                    ..FrameTiming::default()
-                },
-                self.emitted,
-            );
-            self.emitted += 1;
-            out.push(PipelinePacket::DataFrame(frame)).await?;
-        }
-        Ok(())
-    }
+        PsStream::SubPicture => StreamType::Text,
+    };
+    Some(Stream::new(
+        stream_id(es),
+        stream_type,
+        observed_caps(demux, es, kind)?,
+    ))
 }
 
 /// The `.idx` text a subpicture pad opens with: just the display size, the
@@ -1909,7 +1782,7 @@ impl PsUnit {
     fn refined_caps(&self, stream: PsStream) -> Option<Caps> {
         self.lpcm
             .map(DvdLpcmFormat::caps)
-            .or_else(|| PsDemux::refined_video_caps(stream, self.sequence))
+            .or_else(|| refined_video_caps(stream, self.sequence))
     }
 
     fn duration_ns(&self, stream: PsStream) -> u64 {
@@ -1936,153 +1809,7 @@ fn config_frame(blob: Vec<u8>, pts_ns: u64, seq: u64) -> Frame {
     )
 }
 
-impl AsyncElement for PsDemux {
-    fn set_bus(&mut self, bus: BusHandle) {
-        self.bus = Some(bus);
-    }
-
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        upstream_caps.intersect(&Self::input_caps())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        let stream = self.stream;
-        CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::MpegPs,
-            } if stream == PsStream::Lpcm => CapsSet::from_alternatives(lpcm_alternatives()),
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::MpegPs,
-            } => CapsSet::one(Self::output_caps(stream)),
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        if !matches!(
-            absolute_caps,
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::MpegPs
-            }
-        ) {
-            return Err(G2gError::CapsMismatch);
-        }
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let slice = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.demux.push_data(slice);
-                    if self.bus.is_some() {
-                        self.post_stream_collection();
-                    }
-                    let units = self
-                        .held_until_first_stamp
-                        .pass(self.demux.take_units(), false);
-                    self.emit_units(units, out).await?;
-                }
-                // a restarted source ends a stream with a gap, and the next one follows
-                PipelinePacket::Gap { .. } => self.process(PipelinePacket::Eos, out).await?,
-                PipelinePacket::Flush => {
-                    self.demux = self.demux.after_flush();
-                    self.held_until_first_stamp = HeldUntilFirstStamp::default();
-                    self.config_sent = false;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Eos => {
-                    self.demux.flush()?;
-                    let units = self
-                        .held_until_first_stamp
-                        .pass(self.demux.take_units(), true);
-                    self.emit_units(units, out).await?;
-                    if let (Some(id), None) = (self.stream_id, self.selected_stream()) {
-                        g2g_error!(
-                            Target::category("mpegpsdemux"),
-                            "stream-id={id} carries no {} stream",
-                            ps_stream_to_str(self.stream)
-                        );
-                        return Err(G2gError::CapsMismatch);
-                    }
-                }
-                // ByteStream caps don't carry geometry; nothing to forward, and
-                // a Segment passes through.
-                PipelinePacket::CapsChanged(_) => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn metadata(&self) -> ElementMetadata {
-        ElementMetadata::new(
-            "MPEG program stream demuxer",
-            "Codec/Demuxer",
-            "Demuxes an MPEG-1 / MPEG-2 program stream (.mpg / .vob): MPEG and H.264 video, \
-             MPEG audio, AAC, AC-3, DVD LPCM, and DVD subpictures",
-            crate::AARON_BOXER,
-        )
-    }
-
-    fn properties(&self) -> &'static [PropertySpec] {
-        PSDEMUX_PROPS
-    }
-
-    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        match name {
-            "stream" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.stream = ps_stream_from_str(s).ok_or(PropError::Value)?;
-                Ok(())
-            }
-            "stream-id" => {
-                let id = value.as_uint().ok_or(PropError::Type)?;
-                self.stream_id = match id {
-                    0 => None,
-                    _ => Some(u8::try_from(id).map_err(|_| PropError::Value)?),
-                };
-                Ok(())
-            }
-            _ => Err(PropError::Unknown),
-        }
-    }
-
-    fn get_property(&self, name: &str) -> Option<PropValue> {
-        match name {
-            "stream" => Some(PropValue::Str(ps_stream_to_str(self.stream).into())),
-            "stream-id" => Some(PropValue::Uint(self.stream_id.map_or(0, u64::from))),
-            _ => None,
-        }
-    }
-}
-
-/// `PsDemux`'s settable properties.
-static PSDEMUX_PROPS: &[PropertySpec] = &[
+static ONE_PORT_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "stream",
         PropKind::Str,
@@ -2135,17 +1862,17 @@ fn lpcm_alternatives() -> Vec<Caps> {
 impl PadTemplates for PsDemux {
     fn pad_templates() -> Vec<PadTemplate> {
         let mut source = Vec::from([
-            Self::output_caps(PsStream::Mpeg2),
-            Self::output_caps(PsStream::H264),
-            Self::output_caps(PsStream::Mp2),
-            Self::output_caps(PsStream::Aac),
-            Self::output_caps(PsStream::Ac3),
-            Self::output_caps(PsStream::Dts),
-            Self::output_caps(PsStream::SubPicture),
+            output_caps(PsStream::Mpeg2),
+            output_caps(PsStream::H264),
+            output_caps(PsStream::Mp2),
+            output_caps(PsStream::Aac),
+            output_caps(PsStream::Ac3),
+            output_caps(PsStream::Dts),
+            output_caps(PsStream::SubPicture),
         ]);
         source.extend(lpcm_alternatives());
         Vec::from([
-            PadTemplate::sink(CapsSet::one(Self::input_caps())),
+            PadTemplate::sink(CapsSet::one(input_caps())),
             PadTemplate::source(CapsSet::from_alternatives(source)),
         ])
     }
@@ -2198,7 +1925,7 @@ fn observed_caps(demux: &PsDemuxer, es: &PsElementaryStream, kind: PsStream) -> 
     if kind == PsStream::Lpcm {
         return demux.lpcm_caps(es.substream_id?);
     }
-    Some(PsDemux::output_caps(kind))
+    Some(output_caps(kind))
 }
 
 // the codec of each audio or video stream in a probed program stream that no `PsStream` carries
@@ -2270,6 +1997,10 @@ pub struct PsDemuxN {
     /// Port `i` emits this elementary stream.
     ports: Vec<PsStream>,
     selected_streams: Vec<Option<PsElementaryStream>>,
+    // a fan-out branch takes its caps from the port, a single output negotiated them on its link
+    announces_negotiated_caps: bool,
+    // the `selection_id` port 0 takes among the streams of its kind, `None` for the first of them
+    stream_id: Option<u8>,
     /// The caps port `i` last announced, so a mid-stream change re-announces
     /// and an unchanged one does not.
     refined: Vec<Option<Caps>>,
@@ -2290,8 +2021,7 @@ pub struct PsDemuxN {
     /// paced sink.
     segment: SharedSegment,
     /// Whether port `i` has forwarded the synthesized `.idx` geometry in band
-    /// ahead of its first cue (subpicture ports only), the per-port form of
-    /// [`PsDemux`]'s `config_sent`.
+    /// ahead of its first cue (subpicture ports only).
     config_sent: Vec<bool>,
     held_until_first_stamp: HeldUntilFirstStamp,
     /// Video geometry known before the run, from a probe that already read the
@@ -2326,6 +2056,8 @@ impl PsDemuxN {
             demux: PsDemuxer::new(),
             ports,
             selected_streams,
+            announces_negotiated_caps: true,
+            stream_id: None,
             refined,
             seed_lpcm,
             bus: None,
@@ -2427,12 +2159,20 @@ impl PsDemuxN {
     }
 
     // a port without an app-selected stream carries the first stream of its codec
+    fn stream_for_port(&self, port: usize) -> Option<PsElementaryStream> {
+        let kind = self.ports[port];
+        if let Some(selected) = self.selected_streams[port] {
+            return Some(selected);
+        }
+        let Some(id) = self.stream_id else {
+            return first_stream_of_kind(&self.demux, kind);
+        };
+        let mut streams = self.demux.streams().iter().copied();
+        streams.find(|es| self.demux.stream_kind(es) == Some(kind) && es.selection_id() == id)
+    }
+
     fn port_for_stream(&self, es: PsElementaryStream) -> Option<usize> {
-        (0..self.ports.len()).position(|port| {
-            self.selected_streams[port]
-                .or_else(|| first_stream_of_kind(&self.demux, self.ports[port]))
-                == Some(es)
-        })
+        (0..self.ports.len()).position(|port| self.stream_for_port(port) == Some(es))
     }
 
     fn post_stream_collection(&mut self) {
@@ -2441,7 +2181,7 @@ impl PsDemuxN {
             &mut self.collection_posted,
             self.bus.as_ref(),
             "mpegps-0",
-            streams.filter_map(|es| PsDemux::es_to_stream(&self.demux, es)),
+            streams.filter_map(|es| es_to_stream(&self.demux, es)),
         );
     }
 
@@ -2537,16 +2277,16 @@ impl PsDemuxN {
         let pts_ns = presented_ns.unwrap_or(FrameTiming::PTS_NONE);
         let dts_ns = decoded_ns.unwrap_or(FrameTiming::DTS_NONE);
         if self.refined[port].is_none() {
-            // LPCM already has a concrete layout from this unit. Seeded
+            // LPCM and MPEG-2 video have concrete caps from this unit. Seeded
             // video ports announce the fixed geometry negotiated at startup.
-            let caps = u
-                .lpcm
-                .map(DvdLpcmFormat::caps)
-                .or_else(|| self.port_output_caps(port))
-                .ok_or(G2gError::CapsMismatch)?;
-            out.push_to(port, PipelinePacket::CapsChanged(caps.clone()))
-                .await?;
-            self.refined[port] = Some(caps);
+            let negotiated = self
+                .port_output_caps(port)
+                .filter(|_| self.announces_negotiated_caps);
+            if let Some(caps) = u.refined_caps(kind).or(negotiated) {
+                out.push_to(port, PipelinePacket::CapsChanged(caps.clone()))
+                    .await?;
+                self.refined[port] = Some(caps);
+            }
         }
         self.segment
             .send_before_unit(port, opening_start_ns, presented_ns, 0, out)
@@ -2608,11 +2348,11 @@ impl MultiOutputElement for PsDemuxN {
     }
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        upstream_caps.intersect(&PsDemux::input_caps())
+        upstream_caps.intersect(&input_caps())
     }
 
     fn caps_constraint_as_input(&self) -> CapsConstraint<'_> {
-        CapsConstraint::Accepts(CapsSet::one(PsDemux::input_caps()))
+        CapsConstraint::Accepts(CapsSet::one(input_caps()))
     }
 
     /// Declare each port's elementary-stream caps, so the solver negotiates each
@@ -2624,14 +2364,24 @@ impl MultiOutputElement for PsDemuxN {
                 .as_ref()
                 .filter(|_| stream == PsStream::Lpcm)
                 .cloned()
-                .or_else(|| PsDemux::refined_video_caps(stream, self.seed_geometry))
-                .unwrap_or_else(|| PsDemux::output_caps(stream)),
+                .or_else(|| refined_video_caps(stream, self.seed_geometry))
+                .unwrap_or_else(|| output_caps(stream)),
         )
+    }
+
+    // LPCM is 16 or 24 bits deep, known once a unit is read
+    fn port_caps_constraint(&self, port: usize) -> Option<CapsConstraint<'_>> {
+        let caps = self.port_output_caps(port)?;
+        let unread_lpcm = self.ports[port] == PsStream::Lpcm && self.seed_lpcm[port].is_none();
+        Some(CapsConstraint::Produces(match unread_lpcm {
+            true => CapsSet::from_alternatives(lpcm_alternatives()),
+            false => CapsSet::one(caps),
+        }))
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         absolute_caps
-            .intersect(&PsDemux::input_caps())
+            .intersect(&input_caps())
             .map(|_| ConfigureOutcome::Accepted)
     }
 
@@ -2717,6 +2467,18 @@ impl MultiOutputElement for PsDemuxN {
                     }
                     self.demux.flush()?;
                     self.route_units(true, out).await?;
+                    if let (Some(id), None, false) = (
+                        self.stream_id,
+                        self.stream_for_port(0),
+                        self.seek.dropping_input(),
+                    ) {
+                        g2g_error!(
+                            Target::category("mpegpsdemux"),
+                            "stream-id={id} carries no {} stream",
+                            ps_stream_to_str(self.ports[0])
+                        );
+                        return Err(G2gError::CapsMismatch);
+                    }
                     for port in 0..self.ports.len() {
                         let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
@@ -2737,16 +2499,48 @@ impl MultiOutputElement for PsDemuxN {
         })
     }
 
+    fn metadata(&self) -> ElementMetadata {
+        ElementMetadata::new(
+            "MPEG program stream demuxer",
+            "Codec/Demuxer",
+            "Demuxes an MPEG-1 / MPEG-2 program stream (.mpg / .vob): MPEG and H.264 video, \
+             MPEG audio, AAC, AC-3, DVD LPCM, and DVD subpictures",
+            crate::AARON_BOXER,
+        )
+    }
+
     fn properties(&self) -> &'static [PropertySpec] {
-        &[]
+        match self.ports.len() {
+            1 => ONE_PORT_PROPS,
+            _ => &[],
+        }
     }
 
-    fn set_property(&mut self, _name: &str, _value: PropValue) -> Result<(), PropError> {
-        Err(PropError::Unknown)
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        match (name, self.ports.len()) {
+            ("stream", 1) => {
+                let s = value.as_str().ok_or(PropError::Type)?;
+                self.ports[0] = ps_stream_from_str(s).ok_or(PropError::Value)?;
+                Ok(())
+            }
+            ("stream-id", 1) => {
+                let id = value.as_uint().ok_or(PropError::Type)?;
+                self.stream_id = match id {
+                    0 => None,
+                    _ => Some(u8::try_from(id).map_err(|_| PropError::Value)?),
+                };
+                Ok(())
+            }
+            _ => Err(PropError::Unknown),
+        }
     }
 
-    fn get_property(&self, _name: &str) -> Option<PropValue> {
-        None
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        match (name, self.ports.len()) {
+            ("stream", 1) => Some(PropValue::Str(ps_stream_to_str(self.ports[0]).into())),
+            ("stream-id", 1) => Some(PropValue::Uint(self.stream_id.map_or(0, u64::from))),
+            _ => None,
+        }
     }
 
     fn latency(&self) -> LatencyReport {

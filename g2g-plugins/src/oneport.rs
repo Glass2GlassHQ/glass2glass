@@ -98,7 +98,7 @@ impl<S: MultiOutputSource> SourceLoop for OnePortSource<S> {
 
 #[derive(Debug)]
 pub struct OnePortElement<E> {
-    element: E,
+    pub(crate) element: E,
     log_category: &'static str,
 }
 

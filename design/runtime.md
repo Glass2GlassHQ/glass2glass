@@ -867,7 +867,8 @@ later optimization.
 
 Every demuxer carries it, the single-output `fmp4demux`, `mkvdemux`, `flvdemux` and
 `oggdemux` and the multi-output `TsDemuxN`, `MkvDemuxN`, `FlvDemuxN`, `OggDemuxN`,
-`PsDemuxN`, `AviDemuxN` and `Mp4DemuxN`. Each output port keeps its own units
+`PsDemuxN`, `AviDemuxN` and `Mp4DemuxN`. `tsdemux`, `mpegpsdemux`, `avidemux`, `mxfdemux`
+and `qtdemux` with one output are one-port forms of these. Each output port keeps its own units
 from its own last keyframe at or before the target, so an audio port restarts at
 its last packet before the target while the video port restarts at its keyframe,
 and the first port to reach the target releases the seek's `Segment` that every
