@@ -29,7 +29,7 @@ use str0m::media::{Mid, Pt};
 use str0m::net::{Protocol, Receive, Transmit};
 use str0m::{Candidate, IceCreds, Input, Rtc};
 
-use crate::httperror::http_err;
+use crate::httperror::{http_err, signalling_client};
 use crate::turn::TurnSet;
 use g2g_core::log::{io_err, LogSource};
 use g2g_core::{
@@ -295,7 +295,7 @@ async fn post_sdp(
     bearer: Option<&str>,
     offer_sdp: String,
 ) -> Result<WhipSession, G2gError> {
-    let client = reqwest::Client::new();
+    let client = signalling_client();
     let resp = match send_sdp(&client, url, bearer, offer_sdp.clone()).await {
         Ok(resp) => resp,
         Err(e) => {
@@ -507,7 +507,7 @@ pub(crate) async fn patch_sdpfrag(
     etag: Option<&str>,
     frag: String,
 ) -> (TricklePatch, Option<String>) {
-    let client = reqwest::Client::new();
+    let client = signalling_client();
     let mut req = client
         .patch(resource)
         .header("Content-Type", "application/trickle-ice-sdpfrag")
@@ -547,7 +547,7 @@ pub(crate) async fn patch_sdpfrag(
 /// DELETE the WHIP/WHEP resource on a clean end (RFC 9725 teardown). Best
 /// effort: logs the outcome and never fails the caller.
 pub(crate) async fn delete_resource(resource: &str, bearer: Option<&str>) {
-    let client = reqwest::Client::new();
+    let client = signalling_client();
     let mut req = client.delete(resource);
     if let Some(token) = bearer {
         req = req.header("Authorization", format!("Bearer {token}"));
@@ -1311,6 +1311,22 @@ mod tests {
         let handle = ResourceHandle::default();
         assert_eq!(handle.url(), None);
         handle.delete_once(None).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_does_not_hold_a_patch_or_a_delete() {
+        const TEST_LIMIT: Duration = Duration::from_secs(60);
+        // the kernel completes the connection, nothing reads it or answers
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let resource = format!("http://{}/whip/1", listener.local_addr().unwrap());
+        let requests = async {
+            let (outcome, _) = patch_sdpfrag(&resource, None, None, String::new()).await;
+            assert_eq!(outcome, TricklePatch::Failed);
+            delete_resource(&resource, None).await;
+        };
+        tokio::time::timeout(TEST_LIMIT, requests)
+            .await
+            .expect("still waiting for the server");
     }
 
     #[tokio::test]

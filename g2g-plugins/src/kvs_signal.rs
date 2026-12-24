@@ -27,6 +27,7 @@ use crate::awssigv4::{
     canonical_query, sha256_hex, AmzTime, Credentials, SigningScope, ALGORITHM, ENV_ACCESS_KEY,
     ENV_SECRET_KEY, ENV_SESSION_TOKEN,
 };
+use crate::httperror::signalling_client;
 use crate::turn::TurnSet;
 use crate::webrtc_util::{add_ice_candidates, IceTransportPolicy};
 
@@ -56,7 +57,6 @@ const MID_LINE_PREFIX: &str = "a=mid:";
 const SDP_ATTRIBUTE_PREFIX: &str = "a=";
 const BUNDLED_MLINE_INDEX: u32 = 0;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_CLIENT_ID_LENGTH: usize = 256;
 const RESERVED_CLIENT_ID_PREFIX: &str = "aws_";
 
@@ -186,13 +186,6 @@ async fn post_signed(
     serde_json::from_str(&text).map_err(|e| format!("{url}: invalid json reply: {e}"))
 }
 
-fn http_client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .map_err(|e| format!("http client: {e}"))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SignalingEndpoints {
     pub(crate) websocket: String,
@@ -279,7 +272,7 @@ pub(crate) async fn ice_servers(
 ) -> Result<Vec<IceServer>, String> {
     let url = format!("{}{ICE_SERVER_CONFIG_PATH}", channel.endpoints.https);
     let reply = post_signed(
-        &http_client()?,
+        &signalling_client(),
         credentials,
         region,
         &url,
@@ -535,7 +528,7 @@ impl KvsSettings {
                 endpoints: endpoints.clone(),
             });
         }
-        let client = http_client()?;
+        let client = signalling_client();
         let control_plane = format!("{SECURE_HTTP_SCHEME}{SERVICE}.{region}.amazonaws.com");
         let arn = match (&self.channel_arn, &self.channel_name) {
             (Some(arn), _) => arn.clone(),
