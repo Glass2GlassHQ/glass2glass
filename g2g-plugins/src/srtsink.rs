@@ -34,6 +34,7 @@ use g2g_core::{
 use crate::abortondrop::AbortOnDrop;
 use crate::bytestream::{mpegts_caps, TS_DATAGRAM_PAYLOAD};
 use crate::filesink::io_err;
+use crate::mux::FirstSegmentTimeline;
 use crate::srt::{self, LiveCc, SrtHandshake, SrtSender, CC_DEFAULT_OVERHEAD};
 use crate::srtcrypto::{AesKeySize, SrtCrypto, KM_KK_EVEN};
 use crate::srturi::{bind_toward, parse_host, parse_srt_uri, SrtMode, SrtPeer};
@@ -330,6 +331,7 @@ pub struct SrtSink {
     /// Earliest monotonic microsecond time the next packet may go (pacing cursor).
     next_send_us: u64,
     connection: Option<SrtConnection>,
+    timeline: FirstSegmentTimeline,
     configured: bool,
     frames_sent: u64,
     packets_sent: u64,
@@ -359,6 +361,7 @@ impl SrtSink {
             cc: None,
             next_send_us: 0,
             connection: None,
+            timeline: FirstSegmentTimeline::default(),
             configured: false,
             frames_sent: 0,
             packets_sent: 0,
@@ -938,10 +941,11 @@ impl AsyncElement for SrtSink {
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
                     if !self.configured {
                         return Err(G2gError::NotConfigured);
                     }
+                    self.timeline.move_to_first_segment(&mut frame.timing);
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -990,9 +994,8 @@ impl AsyncElement for SrtSink {
                     }
                     self.eos_seen = true;
                 }
-                PipelinePacket::Flush
-                | PipelinePacket::CapsChanged(_)
-                | PipelinePacket::Segment(_) => {}
+                PipelinePacket::Segment(segment) => self.timeline.note_segment(segment),
+                PipelinePacket::Flush | PipelinePacket::CapsChanged(_) => {}
                 // future PipelinePacket variants: no-op (terminal sink).
                 _ => {}
             }

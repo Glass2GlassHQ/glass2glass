@@ -12,16 +12,20 @@ use g2g_core::{
     AsyncElement, Caps, FrameTiming, G2gError, OutputSink, PipelinePacket, PushOutcome,
 };
 
-// two frames, then the same two again behind the `Segment` of a loop
 #[cfg(feature = "webrtc")]
 pub(crate) fn looped_frames() -> Vec<PipelinePacket> {
-    let frame_at = |pts_ns| {
+    loop_of(|pts_ns| {
         let timing = FrameTiming {
             pts_ns,
             ..FrameTiming::default()
         };
         PipelinePacket::DataFrame(Frame::from_system_bytes(alloc::vec![1u8], timing, 0))
-    };
+    })
+}
+
+// two frames, then the same two again behind the `Segment` of a loop
+#[cfg(any(feature = "webrtc", feature = "st2110"))]
+pub(crate) fn loop_of(frame_at: impl Fn(u64) -> PipelinePacket) -> Vec<PipelinePacket> {
     let segment = g2g_core::Segment {
         base: 40_000_000,
         ..g2g_core::Segment::new()
@@ -35,7 +39,7 @@ pub(crate) fn looped_frames() -> Vec<PipelinePacket> {
     ])
 }
 
-#[cfg(feature = "webrtc")]
+#[cfg(any(feature = "webrtc", feature = "st2110"))]
 pub(crate) const LOOPED_RUNNING_TIMES_NS: [u64; 4] = [0, 20_000_000, 40_000_000, 60_000_000];
 
 #[cfg(feature = "st2110")]
@@ -61,6 +65,26 @@ pub(crate) fn rtp_receiver() -> std::net::UdpSocket {
         .set_read_timeout(Some(QUIET_PERIOD))
         .expect("read timeout");
     socket
+}
+
+// the packets of a `loop_of` frames are timed by its running times
+#[cfg(feature = "st2110")]
+pub(crate) fn assert_looped_rtp_times(socket: &std::net::UdpSocket, clock_rate: u32) {
+    let mut timestamps = Vec::new();
+    let mut datagram = [0u8; 9000];
+    while let Ok(length) = socket.recv(&mut datagram) {
+        assert!(length >= 8, "a datagram shorter than an RTP timestamp");
+        let timestamp = [datagram[4], datagram[5], datagram[6], datagram[7]];
+        timestamps.push(u32::from_be_bytes(timestamp));
+    }
+    timestamps.dedup();
+    let ticks: Vec<u32> = timestamps
+        .iter()
+        .map(|timestamp| timestamp.wrapping_sub(timestamps[0]))
+        .collect();
+    let expected =
+        LOOPED_RUNNING_TIMES_NS.map(|ns| g2g_core::time::ns_to_ticks(ns, clock_rate) as u32);
+    assert_eq!(ticks, expected);
 }
 
 #[cfg(any(feature = "st2110", feature = "udp-egress"))]

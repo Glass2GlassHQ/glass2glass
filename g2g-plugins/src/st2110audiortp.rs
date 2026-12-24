@@ -43,7 +43,8 @@ use crate::filesink::io_err;
 use crate::st2110audio::{SampleDepth, St2110AudioDepacketizer, St2110AudioPacketizer};
 use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
 use crate::st2110net::{
-    payload_type_property, port_property, RtpBinding, RtpDestination, HOST_PROPERTY, SSRC_PROPERTY,
+    payload_type_property, port_property, RtpBinding, RtpDestination, SamplingInstants,
+    HOST_PROPERTY, SSRC_PROPERTY,
 };
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 use g2g_core::pcm_caps_any_rate_and_channels;
@@ -160,7 +161,7 @@ pub struct St2110AudioSink {
     format: Option<AudioFormat>,
     packetizer: Option<St2110AudioPacketizer>,
     socket: Option<UdpSocket>,
-    clock_sync: Option<ClockSync>,
+    sampling_instants: SamplingInstants,
     caps: Option<Caps>,
 }
 
@@ -189,7 +190,7 @@ impl St2110AudioSink {
             format: None,
             packetizer: None,
             socket: None,
-            clock_sync: None,
+            sampling_instants: SamplingInstants::default(),
             caps: None,
         }
     }
@@ -254,7 +255,7 @@ impl AsyncElement for St2110AudioSink {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.sampling_instants.clock_sync = Some(sync);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -303,6 +304,7 @@ impl AsyncElement for St2110AudioSink {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
+                    let tai = self.sampling_instants.tai_ns(frame.timing);
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -311,11 +313,6 @@ impl AsyncElement for St2110AudioSink {
                     let sock = self.socket.as_ref().ok_or(G2gError::NotConfigured)?;
                     // Interleaved PCM bytes -> i32 samples for the -30 core (S16 or F32).
                     let samples = pcm_to_samples(format, slice);
-                    // The sampling instant on the PTP timeline: base time + the
-                    // frame's running time (its PTS). Without an elected clock,
-                    // fall back to the PTS directly.
-                    let base = self.clock_sync.as_ref().map_or(0, ClockSync::base_time);
-                    let tai = base.saturating_add(frame.timing.pts_ns);
                     for p in pkt.packetize(&samples, tai) {
                         sock.send(&p).map_err(io_err)?;
                     }
@@ -323,6 +320,10 @@ impl AsyncElement for St2110AudioSink {
                 }
                 PipelinePacket::CapsChanged(c) => {
                     audio_params(&c)?;
+                    Ok(())
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.sampling_instants.note_segment(segment);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -626,6 +627,25 @@ mod tests {
             "a timer on the same thread fired while the source waited: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn timestamps_go_on_over_a_loop() {
+        let receiver = crate::testutil::rtp_receiver();
+        let mut sink = St2110AudioSink::new();
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = receiver.local_addr().unwrap().port();
+        sink.configure_pipeline(&Caps::Audio {
+            format: AudioFormat::PcmS16Le,
+            channels: 1,
+            sample_rate: 48_000,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        })
+        .expect("sink configures");
+        for packet in crate::testutil::loop_of(|pts_ns| pcm_frame(&[7; 48], pts_ns)) {
+            block_on(sink.process(packet, &mut Capture::default())).expect("sink sends");
+        }
+        crate::testutil::assert_looped_rtp_times(&receiver, 48_000);
     }
 
     #[test]

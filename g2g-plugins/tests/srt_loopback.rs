@@ -1288,3 +1288,46 @@ async fn losses_in_a_stream_without_times_are_recovered() {
         .collect();
     assert_eq!(log.events, expected);
 }
+
+#[tokio::test]
+async fn srtsink_timestamps_go_on_over_a_loop() {
+    const FRAME_MS: u64 = 1_000;
+    let port = free_port();
+    let mut sink = sink_with_uri(format!("srt://127.0.0.1:{port}?mode=listener"));
+    let receiving = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        call_from(&socket, ([127, 0, 0, 1], port).into(), FIRST_SOCKET_ID, 0).await;
+        let mut buf = [0u8; 2048];
+        let mut timestamps_ms = Vec::new();
+        while timestamps_ms.len() < 4 {
+            let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+            if let Some(data) = srt::parse_data_packet(&buf[..n]) {
+                timestamps_ms.push(u64::from(data.timestamp) / 1000);
+            }
+        }
+        timestamps_ms
+    };
+    let sending = async {
+        let mut second_pass = g2g_core::Segment::new();
+        second_pass.base = 2 * FRAME_MS * 1_000_000;
+        for pass in [None, Some(second_pass)] {
+            if let Some(segment) = pass {
+                sink.process(PipelinePacket::Segment(segment), &mut NullOut)
+                    .await
+                    .expect("segment");
+            }
+            for index in 0..2 {
+                let mut frame = tagged_frame(0);
+                frame.timing.pts_ns = index * FRAME_MS * 1_000_000;
+                sink.process(PipelinePacket::DataFrame(frame), &mut NullOut)
+                    .await
+                    .expect("send");
+            }
+        }
+    };
+    let (timestamps_ms, ()) =
+        tokio::time::timeout(RUN_TIMEOUT, async { tokio::join!(receiving, sending) })
+            .await
+            .expect("streams within the timeout");
+    assert_eq!(timestamps_ms, [0, FRAME_MS, 2 * FRAME_MS, 3 * FRAME_MS]);
+}

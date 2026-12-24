@@ -12,9 +12,13 @@ use alloc::vec::Vec;
 use std::net::UdpSocket;
 
 use g2g_core::caps::framerate_q16_period_ns;
-use g2g_core::{Caps, G2gError, PropError, PropKind, PropValue, PropertySpec, Rate};
+use g2g_core::{
+    Caps, ClockSync, FrameTiming, G2gError, PropError, PropKind, PropValue, PropertySpec, Rate,
+    Segment,
+};
 
 use crate::filesink::io_err;
+use crate::mux::FirstSegmentTimeline;
 use crate::st2110pacing::{PacedSender, Pacer, PacingProfile};
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 
@@ -47,6 +51,25 @@ pub(crate) const fn payload_type_property(default: &'static str) -> PropertySpec
 
 fn port_value(value: &PropValue) -> Result<u16, PropError> {
     u16::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
+}
+
+// places a sink's frames on the PTP timeline, from 0 without an elected clock
+#[derive(Debug, Default)]
+pub(crate) struct SamplingInstants {
+    pub(crate) clock_sync: Option<ClockSync>,
+    timeline: FirstSegmentTimeline,
+}
+
+impl SamplingInstants {
+    pub(crate) fn note_segment(&mut self, segment: Segment) {
+        self.timeline.note_segment(segment);
+    }
+
+    pub(crate) fn tai_ns(&mut self, mut timing: FrameTiming) -> u64 {
+        self.timeline.move_to_first_segment(&mut timing);
+        let base = self.clock_sync.as_ref().map_or(0, ClockSync::base_time);
+        base.saturating_add(timing.pts_ns)
+    }
 }
 
 /// Where a sink sends its RTP stream, and how the stream is identified.
