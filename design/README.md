@@ -624,7 +624,9 @@ description and `vulkanvideodec` reading the VUI or the AV1 `color_config`.
 Codepoints are validated at the parse boundary by `Colorimetry::from_cicp`, where
 anything unmodeled maps to `Unknown` and never a guess.
 
-Decoders copy the input caps' colorimetry onto their raw output caps. Transforms
+Decoders copy the input caps' colorimetry onto their raw output caps. Where
+`ffmpegdec` converts a monochrome picture to YUV, libswscale writes BT.601 limited
+range, and the output caps have that instead. Transforms
 that change the picture (`videoscale`, `videocrop`, `videoflip`, `videobox`,
 `videoconvert`) build theirs from a `videofx::RawStream`, a copy of the input with
 the changed fields replaced, so colorimetry, pixel aspect ratio and scan structure
@@ -634,7 +636,9 @@ names, with `Unknown` writing 2 for unspecified, and `ffmpegenc` puts those on t
 libavcodec context before it opens the encoder, which is where libx264 and NVENC
 both read the SPS VUI colour description from. `mfencode` rewrites the VUI of each
 SPS the encoder MFT emits (`vui::sps_with_vui_head`), since the MFTs drop or
-miswrite colour attributes set on their media types. `vtencode` rewrites the SPS of
+miswrite colour attributes set on their media types. `openh264enc` and
+`mediacodecenc` rewrite theirs the same way. `vpxenc` sets VP9's colour space and
+range, and VP8 has neither, so its colorimetry is on the caps only. `vtencode` rewrites the SPS of
 each keyframe the same way, and a caps change that alters the description makes the
 next picture a keyframe. VideoToolbox converts the BGRA input of `vtenc_h265a` with the
 BT.709 matrix to limited range, and the stream is tagged with those. With `cv-output`
@@ -803,8 +807,8 @@ it, both through `wp_viewporter`. A caps change to a new size in the same format
 window rather than opening another. Encoders carry the input ratio to their output caps.
 `x264enc` and `ffmpegenc` set libavcodec's `sample_aspect_ratio`, which its encoders
 write as the VUI sample aspect, and `nvenc` sets NVENC's display aspect, from which
-the driver derives it. `mfencode` and `vtencode` write it in the same SPS rewrite as
-the colorimetry. `openh264enc`, `vpxenc`, `av1enc` and `svtav2enc` carry it on
+the driver derives it. `mfencode`, `vtencode`, `openh264enc` and `mediacodecenc` write it
+in the same SPS rewrite as the colorimetry. `vpxenc`, `av1enc` and `svtav2enc` carry it on
 the caps only. `mp4mux` writes a `pasp` box for an exact ratio and widens the `tkhd` width
 by it, as qtmux and ffmpeg do. `matroskamux` writes nothing for square pixels, else
 the reduced display aspect under `DisplayUnit` 3, or in a WebM file, which allows

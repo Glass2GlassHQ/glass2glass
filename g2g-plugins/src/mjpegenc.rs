@@ -9,7 +9,7 @@
 //! Each frame encodes to an independent baseline JPEG (intra-only), so this is
 //! the snapshot / thumbnail / low-latency-capture encoder and the inverse of
 //! [`crate::mjpegdec::MjpegDec`]. Quality is builder-configurable; geometry is
-//! fixed at configure. Packed RGBA/BGRA encodes directly; planar I420 (even dims)
+//! fixed at configure. Packed RGBA/BGRA encodes directly; planar I420
 //! converts to RGBA first via the shared `VideoConvert` path, with the negotiated
 //! colorimetry's matrix and range, so a decoder can feed it without an intervening
 //! `VideoConvert`.
@@ -302,10 +302,6 @@ impl AsyncElement for MjpegEnc {
         let (Dim::Fixed(w), Dim::Fixed(h)) = (width, height) else {
             return Err(G2gError::CapsMismatch);
         };
-        // I420 chroma is 2x2 subsampled; the shared conversion needs even dims.
-        if *format == RawVideoFormat::I420 && (w % 2 != 0 || h % 2 != 0) {
-            return Err(G2gError::CapsMismatch);
-        }
         self.format = *format;
         self.width = *w;
         self.height = *h;

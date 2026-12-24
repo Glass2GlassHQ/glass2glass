@@ -101,7 +101,7 @@ fn generate_vpx_bindings() {
             "vpx_codec_vp8_cx|vpx_codec_vp9_cx|vpx_codec_enc_config_default|vpx_codec_enc_init_ver\
              |vpx_codec_control_|vpx_img_wrap|vpx_codec_encode|vpx_codec_get_cx_data|vpx_codec_destroy",
         )
-        .allowlist_type("vp8e_enc_control_id")
+        .allowlist_type("vp8e_enc_control_id|vpx_color_space")
         .allowlist_var(
             "VPX_ENCODER_ABI_VERSION|VPX_CODEC_OK|VPX_CODEC_CX_FRAME_PKT\
              |VPX_ERROR_RESILIENT_DEFAULT|VPX_DL_REALTIME|VPX_IMG_FMT_I420",

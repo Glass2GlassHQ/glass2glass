@@ -471,6 +471,8 @@ struct DecodedPicture {
     /// is packed / moved so every backend reports it.
     interlaced: bool,
     top_field_first: bool,
+    /// The scaler wrote BT.601 limited range YUV, whatever the stream declares.
+    scaled_to_bt601_limited: bool,
 }
 
 /// Where a decoded picture's pixels live.
@@ -1133,6 +1135,11 @@ fn drain_frames_into(
                 // emitted caps agree. Resolved per backend against the real
                 // source pixel format (the CUDA path is always NV12; VAAPI
                 // resolves against the downloaded system frame).
+                #[cfg(feature = "ffmpeg-long-tail")]
+                let has_chroma = crate::ffmpegtagged::has_chroma(frame.format());
+                #[cfg(not(feature = "ffmpeg-long-tail"))]
+                let has_chroma = true;
+                let mut scaled = false;
                 let (payload, resolved) = if outputs_cuda {
                     // SAFETY: the NvdecCuda backend decodes into
                     // `AV_PIX_FMT_CUDA` frames; `cuda_context` is the
@@ -1161,6 +1168,7 @@ fn drain_frames_into(
                     };
                     #[cfg(not(feature = "ffmpeg-long-tail"))]
                     let converted: Option<FfVideo> = None;
+                    scaled = converted.is_some();
                     let source = converted.as_ref().unwrap_or(&frame);
                     let resolved = resolve_output_format(format, source.format())?;
                     (
@@ -1178,6 +1186,9 @@ fn drain_frames_into(
                     input,
                     interlaced,
                     top_field_first,
+                    scaled_to_bt601_limited: scaled
+                        && !has_chroma
+                        && resolved.packed_rgb().is_none(),
                 });
             }
             Err(FfError::Other { errno }) if errno == ffmpeg::error::EAGAIN => {
@@ -2097,7 +2108,7 @@ impl FfmpegVideoDec {
             let out_framerate = self.input_caps.as_ref().map_or(Rate::Any, Caps::framerate);
             // The bitstream's colour description rides through decode unchanged
             // (Unknown when the input caps carry none, never a guess here).
-            let (out_colorimetry, out_pixel_aspect) = match &self.input_caps {
+            let (stream_colorimetry, out_pixel_aspect) = match &self.input_caps {
                 Some(Caps::CompressedVideo {
                     colorimetry,
                     pixel_aspect,
@@ -2133,6 +2144,12 @@ impl FfmpegVideoDec {
                 let interlace = self.latched_interlace;
                 // Use the picture's *resolved* format (native chroma under Auto),
                 // so the emitted caps match the packed payload.
+                let mut out_colorimetry = stream_colorimetry;
+                if d.scaled_to_bt601_limited && stream_colorimetry != g2g_core::Colorimetry::UNKNOWN
+                {
+                    out_colorimetry.range = g2g_core::ColorRange::Limited;
+                    out_colorimetry.matrix = g2g_core::MatrixCoefficients::Bt601;
+                }
                 let new_caps = yuv420_caps(
                     d.format,
                     d.width,
@@ -2165,7 +2182,19 @@ impl FfmpegVideoDec {
                                 if *width == Dim::Fixed(d.width) && *height == Dim::Fixed(d.height)
                         );
                         if geometry_matches {
-                            let expected = derive_output_caps(input, self.output_format());
+                            // without a parser upstream the caps do not have the matrix the bitstream has
+                            let mut input = input.clone();
+                            if let Caps::CompressedVideo { colorimetry, .. } = &mut input {
+                                if d.scaled_to_bt601_limited {
+                                    *colorimetry = out_colorimetry;
+                                }
+                                if d.format.packed_rgb().is_some()
+                                    && colorimetry.matrix == g2g_core::MatrixCoefficients::Unknown
+                                {
+                                    colorimetry.matrix = g2g_core::MatrixCoefficients::Identity;
+                                }
+                            }
+                            let expected = derive_output_caps(&input, self.output_format());
                             debug_assert!(
                                 !expected
                                     .intersect(&CapsSet::one(new_caps.clone()))
@@ -2608,16 +2637,20 @@ fn derive_output_caps(input: &Caps, out: OutputFormat) -> CapsSet {
                         mk(RawVideoFormat::A420),
                         mk(RawVideoFormat::A444p12),
                     ];
-                    // jpeg 2000, still image and tagged codecs' RGB and palettized pictures convert to packed RGB
-                    if matches!(
-                        codec,
-                        VideoCodec::Tagged(_)
-                            | VideoCodec::Jpeg2000
-                            | VideoCodec::Dpx
-                            | VideoCodec::Tiff
-                            | VideoCodec::Exr
-                            | VideoCodec::Bmp
-                    ) {
+                    // jpeg 2000, still image and tagged codecs' RGB and palettized pictures convert to packed RGB,
+                    // h264, h265, vp9 and av1 code GBR planes under the identity matrix
+                    let codes_rgb = colorimetry.matrix == g2g_core::MatrixCoefficients::Identity;
+                    if codes_rgb
+                        || matches!(
+                            codec,
+                            VideoCodec::Tagged(_)
+                                | VideoCodec::Jpeg2000
+                                | VideoCodec::Dpx
+                                | VideoCodec::Tiff
+                                | VideoCodec::Exr
+                                | VideoCodec::Bmp
+                        )
+                    {
                         formats.extend([mk(RawVideoFormat::Rgba8), mk(RawVideoFormat::Rgb8)]);
                     }
                     CapsSet::from_alternatives(formats)

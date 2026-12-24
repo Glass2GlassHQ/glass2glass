@@ -3,10 +3,19 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use g2g_core::caps::framerate_q16_from_fraction;
+#[cfg(any(
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
+    all(target_os = "macos", feature = "vtencode")
+))]
+use g2g_core::{log::Target, Caps, G2gError, HardwareError};
 use g2g_core::{AspectRatio, Colorimetry, PixelAspect};
 #[cfg(any(
     test,
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 use {alloc::vec::Vec, g2g_core::VideoCodec};
@@ -16,6 +25,8 @@ use crate::annexb::BitReader;
     test,
     all(target_os = "linux", feature = "v4l2"),
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 use crate::annexb::BitWriter;
@@ -24,6 +35,8 @@ use crate::startcodeparse::sample_aspect;
 #[cfg(any(
     test,
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 use crate::{
@@ -70,6 +83,8 @@ impl VideoSignalType {
         test,
         all(target_os = "linux", feature = "v4l2"),
         all(target_os = "windows", feature = "mf-encode"),
+        all(target_os = "linux", feature = "openh264"),
+        all(target_os = "android", feature = "mediacodec"),
         all(target_os = "macos", feature = "vtencode")
     ))]
     pub(crate) fn of(colorimetry: Colorimetry) -> Option<Self> {
@@ -167,6 +182,8 @@ pub(crate) fn read_sample_aspect(br: &mut BitReader) -> Option<PixelAspect> {
     test,
     all(target_os = "linux", feature = "v4l2"),
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 const UNSPECIFIED_VIDEO_FORMAT: u32 = 5;
@@ -176,6 +193,8 @@ const UNSPECIFIED_VIDEO_FORMAT: u32 = 5;
     test,
     all(target_os = "linux", feature = "v4l2"),
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 pub(crate) fn write_vui_head(w: &mut BitWriter, head: &VuiHead) -> Option<()> {
@@ -209,6 +228,8 @@ pub(crate) fn write_vui_head(w: &mut BitWriter, head: &VuiHead) -> Option<()> {
 #[cfg(any(
     test,
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 pub(crate) fn sps_with_vui_head(
@@ -230,8 +251,40 @@ pub(crate) fn sps_with_vui_head(
 }
 
 #[cfg(any(
+    all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
+    all(target_os = "macos", feature = "vtencode")
+))]
+// `coded_caps` are the encoder's output caps, `encoder` the log category
+pub(crate) fn with_caps_in_vui(
+    encoder: &'static str,
+    access_unit: &[u8],
+    coded_caps: &Caps,
+) -> Result<Vec<u8>, G2gError> {
+    let Caps::CompressedVideo {
+        codec,
+        colorimetry,
+        pixel_aspect,
+        ..
+    } = coded_caps
+    else {
+        return Err(G2gError::CapsMismatch);
+    };
+    sps_with_vui_head(*codec, access_unit, *colorimetry, *pixel_aspect).ok_or_else(|| {
+        g2g_core::g2g_error!(
+            Target::category(encoder),
+            "cannot write {colorimetry:?} and {pixel_aspect:?} into the encoded SPS"
+        );
+        G2gError::Hardware(HardwareError::Other)
+    })
+}
+
+#[cfg(any(
     test,
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 fn replace_vui_head(codec: VideoCodec, nal: &[u8], wanted: VuiHead) -> Option<Vec<u8>> {
@@ -275,6 +328,8 @@ fn replace_vui_head(codec: VideoCodec, nal: &[u8], wanted: VuiHead) -> Option<Ve
 #[cfg(any(
     test,
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode")
 ))]
 fn vui_parameters_present_flag_bit(codec: VideoCodec, rbsp: &[u8]) -> Option<usize> {

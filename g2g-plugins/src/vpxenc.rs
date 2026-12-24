@@ -25,9 +25,10 @@ use core::ffi::c_int;
 
 use g2g_core::element::BoxFuture;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError,
-    HardwareError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, PropError,
-    PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, VideoCodec,
+    AsyncElement, Caps, CapsConstraint, CapsSet, ColorRange, Colorimetry, ConfigureOutcome, Dim,
+    ElementMetadata, G2gError, HardwareError, MatrixCoefficients, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec, Rate,
+    RawVideoFormat, VideoCodec,
 };
 
 use crate::scte35::SpliceKeyframes;
@@ -61,6 +62,8 @@ pub struct VpxEnc {
     width: u32,
     height: u32,
     framerate: Rate,
+    // VP8 has no colour description in its bitstream, a muxer takes it from the output caps
+    colorimetry: Colorimetry,
     // carried on the output caps for the muxer, VP8 and VP9 have no sample aspect field
     pixel_aspect: PixelAspect,
     enc: Option<VpxContext>,
@@ -103,6 +106,7 @@ impl VpxEnc {
             width: 0,
             height: 0,
             framerate: Rate::Any,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: PixelAspect::Any,
             enc: None,
             emitted: 0,
@@ -149,7 +153,7 @@ impl VpxEnc {
             width: Dim::Fixed(self.width),
             height: Dim::Fixed(self.height),
             framerate: self.framerate.clone(),
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: self.colorimetry,
             pixel_aspect: self.pixel_aspect,
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         }
@@ -161,6 +165,7 @@ impl VpxEnc {
             self.width,
             self.height,
             self.bitrate_kbps,
+            self.colorimetry,
         )?);
         self.encoder_is_stale = false;
         Ok(())
@@ -274,17 +279,26 @@ fn check_vpx(result: ffi::vpx_codec_err_t) -> Result<(), G2gError> {
 const VP9_CPU_USED: c_int = 6;
 const ENCODER_THREADS: u32 = 8;
 
+fn vp9_color_space(matrix: MatrixCoefficients) -> c_int {
+    let color_space = match matrix {
+        MatrixCoefficients::Bt601 => ffi::VPX_CS_BT_601,
+        MatrixCoefficients::Bt709 => ffi::VPX_CS_BT_709,
+        MatrixCoefficients::Bt2020Ncl => ffi::VPX_CS_BT_2020,
+        // profile 0 has no RGB
+        _ => ffi::VPX_CS_UNKNOWN,
+    };
+    color_space as c_int
+}
+
 impl VpxContext {
     fn new(
         codec: VideoCodec,
         width: u32,
         height: u32,
         bitrate_kbps: u32,
+        colorimetry: Colorimetry,
     ) -> Result<Self, G2gError> {
         let interface = codec_interface(codec)?;
-        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
-            return Err(G2gError::Hardware(HardwareError::Other));
-        }
         // SAFETY: `vpx_codec_enc_cfg_t` is a plain C struct of integers, rationals
         // and pointers, for which all-zero is a valid value.
         let mut config: ffi::vpx_codec_enc_cfg_t = unsafe { core::mem::zeroed() };
@@ -322,6 +336,12 @@ impl VpxContext {
         if codec == VideoCodec::Vp9 {
             encoder.control(ffi::VP8E_SET_CPUUSED, VP9_CPU_USED)?;
             encoder.control(ffi::VP9E_SET_ROW_MT, 1)?;
+            encoder.control(
+                ffi::VP9E_SET_COLOR_SPACE,
+                vp9_color_space(colorimetry.matrix),
+            )?;
+            let full_range = colorimetry.range == ColorRange::Full;
+            encoder.control(ffi::VP9E_SET_COLOR_RANGE, c_int::from(full_range))?;
         }
         Ok(encoder)
     }
@@ -331,7 +351,7 @@ impl VpxContext {
         control_id: ffi::vp8e_enc_control_id,
         value: c_int,
     ) -> Result<(), G2gError> {
-        // SAFETY: the context is initialized, and both controls used here take a
+        // SAFETY: the context is initialized, and the controls used here take a
         // single `int` argument.
         check_vpx(unsafe {
             ffi::vpx_codec_control_(&mut *self.context, control_id as c_int, value)
@@ -343,9 +363,9 @@ impl VpxContext {
         // SAFETY: `vpx_image_t` is a plain C struct, all-zero is valid before
         // `vpx_img_wrap` fills it.
         let mut image: ffi::vpx_image_t = unsafe { core::mem::zeroed() };
-        // SAFETY: `i420` holds `width * height * 3 / 2` bytes and outlives the
-        // `vpx_codec_encode` call below. libvpx only reads the wrapped pixels, so
-        // the `*mut` cast never leads to a write.
+        // SAFETY: `i420` holds a full frame and outlives the `vpx_codec_encode`
+        // call below. libvpx only reads the wrapped pixels, so the `*mut` cast
+        // never leads to a write.
         let wrapped = unsafe {
             ffi::vpx_img_wrap(
                 &mut image,
@@ -358,6 +378,18 @@ impl VpxContext {
         };
         if wrapped.is_null() {
             return Err(G2gError::Hardware(HardwareError::Other));
+        }
+        // vpx_img_wrap rounds an odd luma width and height up to even ones
+        for plane in 0..RawVideoFormat::I420.plane_count() {
+            let (offset, stride, _) = crate::pixel::tight_plane(
+                RawVideoFormat::I420,
+                plane,
+                self.width as usize,
+                self.height as usize,
+            )
+            .ok_or(G2gError::CapsMismatch)?;
+            image.planes[plane] = i420[offset..].as_ptr().cast_mut();
+            image.stride[plane] = stride as c_int;
         }
         // SAFETY: the context is initialized and `image` wraps live pixel data.
         check_vpx(unsafe {
@@ -460,6 +492,7 @@ impl AsyncElement for VpxEnc {
                 width,
                 height,
                 framerate,
+                colorimetry,
                 pixel_aspect,
                 ..
             } => CapsSet::one(Caps::CompressedVideo {
@@ -467,7 +500,7 @@ impl AsyncElement for VpxEnc {
                 width: width.clone(),
                 height: height.clone(),
                 framerate: framerate.clone(),
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
+                colorimetry: *colorimetry,
                 pixel_aspect: *pixel_aspect,
                 alignment: g2g_core::BitstreamAlignment::Unspecified,
             }),
@@ -481,6 +514,7 @@ impl AsyncElement for VpxEnc {
             width,
             height,
             framerate,
+            colorimetry,
             pixel_aspect,
             ..
         } = absolute_caps
@@ -495,6 +529,7 @@ impl AsyncElement for VpxEnc {
         self.width = *w;
         self.height = *h;
         self.framerate = framerate.clone();
+        self.colorimetry = *colorimetry;
         self.pixel_aspect = *pixel_aspect;
         if previous.as_ref() != Some(&self.output_caps()) {
             self.caps_sent = false;
