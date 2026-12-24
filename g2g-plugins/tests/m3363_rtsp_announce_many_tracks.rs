@@ -20,6 +20,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const ACCEPTED: &str = "RTSP/1.0 200";
+const BUSY: &str = "RTSP/1.0 503";
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 
 // the publisher's connection and the status line that answers its ANNOUNCE
@@ -53,7 +54,13 @@ async fn an_announce_of_many_tracks_costs_only_its_publisher() {
         drop(refused);
 
         let limit = DescriptorLimit::above_open(12);
-        let (mut without_sockets, _) = announce(address, 16).await;
+        // the server answers 503 until it has let the refused publisher go
+        let mut without_sockets = loop {
+            let (stream, status) = announce(address, 16).await;
+            if !status.starts_with(BUSY) {
+                break stream;
+            }
+        };
         let mut rest = Vec::new();
         tokio::time::timeout(ANSWER_LIMIT, without_sockets.read_to_end(&mut rest))
             .await

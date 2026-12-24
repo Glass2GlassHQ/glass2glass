@@ -60,7 +60,7 @@ const HTTP_REQUEST: &str = "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n";
 const HTTP_ANSWER: &str = "HTTP/1.1 ";
 const RTSP_REQUEST: &str = "OPTIONS rtsp://x/ RTSP/1.0\r\nCSeq: 1\r\n\r\n";
 const RTSP_ANSWER: &str = "RTSP/1.0 200";
-const FREE_DESCRIPTORS: u64 = 20;
+const FREE_DESCRIPTORS: usize = 20;
 const SERVER_TURN: Duration = Duration::from_millis(300);
 const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 // longer than any server gives a request, under the virtual clock
