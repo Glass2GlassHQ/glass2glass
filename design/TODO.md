@@ -324,6 +324,8 @@ libraries installed.
   property, and the `IMMNotificationClient` hotplug path. Both are
   compile-checked only (CI cross-compiles them; the runners have no camera and
   no way to replug one).
+- `libcamerasrc` should hand out its dma-bufs instead of copying each frame. Run it
+  into `dmabuftowgpu import-adapter=integrated` on an integrated GPU, and with a CSI camera.
 - `decklinkvideosrc` should hand downstream the SDK's frame instead of a copy.
 - Validate DeckLink input on a board, including audio/video sync, input format
   detection, VANC and the board clock.
