@@ -8,7 +8,7 @@
 //! ...) as a [`TagList`], delivered to the application out of band on the bus
 //! ([`BusMessage::Tag`](crate::bus::BusMessage::Tag)) and to the elements
 //! downstream in the stream
-//! ([`PipelinePacket::Tags`](crate::PipelinePacket::Tags)). Common keys are typed;
+//! ([`PipelinePacket::Tags`]). Common keys are typed;
 //! anything else keeps its container-native name in [`Tag::Other`], so a tag a
 //! given container defines but this enum doesn't still round-trips.
 //!

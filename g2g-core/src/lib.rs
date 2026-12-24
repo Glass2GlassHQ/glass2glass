@@ -299,6 +299,7 @@ pub use tag::{
     resolve_tags, split_tags, SphericalMapping, SphericalProjection, StereoMode, Tag, TagList,
     TagScope,
 };
+#[cfg(feature = "alloc")]
 #[doc(hidden)]
 pub use tag::{tags_packet, StreamTags};
 pub use tensor::{TensorView, MAX_TENSOR_RANK};
