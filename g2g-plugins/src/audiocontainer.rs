@@ -116,6 +116,18 @@ pub struct PcmData {
     pub(crate) declared_len: Option<usize>,
 }
 
+impl PcmData {
+    // the sample frame at or before `target_ns`
+    fn offset_at(&self, target_ns: u64) -> Option<u64> {
+        let frame_len = self.wire.frame_len()? as u64;
+        let offset = ns_to_ticks(target_ns, self.wire.sample_rate).checked_mul(frame_len)?;
+        let last_frame_end = self
+            .declared_len
+            .map_or(u64::MAX, |len| len as u64 / frame_len * frame_len);
+        Some(offset.min(last_frame_end))
+    }
+}
+
 pub trait PcmHeader: core::fmt::Debug + Default + Send {
     const ENCODING: ByteStreamEncoding;
 
@@ -165,13 +177,7 @@ impl<H: PcmHeader> PcmParse<H> {
         let (data, data_start) = (self.data, self.data_start);
         let mut landing = None;
         self.seek.poll_request_indexed(|target_ns| {
-            let data = data?;
-            let frame_len = data.wire.frame_len()? as u64;
-            let offset = ns_to_ticks(target_ns, data.wire.sample_rate).checked_mul(frame_len)?;
-            let last_frame_end = data
-                .declared_len
-                .map_or(u64::MAX, |len| len as u64 / frame_len * frame_len);
-            landing = data_start.checked_add(offset.min(last_frame_end));
+            landing = data_start.checked_add(data?.offset_at(target_ns)?);
             landing
         });
         if landing.is_some() {
@@ -206,7 +212,8 @@ impl<H: PcmHeader> PcmParse<H> {
             self.buf.clear();
             return Ok(());
         }
-        let wire = self.data.ok_or(G2gError::NotConfigured)?.wire;
+        let data = self.data.ok_or(G2gError::NotConfigured)?;
+        let wire = data.wire;
         let frame_len = wire.frame_len().ok_or(G2gError::CapsMismatch)?;
         // bytes past the declared samples are trailing chunks
         let ended =
@@ -229,10 +236,22 @@ impl<H: PcmHeader> PcmParse<H> {
         if ended(self.remaining) {
             self.buf.clear();
         }
+        let sent_bytes = self.samples_sent.saturating_mul(frame_len as u64);
+        let ahead_of_target = self
+            .seek
+            .discard_target_ns(0)
+            .and_then(|target_ns| data.offset_at(target_ns))
+            .map_or(0, |offset| offset.saturating_sub(sent_bytes))
+            .min(whole as u64) as usize;
+        samples.drain(..ahead_of_target);
+        self.samples_sent += (ahead_of_target / frame_len) as u64;
+        if samples.is_empty() {
+            return Ok(());
+        }
         convert_wire_layout(&mut samples, wire.format, wire.big_endian);
         let position_ns = |samples: u64| ticks_to_ns(samples, wire.sample_rate);
         let pts_ns = position_ns(self.samples_sent);
-        self.samples_sent += (whole / frame_len) as u64;
+        self.samples_sent += (samples.len() / frame_len) as u64;
         let end_ns = position_ns(self.samples_sent);
         let timing = FrameTiming {
             pts_ns,

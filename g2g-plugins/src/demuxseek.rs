@@ -916,7 +916,8 @@ impl<U: SeekUnit> DemuxSeek<U> {
         self.reach_target(0, target_ns, pts_ns, unit)
     }
 
-    fn discard_target_ns(&mut self, pts_ns: u64) -> Option<u64> {
+    // the pts a seek in flight discards up to, `pts_ns` is the stream start when nothing set it yet
+    pub(crate) fn discard_target_ns(&mut self, pts_ns: u64) -> Option<u64> {
         let stream_start_ns = *self.stream_start_ns.get_or_insert(pts_ns);
         match self.phase {
             Phase::Idle
