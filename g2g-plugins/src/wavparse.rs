@@ -401,9 +401,11 @@ impl WavParse {
                 return Ok(());
             }
             let format = self.format.ok_or(G2gError::CapsMismatch)?;
-            // Coded payloads have no fixed frame width, a tagged codec decodes whole blocks.
+            // Coded payloads have no fixed frame width, ADPCM and a tagged codec decode whole blocks.
             let frame_len = match format.format {
-                AudioFormat::Tagged(_) => usize::from(format.block_align.max(1)),
+                AudioFormat::ImaAdpcm | AudioFormat::Tagged(_) => {
+                    usize::from(format.block_align.max(1))
+                }
                 _ => sample_frame_len(format.format, format.channels).unwrap_or(1),
             };
             if let Some(remaining) = self
