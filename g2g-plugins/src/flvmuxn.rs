@@ -678,8 +678,6 @@ impl FlvMuxN {
                 self.stream_tags.note(input, &tags, scope);
                 return Ok(());
             }
-            // `flacenc` patches its own stream header, not the muxed bytes
-            PipelinePacket::Overwrite { .. } => return Ok(()),
             other => {
                 out.push(other).await?;
                 return Ok(());

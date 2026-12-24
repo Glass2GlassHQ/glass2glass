@@ -76,6 +76,9 @@ pub struct FlacTag {
     buf: Vec<u8>,
     header_scanned_to: usize,
     header_written: bool,
+    // the length of the input's header, and how many bytes longer the rewritten one is
+    header_len: u64,
+    header_growth: i64,
     sequence: u64,
 }
 
@@ -134,6 +137,8 @@ impl FlacTag {
                 .and_then(|tags| rewrite_header(&header, &tags))
                 .ok_or(G2gError::CapsMismatch)?;
             self.header_written = true;
+            self.header_len = header_len as u64;
+            self.header_growth = rewritten.len() as i64 - header_len as i64;
             self.emit(rewritten, out).await?;
         }
         let data: Vec<u8> = core::mem::take(&mut self.buf);
@@ -298,6 +303,13 @@ impl AsyncElement for FlacTag {
                 PipelinePacket::Tags { tags, scope } => {
                     self.stream_tags.note(&tags, scope);
                     out.push(PipelinePacket::Tags { tags, scope }).await?;
+                }
+                // STREAMINFO stays first in the rewritten header, so its offset stands
+                PipelinePacket::Overwrite { offset, frame } if offset >= self.header_len => {
+                    if let Some(offset) = offset.checked_add_signed(self.header_growth) {
+                        out.push(PipelinePacket::Overwrite { offset, frame })
+                            .await?;
+                    }
                 }
                 other => {
                     out.push(other).await?;

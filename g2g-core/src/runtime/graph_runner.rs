@@ -5135,6 +5135,14 @@ fn stream_continues_after_eos(
         })
 }
 
+// the offset of an `Overwrite` counts the bytes of one stream, so it stands only in an output that is still that stream
+fn passes_stream_on<E: AsyncElement>(elem: &E, input_caps: &Caps) -> bool {
+    elem.caps_constraint_as_transform()
+        .derive_output(input_caps)
+        .alternatives()
+        == [input_caps.clone()]
+}
+
 // As `transform_arm` on a borrowed element, so the caller still has it when the arm ends.
 pub(crate) async fn transform_arm_on<E: AsyncElement>(
     elem: &mut E,
@@ -5346,6 +5354,8 @@ pub(crate) async fn transform_arm_on<E: AsyncElement>(
                     }
                 }
             }
+            Some(PipelinePacket::Overwrite { .. })
+                if !passes_stream_on(&*elem, timeline.input_caps()) => {}
             Some(packet) => {
                 if matches!(packet, PipelinePacket::Flush | PipelinePacket::DataFrame(_)) {
                     at_eos = false;
@@ -7183,6 +7193,8 @@ pub(crate) async fn muxer_arm<E: MultiInputElement>(
                 )
                 .await?;
             }
+            PipelinePacket::Overwrite { .. }
+                if MultiInputElement::output_follows_input(&mux) != Some(pad) => {}
             packet => {
                 // M694: time the data-frame `process()` and sample this pad's
                 // input fill and queue residency.
@@ -7657,6 +7669,8 @@ pub(crate) async fn muxer_arm_pts<E: MultiInputElement>(
                 mux.process(pad, PipelinePacket::Flush, &mut adapter)
                     .await?;
             }
+            PipelinePacket::Overwrite { .. }
+                if MultiInputElement::output_follows_input(&mux) != Some(pad) => {}
             // Every other packet reaches the element, as on the single-input path and
             // in `muxer_arm`, in its place among the frames of its input.
             packet => {

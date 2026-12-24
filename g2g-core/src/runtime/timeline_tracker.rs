@@ -23,6 +23,10 @@ impl TimelineTracker {
         }
     }
 
+    pub(crate) fn input_caps(&self) -> &Caps {
+        &self.caps
+    }
+
     // called before `configure_pipeline` and `process` get the packet
     pub async fn before<E: AsyncElement>(
         &mut self,

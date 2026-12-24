@@ -87,6 +87,8 @@ pub struct ApeV2Mux {
     stream_tags: StreamTags,
     /// The tail of the stream, held back so EOS can rewrite it.
     buf: Vec<u8>,
+    // sent behind the held tail, which they may write over
+    overwrites: Vec<PipelinePacket>,
     sequence: u64,
 }
 
@@ -137,7 +139,11 @@ impl ApeV2Mux {
         strip_apev2(&mut tail);
         tail.extend_from_slice(&self.tag_bytes());
         tail.extend_from_slice(&id3v1);
-        self.emit(tail, out).await
+        self.emit(tail, out).await?;
+        for overwrite in core::mem::take(&mut self.overwrites) {
+            out.push(overwrite).await?;
+        }
+        Ok(())
     }
 }
 
@@ -378,6 +384,7 @@ impl AsyncElement for ApeV2Mux {
                 PipelinePacket::Tags { tags, scope } => {
                     self.stream_tags.note(&tags, scope);
                 }
+                overwrite @ PipelinePacket::Overwrite { .. } => self.overwrites.push(overwrite),
                 other => {
                     out.push(other).await?;
                 }
