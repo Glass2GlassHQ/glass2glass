@@ -197,6 +197,15 @@ fn initialize_lists_tools_and_calls_them() {
 }
 
 #[test]
+fn a_line_that_is_not_json_gets_a_parse_error() {
+    let (responses, _) = session(&["{not json", r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#]);
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    assert_eq!(responses[0]["id"], serde_json::Value::Null);
+    assert_eq!(responses[0]["error"]["code"], -32700);
+    assert_eq!(responses[1]["id"], 2);
+}
+
+#[test]
 fn unknown_method_returns_jsonrpc_error() {
     let (resp, _) = session(&[r#"{"jsonrpc":"2.0","id":9,"method":"no/such/method"}"#]);
     assert_eq!(resp.len(), 1);
