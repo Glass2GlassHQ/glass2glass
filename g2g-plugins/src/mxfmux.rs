@@ -23,7 +23,7 @@ use g2g_core::{
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
 use crate::bereader::be_u32;
 use crate::display_aspect::display_aspect;
-use crate::h264parse::{parse_h264_sps_head, H264_NAL_SPS};
+use crate::h264parse::{parse_h264_sps_head, H264Codec, H264_NAL_SPS};
 use crate::jpeg2000::{
     codestream_of, image_size_fields, jpeg2000_frame_length, ImageSize, Jp2Header,
 };
@@ -41,6 +41,7 @@ use crate::mxfwrite::{
     PictureCoding, PictureComponents, PictureEssence, PictureScan, SoundEssence, SoundMapping,
     Vc3Raster,
 };
+use crate::nalparse::NalCodec;
 
 // sound alone is cut at ffmpeg's and gst's default picture rate
 const SOUND_ONLY_EDIT_RATE: Rational = Rational {
@@ -58,11 +59,11 @@ const MAX_JUMP_OF_SOUND_ALONE_NS: u64 = HOUR_NS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PictureFormat {
     codec: VideoCodec,
-    width: u32,
-    height: u32,
+    // `None` where the caps leave it open, as those of an MPEG-TS do
+    size: Option<(u32, u32)>,
     pixel_aspect: PixelAspect,
     colorimetry: Colorimetry,
-    edit_rate: Rational,
+    edit_rate: Option<Rational>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,19 +82,24 @@ impl InputFormat {
                     | VideoCodec::Jpeg2000
                     | VideoCodec::DnxHd
                     | VideoCodec::ProRes { .. }),
-                width: Dim::Fixed(width),
-                height: Dim::Fixed(height),
-                framerate: Rate::Fixed(framerate),
+                width,
+                height,
+                framerate,
                 pixel_aspect,
                 colorimetry,
                 ..
             } => Some(Self::Picture(PictureFormat {
                 codec: *codec,
-                width: *width,
-                height: *height,
+                size: match (width, height) {
+                    (Dim::Fixed(width), Dim::Fixed(height)) => Some((*width, *height)),
+                    _ => None,
+                },
                 pixel_aspect: *pixel_aspect,
                 colorimetry: *colorimetry,
-                edit_rate: edit_rate(*framerate)?,
+                edit_rate: match framerate {
+                    Rate::Fixed(framerate) => edit_rate(*framerate),
+                    _ => None,
+                },
             })),
             Caps::Audio {
                 format,
@@ -443,7 +449,8 @@ impl MxfMux {
                     Some((d10.edit_rate(), picture))
                 } else {
                     let picture = picture_essence(format, unit).map_err(refused)?;
-                    Some((picture_rate(format, &frame.timing), picture))
+                    let rate = picture_rate(format, &frame.timing).map_err(refused)?;
+                    Some((rate, picture))
                 }
             }
             _ if self.d10 => {
@@ -613,7 +620,7 @@ impl MxfMux {
 }
 
 // a demuxer that found no rate in its file leaves the caps at the slowest rate they allow
-fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Rational {
+fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Result<Rational, &'static str> {
     const UNKNOWN_RATE: Rational = Rational {
         numerator: 1,
         denominator: 1,
@@ -622,26 +629,45 @@ fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Rational {
     let measured = Q16_SECOND_NS
         .checked_div(first.duration_ns)
         .and_then(|framerate| edit_rate(u32::try_from(framerate).ok()?));
-    match measured {
-        Some(measured) if format.edit_rate == UNKNOWN_RATE => measured,
-        _ => format.edit_rate,
-    }
+    let known = format.edit_rate.filter(|rate| *rate != UNKNOWN_RATE);
+    known
+        .or(measured)
+        .or(format.edit_rate)
+        .ok_or("its caps, its headers and its duration give no frame rate")
 }
 
-// a caps size leaves out the blanking lines of a D-10 picture, and the caps of some demuxers no pixel aspect
+// a caps size leaves out the blanking lines of a D-10 picture, and the caps of some demuxers no size, rate or pixel aspect
 fn with_sequence_header(format: PictureFormat, unit: &[u8]) -> PictureFormat {
-    match parse_sequence_header(unit) {
-        Some(sequence) if format.codec == VideoCodec::Mpeg2 => PictureFormat {
-            width: sequence.width,
-            height: sequence.height,
-            pixel_aspect: match format.pixel_aspect {
-                PixelAspect::Any => sequence.pixel_aspect,
-                known => known,
-            },
-            colorimetry: known_colorimetry(format.colorimetry, sequence_colorimetry(unit)),
-            ..format
+    let of_header = match format.codec {
+        VideoCodec::Mpeg2 => parse_sequence_header(unit).map(|sequence| PictureFormat {
+            codec: format.codec,
+            size: Some((sequence.width, sequence.height)),
+            pixel_aspect: sequence.pixel_aspect,
+            colorimetry: sequence_colorimetry(unit),
+            edit_rate: edit_rate(sequence.framerate_q16),
+        }),
+        VideoCodec::H264 if format.size.is_none() => {
+            H264Codec::extract_sps_info(unit).map(|sps| PictureFormat {
+                codec: format.codec,
+                size: Some((sps.width, sps.height)),
+                pixel_aspect: sps.pixel_aspect,
+                colorimetry: sps.colorimetry,
+                edit_rate: sps.framerate.and_then(edit_rate),
+            })
+        }
+        _ => None,
+    };
+    let Some(of_header) = of_header else {
+        return format;
+    };
+    PictureFormat {
+        pixel_aspect: match format.pixel_aspect {
+            PixelAspect::Any => of_header.pixel_aspect,
+            known => known,
         },
-        _ => format,
+        colorimetry: known_colorimetry(format.colorimetry, of_header.colorimetry),
+        edit_rate: format.edit_rate.or(of_header.edit_rate),
+        ..of_header
     }
 }
 
@@ -676,9 +702,10 @@ fn check_d10_sound(sounds: &[SoundTrack]) -> Result<(), &'static str> {
 fn d10_picture(format: PictureFormat, d10: D10Format) -> Result<PictureEssence, &'static str> {
     const TYPE_D10_CODING: [u8; 3] = [0x01, 0x02, 0x01];
     let [compression, profile, d10_family] = TYPE_D10_CODING;
+    let (width, height) = picture_size(format)?;
     Ok(PictureEssence {
-        width: format.width,
-        height: format.height,
+        width,
+        height,
         aspect_ratio: aspect_ratio(format)?,
         coding_label: CodingLabel {
             version: 0x01,
@@ -697,14 +724,21 @@ fn d10_picture(format: PictureFormat, d10: D10Format) -> Result<PictureEssence, 
     })
 }
 
+fn picture_size(format: PictureFormat) -> Result<(u32, u32), &'static str> {
+    format
+        .size
+        .ok_or("neither its caps nor its headers give its size")
+}
+
 fn aspect_ratio(format: PictureFormat) -> Result<(u32, u32), &'static str> {
-    display_aspect(format.width, format.height, format.pixel_aspect)
+    let (width, height) = picture_size(format)?;
+    display_aspect(width, height, format.pixel_aspect)
         .and_then(|(across, down)| Some((u32::try_from(across).ok()?, u32::try_from(down).ok()?)))
         .ok_or("its size has no aspect ratio")
 }
 
 fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence, &'static str> {
-    let PictureFormat { width, height, .. } = format;
+    let (width, height) = picture_size(format)?;
     let aspect_ratio = aspect_ratio(format)?;
     let CodedPicture {
         coding_label,

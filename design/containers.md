@@ -2685,9 +2685,10 @@ without channel status data. `mxfwrite.rs` builds the partitions, header sets an
 and tags `mxf.rs` reads.
 
 Essence is frame-wrapped. An edit unit is one picture and each track's samples
-for its duration, so a picture track needs a frame rate in its caps. A rate of 1/1, which
-a demuxer leaves when its file states none, is replaced by the first picture's
-duration. The header has every track's format and a decoder can send its real one
+for its duration, so a picture track needs a frame rate. A size or rate that the caps
+leave open, as those of `tsdemux` do, comes from the first H.264 or MPEG-2 sequence
+header, and a rate in neither from the first picture's duration. A rate of 1/1, which a
+demuxer leaves when its file states none, is replaced by that duration. The header has every track's format and a decoder can send its real one
 late, so the file opens once each sound input has sent a frame or ended, or a live
 picture is due. A format change after an input's first frame is refused. At
 30000/1001 the sample counts alternate as 1602, 1601, 1602, 1601, 1602. A file
