@@ -52,7 +52,7 @@ discriminator. Together they cover branch enable and disable and A/B switching.
 The request-pad analog is a pair of handles over a running graph.
 `DynamicFanoutHandle::add_branch` attaches an output branch mid-run, round-robin
 or broadcast under `FanOutMode`, where broadcast duplicates via `Frame::share`
-and replays sticky caps to the late branch. `DynamicFaninHandle::add_input`
+and replays the caps, segment and tags in force to the late branch. `DynamicFaninHandle::add_input`
 attaches a source as a new input of a running aggregator or muxer.
 
 An input add is a negotiation, not a grant. The runner reserves the pad,
@@ -93,6 +93,13 @@ request has to survive, or it would wait on a park that already happened. The
 endpoint also carries the edge's sticky caps, updated as each `CapsChanged`
 crosses it, because a mid-stream re-solve moves the shape away from the negotiated
 solution and a splice has to be configured against what is flowing now.
+
+It carries the segment and the tags in force as well. An element that joins the
+stream, spliced in, in place of a sink or on a new branch, gets both ahead of its
+first frame, as gst sends a pad's sticky events to the element linked to it. A
+spliced element passes them on, and its endpoint drops them there, because the
+consumer has them already and a second `Segment` ends an encoder's timeline. A
+remove sends the consumer whatever the lifted element had changed.
 
 ### Insert needs no drain
 

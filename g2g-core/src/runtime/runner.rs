@@ -90,6 +90,8 @@ use crate::runtime::join::dynamic_join;
 #[cfg(feature = "std")]
 use crate::runtime::observe::{link_tapped, register_runner_tap};
 #[cfg(feature = "std")]
+use crate::runtime::sticky_packets::StickyPackets;
+#[cfg(feature = "std")]
 use crate::runtime::{NodeRole, Observer, Probe};
 #[cfg(feature = "std")]
 use alloc::sync::Arc;
@@ -991,7 +993,7 @@ struct FanoutTap {
 /// branches (frames are not `Clone`, so this routes rather than broadcasts, the
 /// `Router` model) and broadcasts `CapsChanged` / `Eos` to every branch. See
 /// [`run_source_tee_dynamic`] for the broadcast (tee) variant. The fan-out's caps
-/// are "sticky": the source's fixated output caps are replayed to each branch the
+/// are "sticky": the caps, segment and tags in force are replayed to each branch the
 /// moment it attaches, so a late branch configures correctly without having seen
 /// the original negotiation.
 ///
@@ -1122,10 +1124,10 @@ where
         SourceLoop::set_instance_name(source, source_name.clone());
         let fanout_name = namer.add(mode.category(), None);
 
-        // The source self-fixates its output caps; that becomes the sticky caps
-        // replayed to every branch on attach.
-        let sticky = source.intercept_caps().await?;
-        source.configure_pipeline(&sticky)?.reject_refixate()?;
+        // The source self-fixates its output caps; every branch gets them on attach.
+        let source_caps = source.intercept_caps().await?;
+        source.configure_pipeline(&source_caps)?.reject_refixate()?;
+        let mut sticky = StickyPackets::of_caps(&source_caps);
 
         let (src_tx, src_rx, src_tap) = link_tapped(link_capacity, observer.is_some());
         let source_log_name = ElementLogName::new(source_category, source_name.clone());
@@ -1143,7 +1145,7 @@ where
                     (source_name, NodeRole::Source, None),
                     (fanout_name, NodeRole::Tee, None),
                 ],
-                alloc::vec![(0, DYN_FANOUT_NODE, sticky.clone(), src_tap)],
+                alloc::vec![(0, DYN_FANOUT_NODE, source_caps, src_tap)],
             );
         }
 
@@ -1188,13 +1190,9 @@ where
                     .await?;
                 }
 
-                if accepting {
+                let packet = if accepting {
                     match select2(src_rx.recv(), new_branch_rx.recv()).await {
-                        Either::Left(pkt) => {
-                            if route_packet(pkt, &mut ports, &mut rr, mode).await? {
-                                return Ok(DynArmOut::Router); // source ended
-                            }
-                        }
+                        Either::Left(packet) => packet,
                         Either::Right(Some(sink)) => {
                             attach_branch(
                                 sink,
@@ -1205,12 +1203,22 @@ where
                                 &mut tap,
                             )
                             .await?;
+                            continue;
                         }
                         // Handle dropped: stop watching for new branches.
-                        Either::Right(None) => accepting = false,
+                        Either::Right(None) => {
+                            accepting = false;
+                            continue;
+                        }
                     }
-                } else if route_packet(src_rx.recv().await, &mut ports, &mut rr, mode).await? {
-                    return Ok(DynArmOut::Router);
+                } else {
+                    src_rx.recv().await
+                };
+                if let Some(packet) = &packet {
+                    sticky.note(packet);
+                }
+                if route_packet(packet, &mut ports, &mut rr, mode).await? {
+                    return Ok(DynArmOut::Router); // source ended
                 }
             }
         });
@@ -1249,14 +1257,14 @@ where
 }
 
 /// Attach a runtime-requested branch: name and probe it, register it with the
-/// observer, give it its own link, replay the sticky caps into it so it
-/// configures before any frame, add its sender to the port set, and hand its loop
-/// future to the dynamic join.
+/// observer, give it its own link, hand its loop future to the dynamic join,
+/// replay the sticky caps, segment and tags into it so it configures before any
+/// frame, and add its sender to the port set.
 #[cfg(feature = "std")]
 async fn attach_branch<'a>(
     sink: alloc::boxed::Box<dyn DynAsyncElement + 'a>,
     link_capacity: usize,
-    sticky: &Caps,
+    sticky: &StickyPackets,
     ports: &mut Vec<SenderSink>,
     new_arm_tx: &Sender<BoxFuture<'a, Result<DynArmOut, G2gError>>>,
     tap: &mut FanoutTap,
@@ -1279,13 +1287,10 @@ async fn attach_branch<'a>(
     // before the arm sees its first packet.
     if let Some(obs) = &tap.obs {
         let id = obs.add_node(name, NodeRole::Sink, Some(probe.clone()));
-        obs.add_edge(DYN_FANOUT_NODE, id, sticky.clone(), edge);
+        let caps = sticky.caps.clone().expect("starts from the source's caps");
+        obs.add_edge(DYN_FANOUT_NODE, id, caps, edge);
     }
 
-    let mut port = SenderSink::new(btx);
-    port.push(PipelinePacket::CapsChanged(sticky.clone()))
-        .await?;
-    ports.push(port);
     let arm: BoxFuture<'a, Result<DynArmOut, G2gError>> = Box::pin(async move {
         // The sticky caps arrive as the arm's first packet, so it configures
         // the way any sink arm does.
@@ -1293,7 +1298,13 @@ async fn attach_branch<'a>(
             .await
             .map(DynArmOut::Branch)
     });
-    new_arm_tx.try_send(arm).map_err(|_| G2gError::Shutdown)
+    new_arm_tx.try_send(arm).map_err(|_| G2gError::Shutdown)?;
+    let mut port = SenderSink::new(btx);
+    for packet in sticky.missing_from(&StickyPackets::default()) {
+        port.push(packet).await?;
+    }
+    ports.push(port);
+    Ok(())
 }
 
 /// Route one received source packet to the branch ports. A `DataFrame` goes

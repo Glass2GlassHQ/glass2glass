@@ -9,41 +9,7 @@ use g2g_core::{
     Segment, TagList, TagScope,
 };
 
-// the tags one stream carried so far, for an element that sends them again
-#[derive(Debug, Clone, Default)]
-pub(crate) struct StreamTags {
-    global: TagList,
-    stream: TagList,
-}
-
-impl StreamTags {
-    pub(crate) fn note(&mut self, tags: &TagList, scope: TagScope) {
-        let known = match scope {
-            TagScope::Global => &mut self.global,
-            TagScope::Stream => &mut self.stream,
-        };
-        *known = resolve_tags(known, tags);
-    }
-
-    // the tags that apply to the stream, `set` being those set on the element itself, which win
-    pub(crate) fn under(&self, set: &TagList) -> TagList {
-        resolve_tags(&resolve_tags(&self.global, &self.stream), set)
-    }
-
-    pub(crate) fn packets(&self) -> impl Iterator<Item = PipelinePacket> + '_ {
-        [
-            (&self.global, TagScope::Global),
-            (&self.stream, TagScope::Stream),
-        ]
-        .into_iter()
-        .filter_map(|(tags, scope)| tags_packet(tags.clone(), scope))
-    }
-}
-
-// `None` for an empty list, which gst sends no event for
-pub(crate) fn tags_packet(tags: TagList, scope: TagScope) -> Option<PipelinePacket> {
-    (!tags.is_empty()).then_some(PipelinePacket::Tags { tags, scope })
-}
+pub(crate) use g2g_core::{tags_packet, StreamTags};
 
 // posts the tags of a whole file on the bus, and returns the packet that takes them downstream
 pub(crate) fn announced(

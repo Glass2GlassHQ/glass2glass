@@ -114,6 +114,7 @@ use crate::runtime::solver::{
     solve_linear, ForwardResolve, NegotiationFailure, NodeConstraint,
 };
 use crate::runtime::state::{fallback_source_sync, pipeline_clock_sync, Flow, StateController};
+use crate::runtime::sticky_packets::StickyPackets;
 use crate::runtime::FlightRecorder;
 use crate::runtime::Observer;
 use crate::runtime::SeekController;
@@ -5777,15 +5778,24 @@ async fn tee_arm(
         sender.relay_qos_to(in_rx.qos_slot(), false);
     }
     let mutable = adds.is_some();
+    let mut sticky = StickyPackets::default();
     loop {
         if let Some(adds) = &adds {
             while let Some(port) = adds.try_recv() {
-                let mut sender = SenderSink::new(port);
-                sender.relay_qos_to(in_rx.qos_slot(), false);
-                senders.push(sender);
+                let configured = port.mutation_endpoint().map(|port| port.sticky());
+                let mut added = alloc::vec![SenderSink::new(port)];
+                added[0].relay_qos_to(in_rx.qos_slot(), false);
+                for packet in sticky.missing_from(&configured.unwrap_or_default()) {
+                    broadcast_drop_closed(&mut added, packet, branch_drop).await?;
+                }
+                senders.append(&mut added);
             }
         }
-        match in_rx.recv().await {
+        let received = in_rx.recv().await;
+        if let Some(packet) = received.as_ref().filter(|_| mutable) {
+            sticky.note(packet);
+        }
+        match received {
             Some(PipelinePacket::Eos)
                 if flush_count
                     .as_ref()
