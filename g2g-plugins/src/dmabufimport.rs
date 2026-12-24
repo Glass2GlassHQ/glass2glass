@@ -30,6 +30,13 @@ impl<T> Default for DmaBufImportCache<T> {
     }
 }
 
+#[cfg(feature = "dmabuf-cuda")]
+impl<T> DmaBufImportCache<T> {
+    pub(crate) fn into_imports(self) -> impl Iterator<Item = T> {
+        self.imports.into_iter().map(|(_, imported)| imported)
+    }
+}
+
 impl<T: Clone> DmaBufImportCache<T> {
     // a producer pool handing its buffers round imports each one once
     pub(crate) fn get_or_import(

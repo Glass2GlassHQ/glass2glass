@@ -1243,6 +1243,7 @@ mod capturequeue;
     ),
     all(target_os = "android", feature = "aaudio")
 ))]
+mod skewaverage;
 // Frame stamps of the camera and screen sources.
 #[cfg(any(
     all(test, feature = "std"),
@@ -1253,7 +1254,6 @@ mod capturequeue;
     )
 ))]
 mod videocapturetimeline;
-mod skewaverage;
 // AES-128-CTR over byte ranges, shared by Common Encryption and WebM Encryption.
 #[cfg(any(feature = "hls", feature = "mp4-cenc", feature = "matroska-decrypt"))]
 mod aes_ctr;
@@ -1669,6 +1669,7 @@ pub mod dmabufmap;
 
 #[cfg(any(
     all(target_os = "linux", feature = "dmabuf-wgpu"),
+    all(target_os = "linux", feature = "dmabuf-cuda"),
     all(target_os = "linux", feature = "hip"),
     all(target_os = "linux", feature = "wayland-sink"),
     all(target_os = "linux", feature = "kms-sink")
