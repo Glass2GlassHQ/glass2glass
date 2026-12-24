@@ -855,7 +855,7 @@ mod tests {
             assert!(gets_a_preview(&mut first).await);
             assert!(gets_a_preview(&mut first).await);
         };
-        let clock = MonotonicClock::default();
+        let clock = MonotonicClock;
         tokio::select! {
             _ = run_graph_observed(graph, &clock, 2, &observer, None) => panic!("the run ended"),
             () = viewers => {}
