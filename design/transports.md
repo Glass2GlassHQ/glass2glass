@@ -1169,8 +1169,9 @@ so a peer cannot claim a length and fill memory.
 and a `reconnect-attempts` property. The initial connect is deferred and retried
 with a short backoff, and a mid-stream send failure drops the dead socket,
 reconnects, and re-sends the current caps, the far side's required first packet,
-before retrying, so a peer that starts late or restarts is tolerated up to the
-attempt budget.
+and the current `Segment` before retrying, so a peer that starts late or restarts
+is tolerated up to the attempt budget. A reconnect also requests a keyframe from
+upstream.
 
 `RemoteSrc` / `RemoteWsSrc` / `RemoteWtSrc` take `with_reconnect()` and a
 `keep-listening` property. A client that drops without a clean `Eos` is not the
