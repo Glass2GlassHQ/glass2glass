@@ -1260,7 +1260,8 @@ source sends nothing. The tests run
 against `RtspServerSrc` and a scripted recorder. mediamtx also records an
 `rtsps://` publish, which ffmpeg reads back over RTSPS. gst's `rtspsrc` cannot
 read any stream from mediamtx 1.21 over RTSPS, ffmpeg's included: mediamtx
-refuses the MIKEY key type (TEK+SALT) in its SETUP with a 400.
+refuses the MIKEY key type (TEK+SALT) in its SETUP with a 400. gortsplib accepts
+that key type since commit 35e6e603, which is newer than mediamtx 1.23.0.
 
 ## SRT
 
