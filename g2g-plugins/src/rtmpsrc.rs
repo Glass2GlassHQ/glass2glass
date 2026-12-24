@@ -16,7 +16,7 @@
 //!
 //! With `location` set, the element instead connects to an RTMP server and
 //! plays that stream, as gst's `rtmpsrc` does, through
-//! [`RtmpPlayer`](crate::rtmp::RtmpPlayer). It sends EOS when the server closes
+//! [`RtmpPlayer`]. It sends EOS when the server closes
 //! the connection or reports the stream stopped.
 
 use core::future::Future;

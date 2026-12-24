@@ -56,7 +56,7 @@ pub mod msg_type {
     /// Table 5 gives PUBLISH_OK its own code point while §10.5 defines
     /// PUBLISH_OK as shorthand for a REQUEST_OK answering a PUBLISH. Both are
     /// accepted; the payload is REQUEST_OK's either way (see the module note on
-    /// [`ControlMessage::PublishOk`]).
+    /// `ControlMessage::PublishOk`).
     pub const PUBLISH_OK: u64 = 0x1e;
     pub const SUBSCRIBE_NAMESPACE: u64 = 0x50;
     pub const SUBSCRIBE_TRACKS: u64 = 0x51;
@@ -97,7 +97,7 @@ pub mod request_error_code {
     pub const NAMESPACE_TOO_LARGE: u64 = 0x31;
     pub const INVALID_JOINING_REQUEST_ID: u64 = 0x32;
     pub const UNSUPPORTED_EXTENSION: u64 = 0x33;
-    /// The only code that carries a [`Redirect`] in REQUEST_ERROR.
+    /// The only code that carries a `Redirect` in REQUEST_ERROR.
     pub const REDIRECT: u64 = 0x34;
 }
 

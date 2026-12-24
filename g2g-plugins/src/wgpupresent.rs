@@ -6,8 +6,8 @@
 //!
 //! [`WgpuSink`] renders and presents, but only to a target the application built.
 //! This element is that application: it opens its own window on a worker thread
-//! (an `xdg_toplevel` through [`crate::waylandwindow`] on Linux, a Win32 window
-//! through [`crate::win32window`] on Windows), builds a `wgpu::Surface` over that
+//! (an `xdg_toplevel` through `crate::waylandwindow` on Linux, a Win32 window
+//! through `crate::win32window` on Windows), builds a `wgpu::Surface` over that
 //! window's raw handles, and drives a surface-target [`WgpuSink`] on the worker
 //! thread. So a text pipeline gets a GPU present with no window /
 //! event-loop code of its own:

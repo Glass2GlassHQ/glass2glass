@@ -6,7 +6,7 @@
 //! caller, or meets a rendezvous peer over UDP, runs the HSv5 handshake, then carries an incoming
 //! MPEG-TS byte stream (`Caps::ByteStream{MpegTs}`, as produced by `mpegtsmux`)
 //! as SRT data packets, retransmitting on the receiver's NAK loss reports. The
-//! sans-IO [`srt`](crate::srt) module does the protocol work; this element is the
+//! sans-IO [`srt`] module does the protocol work; this element is the
 //! tokio UDP I/O around it.
 //!
 //! Scope: one connection in the caller, listener or rendezvous role, NAK-based ARQ, AES-128/256 encryption

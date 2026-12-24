@@ -146,7 +146,7 @@ impl PulseSrc {
         self
     }
 
-    /// Request a PCM sample format (any of the five [`FORMATS`] map).
+    /// Request a PCM sample format (any of the five `FORMATS` map).
     pub fn with_format(mut self, format: AudioFormat) -> Self {
         self.capture.format = format;
         self.format_pinned = true;

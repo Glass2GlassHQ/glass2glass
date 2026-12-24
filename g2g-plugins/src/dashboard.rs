@@ -7,7 +7,7 @@
 //! Serves the [`Observer`] telemetry + [`BusMessage`] events of a running graph
 //! to a browser. One TCP port carries both: a plain HTTP `GET /` returns the
 //! self-contained dashboard page ([`INDEX_HTML`]); a WebSocket upgrade gets a
-//! stream of JSON messages, a `telemetry` snapshot every [`TICK`] plus an `event`
+//! stream of JSON messages, a `telemetry` snapshot every `TICK` plus an `event`
 //! per bus message. The JSON is built here (serde_json) so `g2g-core` stays
 //! serde-free; the page is dependency-free vanilla JS/SVG so there is no build
 //! step.
@@ -140,7 +140,7 @@ const TICK: Duration = Duration::from_millis(250);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 
 /// Serialize a telemetry snapshot to the wire JSON string: the shared
-/// [`toolingjson::telemetry_json`] shape plus the dashboard's `type` tag.
+/// `toolingjson::telemetry_json` shape plus the dashboard's `type` tag.
 pub fn snapshot_json(snap: &TelemetrySnapshot) -> String {
     let mut v = crate::toolingjson::telemetry_json(snap);
     v["type"] = Value::from("telemetry");
@@ -258,7 +258,7 @@ pub fn event_json(msg: &BusMessage) -> Option<String> {
 ///
 /// Accepts until `shutdown` resolves. Each client then gets the events still
 /// queued, a last snapshot and a close frame once every other `events` sender
-/// is gone, waiting at most [`SHUTDOWN_GRACE`].
+/// is gone, waiting at most `SHUTDOWN_GRACE`.
 pub async fn serve(
     observer: Observer,
     events: broadcast::Sender<String>,

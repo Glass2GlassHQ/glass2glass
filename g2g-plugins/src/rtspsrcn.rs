@@ -251,7 +251,7 @@ impl RtspSrcN {
     }
 
     /// Supply RTSP DESCRIBE/SETUP credentials (digest or basic, negotiated
-    /// by retina). Used by [`OnvifSrc`](crate::onvif::OnvifSrc) after it
+    /// by retina). Used by `OnvifSrc` after it
     /// resolves a stream URI: ONVIF cameras gate the RTSP media behind the
     /// same account as the device service.
     pub fn with_credentials<U: Into<String>, P: Into<String>>(mut self, user: U, pass: P) -> Self {

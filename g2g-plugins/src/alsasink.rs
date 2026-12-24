@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 //! Linux ALSA render sink. The audible-output end of the audio path on Linux,
-//! the analog of the Windows-only [`WasapiSink`](crate::wasapisink::WasapiSink).
+//! the analog of the Windows-only `WasapiSink`.
 //! Consumes interleaved PCM (`PcmU8` / `PcmS16Le` / `PcmS24Le` / `PcmS32Le` /
 //! `PcmF32Le`) `DataFrame`s and plays them on an ALSA PCM device (`default` by
 //! default) via libasound.

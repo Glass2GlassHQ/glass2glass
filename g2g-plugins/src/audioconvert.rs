@@ -667,7 +667,7 @@ fn convert_pcm(
         decoded
     } else {
         let mut mixed = Vec::with_capacity(frames * out_ch);
-        for in_samples in decoded.as_slice().chunks_exact(in_ch) {
+        for in_samples in decoded.chunks_exact(in_ch) {
             mixed.extend((0..out_ch).map(|oc| {
                 match &matrix {
                     Some(m) => m[oc * in_ch..][..in_ch]

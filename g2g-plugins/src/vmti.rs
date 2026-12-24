@@ -201,7 +201,7 @@ fn decode_offset(encoding: VmtiFloatEncoding, v: &[u8]) -> Option<f64> {
         VmtiFloatEncoding::PreVersion4 => {
             let [high, middle, low]: [u8; 3] = v.try_into().ok()?;
             let d = i32::from_be_bytes([high, middle, low, 0]) >> 8;
-            (d != -(1 << 23)).then(|| d as f64 * 19.2 / ((1 << 23) - 1) as f64)
+            (d != -(1 << 23)).then_some(d as f64 * 19.2 / ((1 << 23) - 1) as f64)
         }
     }
 }

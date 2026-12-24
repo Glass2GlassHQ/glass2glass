@@ -13,7 +13,7 @@
 //! alpha channel are widened to opaque RGBA so the output format never varies.
 //!
 //! The header is attacker-controlled, so geometry is bounded before any buffer is
-//! sized (see [`crate::stillimage`]). The crate's own memory limit is set too,
+//! sized (see `crate::stillimage`). The crate's own memory limit is set too,
 //! but it documents that some allocations still bypass it, so the geometry check
 //! is what actually holds. System memory.
 //!

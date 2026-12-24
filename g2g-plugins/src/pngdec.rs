@@ -19,7 +19,7 @@
 //! to its first frame.
 //!
 //! The header is attacker-controlled, so geometry is bounded before any buffer
-//! is sized (see [`crate::stillimage`]) and the `png` decoder runs under its own
+//! is sized (see `crate::stillimage`) and the `png` decoder runs under its own
 //! allocation limit. System memory.
 
 use core::future::Future;

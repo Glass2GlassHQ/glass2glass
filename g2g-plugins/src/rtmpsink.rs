@@ -5,7 +5,7 @@
 //! RTMP egress sink (RtmpSink, `rtmp` feature): connects out to an RTMP server
 //! (`rtmp://host[:port]/app/streamkey`) and *publishes* an incoming FLV byte
 //! stream (`Caps::ByteStream{Flv}`, as produced by `flvmux`). The inverse of
-//! [`RtmpSrc`](crate::rtmpsrc): the [`RtmpPublisher`](crate::rtmp::RtmpPublisher)
+//! [`RtmpSrc`](crate::rtmpsrc): the [`RtmpPublisher`]
 //! sans-IO client does the protocol work (handshake, the `connect` /
 //! `createStream` / `publish` command ladder, FLV-tags -> RTMP messages); this
 //! element is the tokio TCP I/O around it.

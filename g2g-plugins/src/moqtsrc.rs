@@ -13,7 +13,7 @@
 //! It is the inverse of [`MoqtSink`](crate::moqtsink), and plays either side's
 //! broadcast: Cloudflare's `moq-pub` and `moqtsink` publish the same track
 //! layout. A namespace ending in `.hang` is a moq.dev hang broadcast instead
-//! (see [`hang`](crate::moqt::hang)): its `catalog.json` is read at negotiation
+//! (see [`hang`]): its `catalog.json` is read at negotiation
 //! and the chosen video rendition comes out as H.264 or H.265 access units.
 //!
 //! - the `.catalog` track names the media tracks and the init track. Without it

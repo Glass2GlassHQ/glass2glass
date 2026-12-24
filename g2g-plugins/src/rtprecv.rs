@@ -7,7 +7,7 @@
 //! (raw RTP) and [`RtspServerSrc`](crate::rtspserversrc) (RTSP RECORD ingest).
 //!
 //! Given a bound UDP socket, read in batches through a
-//! [`UdpReceiver`](crate::udprecv::UdpReceiver), it reorders (jitter buffer),
+//! `UdpReceiver`, it reorders (jitter buffer),
 //! recovers (ULPFEC / FlexFEC / RTX), and depayloads RTP into the codec's
 //! access units ([`RtpRecvConfig::encoding`]), pushing each as
 //! one frame downstream, while driving RTCP receiver reports and Generic NACK

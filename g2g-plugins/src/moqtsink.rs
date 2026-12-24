@@ -49,7 +49,7 @@
 //! control messages are answered by a pump task on the session's control stream,
 //! so a SUBSCRIBE is served whether or not a frame is flowing: before the
 //! encoder's first fragment as well as between two of them. The pump and frame
-//! publishing take turns on the [`Core`] lock, so an object is never interleaved
+//! publishing take turns on the `Core` lock, so an object is never interleaved
 //! with the control message that changed what is being served. A media SUBSCRIBE
 //! that arrives before the `moov` names any track is held until one does.
 

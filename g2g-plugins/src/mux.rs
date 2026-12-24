@@ -229,6 +229,7 @@ impl FirstSegmentTimeline {
     }
 
     // what puts a timestamp under the first segment on the timeline of another input's first one
+    #[cfg(feature = "std")]
     pub(crate) fn shift_onto(&self, other: &Self) -> i128 {
         self.first.shift_onto(&other.first)
     }

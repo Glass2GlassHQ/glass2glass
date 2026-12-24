@@ -6,7 +6,7 @@
 //! `PcmS24Le` / `PcmS32Le` / `PcmF32Le`) on the default PulseAudio (or
 //! PipeWire-pulse) server, the higher-level sibling of
 //! [`AlsaSink`](crate::alsasink::AlsaSink) and the Linux analog of the
-//! Windows-only [`WasapiSink`](crate::wasapisink::WasapiSink).
+//! Windows-only `WasapiSink`.
 //!
 //! ## Channel order
 //!
@@ -21,7 +21,7 @@
 //! mainloop itself, so every libpulse call is on that one thread. A write waits
 //! until the server-side buffer has room, and that wait *is* the pacing, which
 //! is why the stream asks for a bounded buffer instead of pulse's multi-second
-//! default (see [`buffer_attr`]). A pause corks the stream. On `Eos` the worker
+//! default (see `buffer_attr`). A pause corks the stream. On `Eos` the worker
 //! drains the buffer so the tail is not cut off.
 //!
 //! ## Clock

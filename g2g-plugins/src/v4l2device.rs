@@ -8,7 +8,7 @@
 //!
 //! Every fourcc `v4l2src` can carry becomes caps, in that element's preference
 //! order. A single format's size / rate grid can already fill
-//! [`MAX_ALTERNATIVES`] on its own, so the budget is handed out round-robin:
+//! `MAX_ALTERNATIVES` on its own, so the budget is handed out round-robin:
 //! each format keeps its leading modes and no one of them starves the rest.
 //! Fourccs the node advertises that no `Caps` covers are kept in `detail` so
 //! the information is not lost, alongside the controls the node reports: each

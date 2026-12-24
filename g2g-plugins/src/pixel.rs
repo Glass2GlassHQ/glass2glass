@@ -237,6 +237,51 @@ pub(crate) fn frame_byte_size(format: RawVideoFormat, w: u32, h: u32) -> usize {
         .unwrap_or(usize::MAX)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RawVideoGeometry {
+    pub(crate) format: RawVideoFormat,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+impl RawVideoGeometry {
+    pub(crate) fn of(caps: &g2g_core::Caps) -> Option<Self> {
+        match caps {
+            g2g_core::Caps::RawVideo {
+                format,
+                width: g2g_core::Dim::Fixed(width @ 1..),
+                height: g2g_core::Dim::Fixed(height @ 1..),
+                ..
+            } => Some(Self {
+                format: *format,
+                width: *width,
+                height: *height,
+            }),
+            _ => None,
+        }
+    }
+}
+
+// bytes read back from a GPU buffer, with padded rows packed tight when the buffer had a plane layout
+#[cfg(feature = "wgpu-sink")]
+pub(crate) fn tight_frame(
+    bytes: alloc::vec::Vec<u8>,
+    layout: Option<&g2g_core::meta::PlaneLayout>,
+    raw_video: Option<RawVideoGeometry>,
+) -> Result<alloc::vec::Vec<u8>, g2g_core::G2gError> {
+    let Some(layout) = layout else {
+        return Ok(bytes);
+    };
+    let RawVideoGeometry {
+        format,
+        width,
+        height,
+    } = raw_video.ok_or(g2g_core::G2gError::CapsMismatch)?;
+    pack_planes(&bytes, format, width as usize, height as usize, layout)
+        .map(alloc::vec::Vec::from)
+        .ok_or(g2g_core::G2gError::CapsMismatch)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -315,49 +360,4 @@ pub(crate) mod tests {
             usize::MAX
         );
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RawVideoGeometry {
-    pub(crate) format: RawVideoFormat,
-    pub(crate) width: u32,
-    pub(crate) height: u32,
-}
-
-impl RawVideoGeometry {
-    pub(crate) fn of(caps: &g2g_core::Caps) -> Option<Self> {
-        match caps {
-            g2g_core::Caps::RawVideo {
-                format,
-                width: g2g_core::Dim::Fixed(width @ 1..),
-                height: g2g_core::Dim::Fixed(height @ 1..),
-                ..
-            } => Some(Self {
-                format: *format,
-                width: *width,
-                height: *height,
-            }),
-            _ => None,
-        }
-    }
-}
-
-// bytes read back from a GPU buffer, with padded rows packed tight when the buffer had a plane layout
-#[cfg(feature = "wgpu-sink")]
-pub(crate) fn tight_frame(
-    bytes: alloc::vec::Vec<u8>,
-    layout: Option<&g2g_core::meta::PlaneLayout>,
-    raw_video: Option<RawVideoGeometry>,
-) -> Result<alloc::vec::Vec<u8>, g2g_core::G2gError> {
-    let Some(layout) = layout else {
-        return Ok(bytes);
-    };
-    let RawVideoGeometry {
-        format,
-        width,
-        height,
-    } = raw_video.ok_or(g2g_core::G2gError::CapsMismatch)?;
-    pack_planes(&bytes, format, width as usize, height as usize, layout)
-        .map(alloc::vec::Vec::from)
-        .ok_or(g2g_core::G2gError::CapsMismatch)
 }

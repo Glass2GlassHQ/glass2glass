@@ -26,7 +26,7 @@
 //! are exported once (`VIDIOC_EXPBUF`) as dma-buf fds and each frame carries a
 //! share of the fd its buffer was filled into, so a GPU consumer imports the
 //! camera buffer directly. The buffer is the frame, so it goes back to the
-//! driver only once every share of it has dropped; see [`ExportedQueue`].
+//! driver only once every share of it has dropped; see `ExportedQueue`.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -721,7 +721,8 @@ fn numeric_control_payload(control_type: u32) -> Option<bool> {
 fn control_name(name: &[core::ffi::c_char]) -> String {
     name.iter()
         .take_while(|c| **c != 0)
-        .filter_map(|c| u8::try_from(*c).ok())
+        .map(|c| c.to_ne_bytes()[0])
+        .filter(u8::is_ascii)
         .map(char::from)
         .collect()
 }

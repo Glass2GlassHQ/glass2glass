@@ -6,7 +6,7 @@
 //! caller's HSv5 handshake or calls a listener, then receives the data packets,
 //! reorders them, NAKs gaps for retransmission, and emits the reassembled
 //! MPEG-TS byte stream downstream as `Caps::ByteStream{MpegTs}` (for `tsdemux`).
-//! The sans-IO [`srt`](crate::srt) module does the protocol work; this element is
+//! The sans-IO [`srt`] module does the protocol work; this element is
 //! the tokio UDP I/O around it, the receive-side inverse of [`SrtSink`](crate::srtsink).
 //!
 //! Scope: one peer at a time, the listener and caller roles, NAK-based ARQ, and TSBPD delivery

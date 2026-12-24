@@ -253,7 +253,7 @@ async fn a_data_uri_byte_stream_reaches_a_sink_whole() {
 /// Drive a `!Send`-free future to completion on the current thread: the source
 /// caps futures are `Ready`, so one poll is enough.
 fn futures_lite_block<F: core::future::Future>(future: F) -> F::Output {
-    let mut future = Box::pin(future);
+    let mut future = core::pin::pin!(future);
     let mut cx = core::task::Context::from_waker(core::task::Waker::noop());
     loop {
         if let core::task::Poll::Ready(value) = future.as_mut().poll(&mut cx) {

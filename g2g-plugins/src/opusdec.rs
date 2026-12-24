@@ -35,7 +35,7 @@
 //! loss is inferred from the timeline. Each packet's TOC gives its duration, so
 //! the decoder knows where the next one is due; a packet arriving later than
 //! that leaves a hole, which libopus fills by decoding a `None` packet for the
-//! missing duration. Runs longer than [`MAX_PLC_SAMPLES`] are a seek or a
+//! missing duration. Runs longer than `MAX_PLC_SAMPLES` are a seek or a
 //! stream restart rather than loss, and re-anchor the timeline with no fill.
 //!
 //! In-band FEC (`use-inband-fec`): a stream encoded with FEC carries a

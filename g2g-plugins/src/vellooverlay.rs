@@ -29,7 +29,7 @@
 //! `vello-overlay` feature (implies `std` + `analytics`). The CPU overlay remains
 //! the `no_std` baseline; this element is never on the RTOS path.
 //!
-//! [`VelloTextOverlay`] (the `vello-text-overlay` feature) is the same trick for
+//! `VelloTextOverlay` (the `vello-text-overlay` feature) is the same trick for
 //! subtitle cues: it shares the renderer and the frame-image background with the
 //! analytics overlay, and draws the cue's glyph outlines as Vello glyph runs.
 

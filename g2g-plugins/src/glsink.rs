@@ -6,7 +6,7 @@
 //! presented through EGL on a Wayland `xdg_toplevel`.
 //!
 //! The GStreamer `glimagesink` analog, and the driver-agnostic sibling of
-//! [`CudaGlSink`](crate::cudaglsink): no CUDA anywhere in its path, so it runs on
+//! `CudaGlSink`: no CUDA anywhere in its path, so it runs on
 //! any EGL that offers GL ES 3 (Mesa on Intel / AMD, the NVIDIA driver, a
 //! headless surfaceless device). Compared with [`WaylandSink`](crate::waylandsink),
 //! which converts NV12 on the CPU and pushes XRGB8888 through `wl_shm`, the
@@ -32,7 +32,7 @@
 //! ## Threading
 //!
 //! GL and Wayland are both single-thread-affine, so the window, the EGL context
-//! and the draws live on a worker thread ([`crate::glwindow`]) spun up at
+//! and the draws live on a worker thread (`crate::glwindow`) spun up at
 //! `configure_pipeline`. The sink struct holds only `Send` handles (a `calloop`
 //! channel sender plus shared atomics), so the runner can move it between
 //! executor tasks.
@@ -42,7 +42,7 @@
 //! The GL render path (program, `R8`/`RG8`/`RGBA8` textures, quad, NV12->RGB
 //! convert) is tested headlessly against a CPU reference of the same
 //! colorimetry: the tests below bring up a surfaceless EGL device, render a
-//! synthetic frame through the real [`GlState`] program into an FBO, and compare
+//! synthetic frame through the real `GlState` program into an FBO, and compare
 //! `glReadPixels` output. The on-screen present (Wayland surface +
 //! `eglSwapBuffers`) is validated by the display smoke tests, not in CI.
 

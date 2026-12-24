@@ -653,7 +653,7 @@ impl SegmentTemplate {
         } else {
             self.timeline.first()?.d
         };
-        (d != 0).then(|| d as f64 / ts)
+        (d != 0).then_some(d as f64 / ts)
     }
 
     /// The `@duration` live profile's currently available segment indices
@@ -742,7 +742,7 @@ impl SegmentTemplate {
     /// carrying its `$Number$` and its media-timeline `$Time$`. The `@duration`
     /// profile's segment `i` starts at `@presentationTimeOffset + i*d`, and a
     /// `SegmentTimeline` entry is held back by the same availability rule until
-    /// it is complete. Bounded by [`MAX_SEGMENTS`] so an ancient
+    /// it is complete. Bounded by `MAX_SEGMENTS` so an ancient
     /// `availabilityStartTime` cannot force an unbounded allocation.
     pub fn live_segments(
         &self,

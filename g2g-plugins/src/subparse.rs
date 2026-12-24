@@ -4259,8 +4259,8 @@ mod tests {
     fn futures_lite_block<F: Future>(fut: F) -> F::Output {
         use core::task::{Context, Poll, Waker};
         let mut cx = Context::from_waker(Waker::noop());
-        let mut fut = Box::pin(fut);
-        match fut.as_mut().poll(&mut cx) {
+        let fut = core::pin::pin!(fut);
+        match fut.poll(&mut cx) {
             Poll::Ready(v) => v,
             Poll::Pending => panic!("future unexpectedly pending"),
         }

@@ -23,7 +23,7 @@
 //! by `timeShiftBufferDepth`: a `SegmentTimeline` or `SegmentList` entry listed
 //! ahead of its availability time is held back like a `@duration` segment.
 //! Playback starts `suggestedPresentationDelay` behind the live edge
-//! (see [`presentation_delay_secs`]) rather than replaying the whole window. An
+//! (see `presentation_delay_secs`) rather than replaying the whole window. An
 //! `@availabilityTimeOffset` moves each segment's availability that many seconds
 //! ahead of its nominal completion, so a chunked low-latency packager's newest
 //! segment is fetched while it is still being written.
@@ -704,7 +704,7 @@ impl DashSrc {
     }
 
     /// Override how far behind the live edge a dynamic manifest starts (ms);
-    /// 0 derives it (see [`presentation_delay_secs`]). Larger is more robust
+    /// 0 derives it (see `presentation_delay_secs`). Larger is more robust
     /// against download stalls, smaller is lower latency.
     pub fn with_presentation_delay_ms(mut self, ms: u64) -> Self {
         self.presentation_delay_ms = ms;

@@ -830,15 +830,15 @@ fn parse_av1_film_grain(
     fg.ar_coeff_lag = br.read_bits(2)? as usize;
     let num_y_pos = 2 * fg.ar_coeff_lag * (fg.ar_coeff_lag + 1);
     if num_y != 0 {
-        for i in 0..num_y_pos {
-            fg.ar_coeffs_y[i] = (br.read_bits(8)? as i32 - 128) as i8;
+        for coefficient in &mut fg.ar_coeffs_y[..num_y_pos] {
+            *coefficient = (br.read_bits(8)? as i32 - 128) as i8;
         }
     }
     for pl in 0..2 {
         if fg.num_uv_points[pl] != 0 || fg.chroma_scaling_from_luma {
             let num_uv_pos = num_y_pos + (num_y != 0) as usize;
-            for i in 0..num_uv_pos {
-                fg.ar_coeffs_uv[pl][i] = (br.read_bits(8)? as i32 - 128) as i8;
+            for coefficient in &mut fg.ar_coeffs_uv[pl][..num_uv_pos] {
+                *coefficient = (br.read_bits(8)? as i32 - 128) as i8;
             }
         }
     }
@@ -1011,14 +1011,14 @@ pub(crate) fn parse_av1_loop_filter(
     if lf.delta_enabled {
         lf.delta_update = br.read_bit()? == 1;
         if lf.delta_update {
-            for i in 0..AV1_NUM_REF_FRAMES {
+            for delta in &mut lf.ref_deltas {
                 if br.read_bit()? == 1 {
-                    lf.ref_deltas[i] = read_su(br, 7)? as i8;
+                    *delta = read_su(br, 7)? as i8;
                 }
             }
-            for i in 0..2 {
+            for delta in &mut lf.mode_deltas {
                 if br.read_bit()? == 1 {
-                    lf.mode_deltas[i] = read_su(br, 7)? as i8;
+                    *delta = read_su(br, 7)? as i8;
                 }
             }
         }
@@ -1090,12 +1090,13 @@ fn parse_av1_loop_restoration(
     }
     let mut uses_lr = false;
     let mut uses_chroma_lr = false;
-    for i in 0..num_planes as usize {
+    let planes = &mut lr.frame_restoration_type[..num_planes as usize];
+    for (plane, restoration_type) in planes.iter_mut().enumerate() {
         let lr_type = br.read_bits(2)?;
-        lr.frame_restoration_type[i] = AV1_REMAP_LR_TYPE[lr_type as usize];
-        if lr.frame_restoration_type[i] != 0 {
+        *restoration_type = AV1_REMAP_LR_TYPE[lr_type as usize];
+        if *restoration_type != 0 {
             uses_lr = true;
-            if i > 0 {
+            if plane > 0 {
                 uses_chroma_lr = true;
             }
         }
@@ -1938,9 +1939,8 @@ fn av1_skip_mode_allowed(
     let mut backward_idx: i32 = -1;
     let mut forward_hint = 0i32;
     let mut backward_hint = 0i32;
-    for i in 0..AV1_REFS_PER_FRAME {
-        let slot = fh.ref_frame_idx[i] as usize;
-        let ref_hint = refs.order_hint[slot] as i32;
+    for (i, &slot) in fh.ref_frame_idx.iter().enumerate() {
+        let ref_hint = refs.order_hint[slot as usize] as i32;
         if av1_relative_dist(order_hint_bits, ref_hint, cur) < 0 {
             if forward_idx < 0 || av1_relative_dist(order_hint_bits, ref_hint, forward_hint) > 0 {
                 forward_idx = i as i32;
@@ -1963,9 +1963,8 @@ fn av1_skip_mode_allowed(
         // Only a forward reference: find a second forward one.
         let mut second_forward_idx: i32 = -1;
         let mut second_forward_hint = 0i32;
-        for i in 0..AV1_REFS_PER_FRAME {
-            let slot = fh.ref_frame_idx[i] as usize;
-            let ref_hint = refs.order_hint[slot] as i32;
+        for (i, &slot) in fh.ref_frame_idx.iter().enumerate() {
+            let ref_hint = refs.order_hint[slot as usize] as i32;
             if av1_relative_dist(order_hint_bits, ref_hint, forward_hint) < 0
                 && (second_forward_idx < 0
                     || av1_relative_dist(order_hint_bits, ref_hint, second_forward_hint) > 0)
