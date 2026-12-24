@@ -18,7 +18,7 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
 
-use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -67,11 +67,14 @@ const REFUSE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 type RtpSocketPair = (tokio::net::UdpSocket, tokio::net::UdpSocket);
 
 // one RTP and RTCP pair per track, and the port of each RTP socket
-async fn bind_track_sockets(tracks: usize) -> Result<(Vec<RtpSocketPair>, Vec<u16>), G2gError> {
+async fn bind_track_sockets(
+    tracks: usize,
+    control: IpAddr,
+) -> Result<(Vec<RtpSocketPair>, Vec<u16>), G2gError> {
     let mut sockets = Vec::with_capacity(tracks);
     let mut ports = Vec::with_capacity(tracks);
     for _ in 0..tracks {
-        let pair = bind_rtp_pair().await?;
+        let pair = bind_rtp_pair(control).await?;
         ports.push(pair.0.local_addr().map_err(io_err)?.port());
         sockets.push(pair);
     }
@@ -97,6 +100,7 @@ pub(crate) async fn handshake(
     mut responder: RtspResponder,
     activity: &Cell<u64>,
 ) -> Option<RecordSession> {
+    let local_ip = control.local_addr().ok()?.ip();
     let mut track_sockets = Vec::new();
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = [0u8; CTRL_BUF];
@@ -116,7 +120,7 @@ pub(crate) async fn handshake(
             match event {
                 RtspEvent::Announce { tracks } => {
                     let ports;
-                    (track_sockets, ports) = bind_track_sockets(tracks)
+                    (track_sockets, ports) = bind_track_sockets(tracks, local_ip)
                         .await
                         .inspect_err(|error| {
                             g2g_warn!(

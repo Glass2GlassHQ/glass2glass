@@ -37,7 +37,7 @@ use core::time::Duration;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use std::net::{IpAddr, SocketAddr, TcpListener as StdTcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener as StdTcpListener};
 
 use tokio::io::AsyncWriteExt;
 
@@ -165,7 +165,7 @@ struct Client {
     control: tokio::net::TcpStream,
     responder: RtspResponder,
     pending: Vec<u8>,
-    peer_ip: IpAddr,
+    peer: SocketAddr,
     tracks: Vec<PlayerTrack>,
     // a player that starts between keyframes has no reference for the frames before the next one
     awaiting_keyframe: bool,
@@ -174,7 +174,7 @@ struct Client {
 }
 
 impl Client {
-    fn new(control: tokio::net::TcpStream, responder: RtspResponder, peer_ip: IpAddr) -> Self {
+    fn new(control: tokio::net::TcpStream, responder: RtspResponder, peer: SocketAddr) -> Self {
         let tracks = responder
             .track_transports()
             .iter()
@@ -184,7 +184,7 @@ impl Client {
             control,
             responder,
             pending: Vec::new(),
-            peer_ip,
+            peer,
             tracks,
             awaiting_keyframe: false,
             last_activity_ns: g2g_core::metrics::monotonic_ns(),
@@ -200,11 +200,12 @@ impl Client {
         {
             match *transport {
                 Some(TrackTransport::Udp { client_rtp_port }) => {
-                    track.dest = Some(SocketAddr::new(self.peer_ip, client_rtp_port));
-                    track.rtcp_dest = Some(SocketAddr::new(
-                        self.peer_ip,
-                        client_rtp_port.saturating_add(1),
-                    ));
+                    // set_port keeps the scope id a link-local IPv6 address needs
+                    let mut dest = self.peer;
+                    dest.set_port(client_rtp_port);
+                    track.dest = Some(dest);
+                    dest.set_port(client_rtp_port.saturating_add(1));
+                    track.rtcp_dest = Some(dest);
                 }
                 Some(TrackTransport::Interleaved {
                     rtp_channel,
@@ -533,9 +534,10 @@ impl RtspServerSink {
     async fn start(&mut self) -> Result<(), G2gError> {
         let std_listener = self.listener.take().ok_or(G2gError::NotConfigured)?;
         std_listener.set_nonblocking(true).map_err(io_err)?;
+        let control = std_listener.local_addr().map_err(io_err)?.ip();
         self.tcp = Some(tokio::net::TcpListener::from_std(std_listener).map_err(io_err)?);
         for track in &mut self.tracks {
-            let (rtp_socket, rtcp_socket) = bind_rtp_pair().await?;
+            let (rtp_socket, rtcp_socket) = bind_rtp_pair(control).await?;
             track.rtp_socket = Some(rtp_socket);
             track.rtcp_socket = Some(rtcp_socket);
         }
@@ -564,8 +566,7 @@ impl RtspServerSink {
             let responder = RtspResponder::new(sdp.clone(), server_rtp_ports[0], self.ssrc)
                 .serving_tracks(server_rtp_ports.clone(), ssrcs.clone())
                 .with_session_timeout_secs(self.session_timeout_secs());
-            self.clients
-                .push(Client::new(control, responder, peer.ip()));
+            self.clients.push(Client::new(control, responder, peer));
         }
         Ok(())
     }
@@ -613,7 +614,7 @@ impl RtspServerSink {
                     .find(|c| c.tracks[track_index].rtcp_dest == Some(src));
                 let stamped = match by_addr {
                     Some(c) => Some(c),
-                    None => self.clients.iter_mut().find(|c| c.peer_ip == src.ip()),
+                    None => self.clients.iter_mut().find(|c| c.peer.ip() == src.ip()),
                 };
                 if let Some(c) = stamped {
                     c.last_activity_ns = now;
@@ -938,18 +939,25 @@ fn element_metadata() -> ElementMetadata {
 
 /// Bind the server's RTP/RTCP UDP sockets on adjacent ports, so the SETUP
 /// response's `server_port=N-(N+1)` pair is real on both halves. The ephemeral
-/// RTP port's neighbor may be taken; retry with a fresh pair a few times.
+/// RTP port's neighbor may be taken; retry with a fresh pair a few times. The
+/// pair takes the address family of `control`, the local RTSP address.
 pub(crate) async fn bind_rtp_pair(
+    control: IpAddr,
 ) -> Result<(tokio::net::UdpSocket, tokio::net::UdpSocket), G2gError> {
+    let any_address: IpAddr = match control {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        // IPv4 players of a dual-stack listener have mapped addresses, which only an IPv6 socket sends to
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
     for _ in 0..16 {
-        let rtp = tokio::net::UdpSocket::bind(("0.0.0.0", 0))
+        let rtp = tokio::net::UdpSocket::bind((any_address, 0))
             .await
             .map_err(io_err)?;
         let port = rtp.local_addr().map_err(io_err)?.port();
         let Some(rtcp_port) = port.checked_add(1) else {
             continue;
         };
-        if let Ok(rtcp) = tokio::net::UdpSocket::bind(("0.0.0.0", rtcp_port)).await {
+        if let Ok(rtcp) = tokio::net::UdpSocket::bind((any_address, rtcp_port)).await {
             return Ok((rtp, rtcp));
         }
     }
@@ -1100,12 +1108,12 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let peer = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let (server, _) = listener.accept().await.unwrap();
+        let (server, peer_address) = listener.accept().await.unwrap();
         let client = Client::new(
             server,
             RtspResponder::new(sdp_h264(96, None, None), 6000, 0x1234_5678)
                 .serving_tracks(vec![6000], vec![0x1234_5678]),
-            std::net::IpAddr::from([127, 0, 0, 1]),
+            peer_address,
         );
         (client, peer)
     }
@@ -1135,7 +1143,7 @@ mod tests {
     #[tokio::test]
     async fn playing_client_is_reaped_when_control_channel_closes() {
         let (mut client, peer) = client_pair().await;
-        client.tracks[0].dest = Some(SocketAddr::new(client.peer_ip, 5000));
+        client.tracks[0].dest = Some(client.peer);
         client.tracks[0].next_sequence = Some(0);
         assert!(client.tracks[0].playing());
         drop(peer); // peer closes the control channel mid-stream

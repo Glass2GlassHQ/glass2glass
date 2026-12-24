@@ -1496,7 +1496,9 @@ mod tests {
     const REPORT_WAIT: core::time::Duration = core::time::Duration::from_secs(2);
 
     async fn bound_pair() -> (tokio::net::UdpSocket, tokio::net::UdpSocket) {
-        crate::rtspserversink::bind_rtp_pair().await.unwrap()
+        crate::rtspserversink::bind_rtp_pair(std::net::Ipv4Addr::LOCALHOST.into())
+            .await
+            .unwrap()
     }
 
     fn loopback(socket: &tokio::net::UdpSocket) -> SocketAddr {
