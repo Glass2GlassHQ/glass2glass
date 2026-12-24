@@ -82,6 +82,7 @@ use g2g_core::{
 };
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::accept_client;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
 use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{
@@ -89,6 +90,7 @@ use crate::remotecertificate::{
     receive_key_message, send_key_message,
 };
 use crate::remotepassphrase::{Passphrase, KEY_LEN, PASSPHRASE_ACCEPTED};
+use crate::remotesource::{first_to_open, CLIENTS_OPENING_AT_ONCE};
 use crate::remotewire::{
     log_version_mismatch, send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT,
     MAX_WIRE_BODY,
@@ -201,7 +203,7 @@ impl WtLink {
     }
 }
 
-pub(crate) type SenderCameras = Option<BTreeSet<u8>>;
+pub(crate) type SenderCameras = Option<Result<BTreeSet<u8>, G2gError>>;
 
 async fn check_sender_has(
     camera: u8,
@@ -211,7 +213,10 @@ async fn check_sender_has(
         .wait_for(Option::is_some)
         .await
         .map_err(wt_err)?;
-    let cameras = listed.iter().flatten();
+    let cameras = match &*listed {
+        Some(Err(refusal)) => return Err(refusal.clone()),
+        cameras => cameras.iter().flatten().flatten(),
+    };
     if cameras.clone().any(|&listed| listed == camera) {
         return Ok(());
     }
@@ -1236,11 +1241,13 @@ fn sort_streams(
                 // g2g 0.20 sends no stream header, and its first packet starts with its wire version too
                 [peer, ..] if *peer != WIRE_VERSION => {
                     log_version_mismatch(*peer);
+                    let refusal = G2gError::Network(NetworkFailure::WireVersion);
+                    list_arrived.send_replace(Some(Err(refusal)));
                     return;
                 }
                 [_, VIDEO_STREAM, camera, others @ ..] => {
                     if *camera == MAIN_CAMERA {
-                        list_arrived.send_replace(Some(with_main_camera(others)));
+                        list_arrived.send_replace(Some(Ok(with_main_camera(others))));
                     }
                     match cameras.remove(camera) {
                         Some(found) => {
@@ -1530,18 +1537,40 @@ pub(crate) enum Connected {
     WebSocket(Box<TlsWebSocket<tokio::net::TcpStream>>),
 }
 
-pub(crate) async fn accept_either(listeners: &Listeners) -> Result<Connected, G2gError> {
-    loop {
-        tokio::select! {
-            session = accept(&listeners.quic) => return session.map(|session| Connected::Quic(Box::new(session))),
-            websocket = crate::remotewtws::accept(&listeners.tcp, &listeners.tls) => match websocket {
-                Ok(websocket) => return Ok(Connected::WebSocket(Box::new(websocket))),
-                Err(_) => g2g_warn!(
-                    Target::category("remotewt"),
-                    "dropped a TCP connection that did not complete the WebSocket handshake"
-                ),
-            },
-        }
+pub(crate) async fn accept_quic(
+    endpoint: &Endpoint,
+) -> Result<(quinn::Incoming, SocketAddr), G2gError> {
+    let incoming = endpoint.accept().await.ok_or(G2gError::NotConfigured)?;
+    let peer = incoming.remote_address();
+    Ok((incoming, peer))
+}
+
+pub(crate) async fn accept_either(
+    listeners: &Listeners,
+    passphrase: Option<&Passphrase>,
+) -> Result<Connected, G2gError> {
+    let quic = first_to_open(
+        CLIENTS_OPENING_AT_ONCE,
+        || accept_quic(&listeners.quic),
+        async |incoming| {
+            let mut connected = Connected::Quic(Box::new(accept(incoming).await?));
+            receive_key(&mut connected, passphrase).await?;
+            Ok(connected)
+        },
+    );
+    let websocket = first_to_open(
+        CLIENTS_OPENING_AT_ONCE,
+        async || Ok(accept_client(|| listeners.tcp.accept()).await),
+        async |tcp| {
+            let websocket = crate::remotewtws::accept(tcp, &listeners.tls).await?;
+            let mut connected = Connected::WebSocket(Box::new(websocket));
+            receive_key(&mut connected, passphrase).await?;
+            Ok(connected)
+        },
+    );
+    tokio::select! {
+        connected = quic => connected,
+        connected = websocket => connected,
     }
 }
 
@@ -1563,8 +1592,11 @@ async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<
 
 pub(crate) async fn receive_key(
     connected: &mut Connected,
-    passphrase: &Passphrase,
+    passphrase: Option<&Passphrase>,
 ) -> Result<(), G2gError> {
+    let Some(passphrase) = passphrase else {
+        return Ok(());
+    };
     match connected {
         Connected::Quic(session) => {
             let (mut tx, mut rx) = session.accept_bi().await.map_err(wt_err)?;
@@ -1643,8 +1675,7 @@ fn negotiated_alpn(connection: &Connection) -> Option<Vec<u8>> {
         .protocol
 }
 
-pub(crate) async fn accept(endpoint: &Endpoint) -> Result<Session, G2gError> {
-    let incoming = endpoint.accept().await.ok_or(G2gError::NotConfigured)?;
+pub(crate) async fn accept(incoming: quinn::Incoming) -> Result<Session, G2gError> {
     let connection = incoming.await.map_err(wt_err)?;
     if negotiated_alpn(&connection).as_deref() == Some(RAW_QUIC_ALPN.as_bytes()) {
         return Ok(Session::raw(connection));
@@ -1841,7 +1872,7 @@ mod tests {
             let receiver = tokio::spawn({
                 let listener = listener.clone();
                 async move {
-                    let session = accept(&listener).await.unwrap();
+                    let session = accept(listener.accept().await.unwrap()).await.unwrap();
                     let mut stream = session.accept_uni().await.unwrap();
                     let _ = stream.read_to_end(usize::MAX).await;
                 }

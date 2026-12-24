@@ -48,6 +48,7 @@ async fn main() {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("accept error: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 continue;
             }
         };

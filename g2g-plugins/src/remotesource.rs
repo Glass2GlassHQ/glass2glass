@@ -18,10 +18,12 @@
 //! transport-specific `listen` / `accept` / `recv` plus the element's identity.
 //! `RemoteSrc` / `RemoteWsSrc` / `RemoteWtSrc` are type aliases over it.
 
-use core::future::Future;
-use core::pin::Pin;
+use core::future::{poll_fn, Future};
+use core::pin::{pin, Pin};
+use core::task::Poll;
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::time::Duration;
@@ -32,13 +34,14 @@ use g2g_core::log::Target;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
-    PipelinePacket, PropError, PropValue, PropertySpec, PushOutcome, Reconfigure,
+    Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, G2gError, NetworkFailure,
+    OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, PushOutcome, Reconfigure,
 };
 
 use crate::arrivalstamp::SenderTimelineShift;
 use crate::filesink::io_err;
 use crate::packetclient::TransportFuture;
+use crate::remotetls::{HANDSHAKE_TIMEOUT, LOG_CATEGORY};
 
 /// Transport-specific hooks for [`RemoteSource`]. Implemented by `TcpTransport`,
 /// `WsTransport` and `WtTransport`.
@@ -69,11 +72,15 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
     /// ephemeral one only once listening).
     fn listen_addr(listener: &Self::Listener) -> Option<SocketAddr>;
     /// Accept one client on `listener`, perform any handshake, read the leading
-    /// `CapsChanged`, and return the live connection plus the discovered caps.
+    /// `CapsChanged`, and return the live connection plus the discovered caps. A
+    /// listening transport drops a client that fails on the way there and goes on.
     fn accept<'a>(
         &'a self,
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)>;
+    fn dials(&self) -> bool {
+        false
+    }
     /// Read the next decoded packet, or `Ok(None)` on a clean close at a message
     /// boundary (the stream's natural end).
     fn recv(conn: &mut Self::Conn) -> TransportFuture<'_, Option<PipelinePacket>>;
@@ -110,6 +117,84 @@ pub trait PacketTransport: Default + Send + Sync + 'static {
     /// Handle the transport-specific half of `get_property`.
     fn get_transport_prop(&self, _name: &str) -> Option<PropValue> {
         None
+    }
+}
+
+pub(crate) const CLIENTS_OPENING_AT_ONCE: usize = 16;
+
+pub(crate) async fn first_to_open<Client, Accepting, Opening, Opened>(
+    at_once: usize,
+    accept: impl Fn() -> Accepting,
+    open: impl Fn(Client) -> Opening,
+) -> Result<Opened, G2gError>
+where
+    Accepting: Future<Output = Result<(Client, SocketAddr), G2gError>>,
+    Opening: Future<Output = Result<Opened, G2gError>>,
+{
+    enum Step<Client, Opened> {
+        Accepted(Result<(Client, SocketAddr), G2gError>),
+        Opened(usize, Result<Opened, G2gError>),
+    }
+    struct OpeningClient<Opening> {
+        peer: SocketAddr,
+        replaceable_at: tokio::time::Instant,
+        opening: Pin<Box<Opening>>,
+    }
+    let mut clients: VecDeque<OpeningClient<Opening>> = VecDeque::new();
+    loop {
+        let full = clients.len() >= at_once;
+        let room_at = clients.front().map(|oldest| oldest.replaceable_at);
+        let step = {
+            let mut accepting = pin!(async {
+                // remotesink connects when it is configured, long before its first packet, so silence alone drops no client
+                if let Some(room_at) = room_at.filter(|_| full) {
+                    tokio::time::sleep_until(room_at).await;
+                }
+                accept().await
+            });
+            poll_fn(|cx| {
+                for (index, client) in clients.iter_mut().enumerate() {
+                    if let Poll::Ready(opened) = client.opening.as_mut().poll(cx) {
+                        return Poll::Ready(Step::Opened(index, opened));
+                    }
+                }
+                accepting.as_mut().poll(cx).map(Step::Accepted)
+            })
+            .await
+        };
+        match step {
+            Step::Opened(_, Ok(opened)) => return Ok(opened),
+            // a sender of another g2g release fails the same way each time it connects
+            Step::Opened(_, Err(e @ G2gError::Network(NetworkFailure::WireVersion))) => {
+                return Err(e)
+            }
+            Step::Opened(index, Err(e)) => {
+                let failed = clients.remove(index).expect("the client just polled");
+                g2g_warn!(
+                    Target::category(LOG_CATEGORY),
+                    "dropped {}, which failed before the stream started: {e:?}",
+                    failed.peer
+                );
+            }
+            Step::Accepted(accepted) => {
+                let (client, peer) = accepted?;
+                if full {
+                    let silent = clients
+                        .pop_front()
+                        .expect("a full queue has an oldest client");
+                    g2g_warn!(
+                        Target::category(LOG_CATEGORY),
+                        "dropped {}, which sent nothing, for {peer}",
+                        silent.peer
+                    );
+                }
+                clients.push_back(OpeningClient {
+                    peer,
+                    replaceable_at: tokio::time::Instant::now() + HANDSHAKE_TIMEOUT,
+                    opening: Box::pin(open(client)),
+                });
+            }
+        }
     }
 }
 
@@ -213,19 +298,19 @@ impl<T: PacketTransport> RemoteSource<T> {
     }
 
     async fn accept_replacement(&mut self) -> Result<(T::Conn, Caps), G2gError> {
-        // a caller-mode transport dials on accept, and a restarting sender is not listening yet
-        const REPLACEMENT_RETRY_DELAY: Duration = Duration::from_secs(1);
+        const REDIAL_DELAY: Duration = Duration::from_secs(1);
         let listener = self.listener.as_mut().ok_or(G2gError::NotConfigured)?;
         loop {
             match self.transport.accept(listener).await {
-                Ok(accepted) => return Ok(accepted),
-                Err(e) => {
+                Err(e) if self.transport.dials() => {
                     g2g_warn!(
                         Target::category(T::NAME),
                         "no replacement sender yet: {e:?}"
                     );
-                    tokio::time::sleep(REPLACEMENT_RETRY_DELAY).await;
+                    tokio::time::sleep(REDIAL_DELAY).await;
                 }
+                Err(G2gError::Network(NetworkFailure::WireVersion)) => {}
+                accepted => return accepted,
             }
         }
     }

@@ -32,6 +32,7 @@ use bevy::input::ButtonState;
 use bevy::prelude::*;
 use crossbeam_channel::{Receiver, Sender};
 use futures_util::StreamExt;
+use g2g_plugins::acceptclient::accept_client;
 use serde::Deserialize;
 
 /// Serves the input WebSocket and injects received input into the app. Added
@@ -84,9 +85,7 @@ fn serve(port: u16, tx: Sender<InputMsg>) {
         };
         info!("input backchannel listening on ws://0.0.0.0:{port}");
         loop {
-            let Ok((stream, peer)) = listener.accept().await else {
-                continue;
-            };
+            let (stream, peer) = accept_client(|| listener.accept()).await;
             let tx = tx.clone();
             tokio::spawn(async move {
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {

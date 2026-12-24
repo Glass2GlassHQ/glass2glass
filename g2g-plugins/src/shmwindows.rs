@@ -36,6 +36,8 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use g2g_core::log::io_err;
 use g2g_core::G2gError;
 
+use crate::acceptclient::accept_client;
+
 // the pipe and the area open to the user running the sink and to nobody else
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Access;
@@ -235,7 +237,7 @@ impl ControlListener {
         })
     }
 
-    fn create_instance(&self, first: bool) -> Result<NamedPipeServer, G2gError> {
+    fn create_instance(&self, first: bool) -> Result<NamedPipeServer, IoError> {
         with_current_user_only(|attributes| {
             // SAFETY: `attributes` points at a valid SECURITY_ATTRIBUTES for the length of the call.
             unsafe {
@@ -247,18 +249,25 @@ impl ControlListener {
                     )
             }
         })
-        .map_err(io_err)
     }
 
     /// Dropping the future before it is ready loses no client.
     pub(crate) async fn accept(&mut self) -> Result<ServerStream, G2gError> {
         // tokio creates a pipe only inside its runtime, and `bind` runs outside one
         if self.waiting.is_none() {
-            self.waiting = Some(self.create_instance(true)?);
+            self.waiting = Some(self.create_instance(true).map_err(io_err)?);
         }
         let waiting = self.waiting.as_ref().ok_or(G2gError::NotConfigured)?;
-        waiting.connect().await.map_err(io_err)?;
-        let next = self.create_instance(false)?;
+        accept_client(async || {
+            let connected = waiting.connect().await;
+            if connected.is_err() {
+                // windows keeps an instance whose client already left until it is disconnected
+                let _ = waiting.disconnect();
+            }
+            connected
+        })
+        .await;
+        let next = accept_client(async || self.create_instance(false)).await;
         self.waiting.replace(next).ok_or(G2gError::NotConfigured)
     }
 }

@@ -35,8 +35,10 @@ use g2g_core::{Caps, G2gError, PipelinePacket, PropError, PropKind, PropValue, P
 
 use crate::packetclient::TransportFuture;
 use crate::remotecertificate::{CERTIFICATE_PROP, PRIVATE_KEY_PROP};
-use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource};
-use crate::remotetcptls::RemoteStream;
+use crate::remotesource::{
+    first_to_open, listen_tcp, PacketTransport, RemoteSource, CLIENTS_OPENING_AT_ONCE,
+};
+use crate::remotetcptls::{accept_tcp, RemoteStream};
 use crate::remotewire::leading_caps;
 use crate::remotewsio::{recv_wire, WsAcceptor, WsCredentials};
 
@@ -106,9 +108,12 @@ impl PacketTransport for WsTransport {
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
             let acceptor = self.acceptor.as_ref().ok_or(G2gError::NotConfigured)?;
-            let mut socket = acceptor.accept(listener).await?;
-            let caps = leading_caps(recv_wire(&mut socket).await?)?;
-            Ok((WsConnection(socket), caps))
+            let open = async |tcp| {
+                let mut socket = acceptor.handshake(tcp).await?;
+                let caps = leading_caps(recv_wire(&mut socket).await?)?;
+                Ok((WsConnection(socket), caps))
+            };
+            first_to_open(CLIENTS_OPENING_AT_ONCE, || accept_tcp(listener), open).await
         })
     }
 

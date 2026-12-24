@@ -392,6 +392,7 @@ fn put_error(w: &mut Writer, error: &G2gError) -> Result<(), WireError> {
         G2gError::FileNotFound => 19,
         G2gError::WindowClosed => 20,
         G2gError::DeviceNotFound => 21,
+        G2gError::Network(NetworkFailure::WireVersion) => 22,
     };
     w.u8(code);
     Ok(())
@@ -430,6 +431,7 @@ fn get_error(r: &mut Reader) -> Result<G2gError, WireError> {
         19 => G2gError::FileNotFound,
         20 => G2gError::WindowClosed,
         21 => G2gError::DeviceNotFound,
+        22 => G2gError::Network(NetworkFailure::WireVersion),
         _ => return Err(WireError::BadTag),
     })
 }

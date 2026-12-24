@@ -700,6 +700,15 @@ portability story, applied to the network axis rather than the target axis.
 `remotesrc`, `remotewssrc` and `remotewtsrc` bind `127.0.0.1` unless `address`
 is set.
 
+A listening remote element starts with the first client that finishes its
+handshake and, for a source, sends its caps (`remotesource::first_to_open`). A
+client that fails before that is dropped. A silent one is kept, since
+`remotesink` connects when it is configured and sends nothing until its first
+frame. Up to 16 clients are kept this way, one for `remotewtsrc`. Once they are
+as many, a new client replaces the oldest after that one's first 5 seconds. A
+sender of another wire version still ends a source without `keep-listening`.
+So does a failed QUIC handshake with `remotewtsrc`.
+
 `remotesrc`, `remotesink`, the WebSocket elements and `serve_ws_stage` take a
 `passphrase` of 10 to 79 characters, SRT's rule. With one set, the connection
 runs TLS 1.3 on a certificate the listening side generates when it starts. Both ends derive a key from the passphrase
@@ -707,8 +716,8 @@ with PBKDF2-HMAC-SHA256 (100,000 rounds), and each sends an HMAC-SHA256 of its
 role and 32 bytes of the session's TLS exporter. The client proves first, so a
 client without the passphrase learns nothing. The sink accepts any server
 certificate, because a man in the middle holds a different exporter on each side
-and cannot produce either proof. A peer that fails or stalls the handshake for 5
-seconds is dropped and the source accepts the next connection. The WebSocket
+and cannot produce either proof. A peer that fails the handshake is dropped and
+the source goes on with the next connection. The WebSocket
 handshake runs inside the TLS session, and a browser has no TLS exporter, so a
 browser cannot run this exchange. A recorded proof can still be attacked
 offline, so the passphrase needs to be strong.
@@ -1179,9 +1188,8 @@ upstream.
 `keep-listening` property. A client that drops without a clean `Eos` is not the
 stream's end: the source keeps its listener open and accepts a replacement
 client, which re-sends its leading caps to be forwarded downstream so it
-re-negotiates if changed. A failed connection counts as a drop, and a failed
-replacement accept is retried every second, which in caller mode is a redial
-of a sender that is restarting. The TCP and WebSocket listeners send TCP keepalive
+re-negotiates if changed. A failed connection counts as a drop. In caller mode
+the source redials every second, since a restarting sender is not listening yet. The TCP and WebSocket listeners send TCP keepalive
 probes, so the connection of a sender whose host or link went away fails after
 10 s and the sender can come back. Only an explicit `Eos` or a frame limit ends a
 keep-listening source. `RemoteWtSrc::open_data_channel_with_greeting` sends its

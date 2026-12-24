@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use futures_util::stream::{self, BoxStream, SelectAll};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -27,7 +27,6 @@ use g2g_core::wire::{decode_packet, encode_packet};
 use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 
 use crate::abortondrop::AbortOnDrop;
-use crate::acceptclient::accept_client;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE, MAX_UNREAD_MESSAGES};
 use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{accept_tls, dial_tls};
@@ -59,10 +58,9 @@ const RECEIVED_VIDEO_PACKETS: usize = 2;
 pub(crate) type TlsWebSocket<S> = WebSocketStream<tokio_rustls::TlsStream<S>>;
 
 pub(crate) async fn accept(
-    listener: &TcpListener,
+    tcp: TcpStream,
     tls: &Arc<rustls::ServerConfig>,
 ) -> Result<TlsWebSocket<TcpStream>, G2gError> {
-    let (tcp, _) = accept_client(|| listener.accept()).await;
     let stream = accept_tls(tcp, tls).await?;
     tokio_tungstenite::accept_async(stream)
         .await
@@ -505,7 +503,7 @@ async fn read_socket<S>(
                 }
             }
             CAMERA_LIST_TAG => {
-                list_arrived.send_replace(Some(with_main_camera(payload)));
+                list_arrived.send_replace(Some(Ok(with_main_camera(payload))));
             }
             MESSAGE_TAG if payload.len() <= MAX_MESSAGE_SIZE => {
                 let queued = messages

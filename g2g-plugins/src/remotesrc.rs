@@ -27,7 +27,9 @@ use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpe
 
 use crate::packetclient::TransportFuture;
 use crate::remotepassphrase::{self, Passphrase};
-use crate::remotesource::{listen_tcp, PacketTransport, RemoteSource};
+use crate::remotesource::{
+    first_to_open, listen_tcp, PacketTransport, RemoteSource, CLIENTS_OPENING_AT_ONCE,
+};
 use crate::remotetcptls::{self, PassphraseServer, RemoteStream};
 use crate::remotewire::leading_caps;
 use crate::remotewire::FramedRead;
@@ -94,13 +96,20 @@ impl PacketTransport for TcpTransport {
         listener: &'a mut Self::Listener,
     ) -> TransportFuture<'a, (Self::Conn, Caps)> {
         Box::pin(async move {
-            let stream = remotetcptls::accept(listener, self.server.as_ref()).await?;
-            let mut conn = TcpConnection {
-                stream,
-                reader: FramedRead::default(),
+            let open = async |tcp| {
+                let mut conn = TcpConnection {
+                    stream: remotetcptls::handshake(tcp, self.server.as_ref()).await?,
+                    reader: FramedRead::default(),
+                };
+                let caps = leading_caps(conn.reader.recv(&mut conn.stream).await?)?;
+                Ok((conn, caps))
             };
-            let caps = leading_caps(conn.reader.recv(&mut conn.stream).await?)?;
-            Ok((conn, caps))
+            first_to_open(
+                CLIENTS_OPENING_AT_ONCE,
+                || remotetcptls::accept_tcp(listener),
+                open,
+            )
+            .await
         })
     }
 
