@@ -309,6 +309,7 @@ dependencies = [
  "rustls-native-certs",
  "sha1",
  "sha2",
+ "socket2",
  "spin",
  "subtle",
  "tokio",
