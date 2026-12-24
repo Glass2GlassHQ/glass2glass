@@ -84,7 +84,8 @@ async fn play(server: SocketAddr) {
 }
 
 async fn stream(mut sink: RtspServerSink) {
-    for sequence in 0u64.. {
+    let mut sequence = 0u64;
+    loop {
         let timing = FrameTiming {
             pts_ns: sequence * FRAME_INTERVAL.as_nanos() as u64,
             ..FrameTiming::default()
@@ -94,6 +95,7 @@ async fn stream(mut sink: RtspServerSink) {
         AsyncElement::process(&mut sink, packet, &mut CollectSink::default())
             .await
             .unwrap();
+        sequence += 1;
         tokio::time::sleep(FRAME_INTERVAL).await;
     }
 }
