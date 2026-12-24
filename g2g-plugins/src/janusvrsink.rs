@@ -47,12 +47,9 @@ use crate::janus_signal::{
     failure, id_value, open_session, parse_frame, plugin_data, send_json, trickle_candidate,
     wait_for, Signaller, WsRead, WsWrite, KEEPALIVE_INTERVAL,
 };
-use crate::mux::FirstSegmentTimeline;
 use crate::turn::TurnSet;
-use crate::webrtc_codec::{
-    enable_tracks, frame_capture_time, sink_caps_alternatives, stamp_capture_time, Track,
-    WebRtcVideoCodec,
-};
+use crate::webrtc_codec::{enable_tracks, sink_caps_alternatives, stamp_capture_time, Track};
+use crate::webrtc_publisher::TrackPublisher;
 use crate::webrtc_receive::UDP_RECV_BYTES;
 use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
@@ -60,9 +57,7 @@ use crate::webrtc_util::{
     feed_datagram, select_host_ip, send_payload_type, send_transmit, wait_rtc_timeout,
     STUN_SERVER_PROP,
 };
-use crate::webrtcsink::{MediaUnit, DEFAULT_QUEUE_DEPTH, INITIAL_BITRATE_BPS};
-
-const LEAVE_TIMEOUT: Duration = Duration::from_secs(2);
+use crate::webrtcsink::{MediaUnit, INITIAL_BITRATE_BPS};
 
 /// Janus VideoRoom publisher. See the module docs.
 ///
@@ -83,15 +78,7 @@ pub struct JanusVrSink {
     api_secret: Option<String>,
     string_ids: bool,
     stun_server: Option<String>,
-    track: Track,
-    configured: bool,
-    tx: Option<mpsc::Sender<MediaUnit>>,
-    left: Option<oneshot::Receiver<()>>,
-    keyframe_requested: Arc<AtomicBool>,
-    bitrate_estimate: Arc<AtomicU64>,
-    last_bitrate_sent: u64,
-    frames_sent: u64,
-    timeline: FirstSegmentTimeline,
+    publisher: TrackPublisher,
     stats: WebRtcStatsHandle,
     log_name: LogName,
 }
@@ -101,7 +88,7 @@ impl core::fmt::Debug for JanusVrSink {
         f.debug_struct("JanusVrSink")
             .field("endpoint", &self.endpoint)
             .field("room_id", &self.room_id)
-            .field("frames_sent", &self.frames_sent)
+            .field("frames_sent", &self.publisher.frames_sent)
             .finish()
     }
 }
@@ -117,15 +104,7 @@ impl JanusVrSink {
             api_secret: None,
             string_ids: false,
             stun_server: None,
-            track: Track::Video(WebRtcVideoCodec::default()),
-            configured: false,
-            tx: None,
-            left: None,
-            keyframe_requested: Arc::new(AtomicBool::new(false)),
-            bitrate_estimate: Arc::new(AtomicU64::new(0)),
-            last_bitrate_sent: 0,
-            frames_sent: 0,
-            timeline: FirstSegmentTimeline::default(),
+            publisher: TrackPublisher::default(),
             stats: WebRtcStatsHandle::default(),
             log_name: LogName::new(),
         }
@@ -169,7 +148,7 @@ impl JanusVrSink {
 
     /// Access units handed to the session so far.
     pub fn frames_sent(&self) -> u64 {
-        self.frames_sent
+        self.publisher.frames_sent
     }
 
     /// Live counters of the publisher's connection, readable while it runs.
@@ -223,7 +202,7 @@ impl JanusVrSink {
             .enable_bwe(Some(Bitrate::bps(INITIAL_BITRATE_BPS)))
             .set_stats_interval(Some(STATS_INTERVAL))
             .clear_codecs();
-        let mut rtc = enable_tracks(config, [self.track]).build(Instant::now());
+        let mut rtc = enable_tracks(config, [self.publisher.track]).build(Instant::now());
         // every candidate rides in the offer, so gather before it
         add_ice_candidates(&mut rtc, &socket, self.stun_server.as_deref())
             .await
@@ -231,7 +210,7 @@ impl JanusVrSink {
         let (offer_sdp, pending, mid) = {
             let mut api = rtc.sdp_api();
             let mid = api.add_media(
-                self.track.media_kind(),
+                self.publisher.track.media_kind(),
                 Direction::SendOnly,
                 None,
                 None,
@@ -258,31 +237,28 @@ impl JanusVrSink {
         if direction != Some(Direction::SendOnly) {
             return Err(format!(
                 "janus answered our {:?} m-line as {direction:?}: the room does not take this codec",
-                self.track.codec()
+                self.publisher.track.codec()
             ));
         }
         g2g_debug!(self, "published, rtc socket {local}");
 
         let (ws_write, ws_read) = ws.split();
-        let (tx, rx) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
-        let (left_tx, left_rx) = oneshot::channel();
+        let (rx, left) = self.publisher.open_session();
         tokio::spawn(run_session(SessionArgs {
             rtc,
             socket,
             local,
             mid,
-            track: self.track,
+            track: self.publisher.track,
             signaller,
             ws_write,
             ws_read,
-            keyframe_requested: Arc::clone(&self.keyframe_requested),
-            bitrate_estimate: Arc::clone(&self.bitrate_estimate),
+            keyframe_requested: Arc::clone(&self.publisher.keyframe_requested),
+            bitrate_estimate: Arc::clone(&self.publisher.bitrate_estimate),
             stats: self.stats.clone(),
             rx,
-            left: Some(left_tx),
+            left: Some(left),
         }));
-        self.tx = Some(tx);
-        self.left = Some(left_rx);
         Ok(())
     }
 }
@@ -448,9 +424,7 @@ impl AsyncElement for JanusVrSink {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.track = Track::from_caps(absolute_caps).ok_or(G2gError::CapsMismatch)?;
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
+        self.publisher.configure(absolute_caps)
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -500,59 +474,23 @@ impl AsyncElement for JanusVrSink {
     }
 
     fn take_reconfigure(&mut self) -> Option<Reconfigure> {
-        self.keyframe_requested
-            .swap(false, Ordering::Relaxed)
-            .then_some(Reconfigure::ForceKeyframe)
+        self.publisher.take_reconfigure()
     }
 
     fn take_bitrate(&mut self) -> Option<u32> {
-        let current = self.bitrate_estimate.load(Ordering::Relaxed);
-        if current == 0 || current == self.last_bitrate_sent {
-            return None;
-        }
-        self.last_bitrate_sent = current;
-        Some(current.min(u32::MAX as u64) as u32)
+        self.publisher.take_bitrate()
     }
 
     fn process<'a>(
         &'a mut self,
-        mut packet: PipelinePacket,
+        packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
+            if self.publisher.needs_session(&packet)? {
+                self.start_session().await?;
             }
-            self.timeline.follow(&mut packet);
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let slice = frame
-                        .domain
-                        .require_system_slice(short_type_name::<Self>())?;
-                    let unit = MediaUnit {
-                        pts_ns: frame.timing.pts_ns,
-                        capture_time: frame_capture_time(&frame),
-                        data: slice.to_vec(),
-                    };
-                    if self.tx.is_none() {
-                        self.start_session().await?;
-                    }
-                    if let Some(tx) = &self.tx {
-                        // a closed channel means the session ended
-                        tx.send(unit).await.map_err(|_| G2gError::Shutdown)?;
-                    }
-                    self.frames_sent += 1;
-                }
-                // closing the unit channel makes the task flush, leave and signal
-                PipelinePacket::Eos => {
-                    self.tx = None;
-                    if let Some(left) = self.left.take() {
-                        let _ = tokio::time::timeout(LEAVE_TIMEOUT, left).await;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
+            self.publisher.send(packet, short_type_name::<Self>()).await
         })
     }
 }
@@ -579,9 +517,9 @@ mod tests {
         use crate::testutil::{looped_frames, CollectSink, LOOPED_RUNNING_TIMES_NS};
 
         let mut sink = JanusVrSink::new(DEFAULT_ENDPOINT);
-        sink.configured = true;
+        sink.publisher.configured = true;
         let (tx, mut units) = mpsc::channel(LOOPED_RUNNING_TIMES_NS.len());
-        sink.tx = Some(tx);
+        sink.publisher.units = Some(tx);
         for packet in looped_frames() {
             g2g_core::runtime::block_on(sink.process(packet, &mut CollectSink::default())).unwrap();
         }

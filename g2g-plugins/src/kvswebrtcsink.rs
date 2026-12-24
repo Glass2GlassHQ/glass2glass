@@ -38,12 +38,9 @@ use crate::kvs_signal::{
     WsRead, WsWrite, ACCESS_KEY_PROP, ANSWER_TYPE, CHANNEL_ARN_PROP, CHANNEL_NAME_PROP,
     KVS_STUN_SERVER_PROP, REGION_PROP, SECRET_KEY_PROP, SESSION_TOKEN_PROP,
 };
-use crate::mux::FirstSegmentTimeline;
 use crate::turn::{TurnSet, REFRESH_INTERVAL};
-use crate::webrtc_codec::{
-    enable_tracks, frame_capture_time, sink_caps_alternatives, stamp_capture_time, Track,
-    WebRtcVideoCodec,
-};
+use crate::webrtc_codec::{enable_tracks, sink_caps_alternatives, stamp_capture_time, Track};
+use crate::webrtc_publisher::TrackPublisher;
 use crate::webrtc_receive::UDP_RECV_BYTES;
 use crate::webrtc_stats::{WebRtcStatsHandle, STATS_INTERVAL};
 use crate::webrtc_util::{
@@ -51,9 +48,8 @@ use crate::webrtc_util::{
     send_payload_type, send_transmit, wait_rtc_timeout, IceTransportPolicy,
     ICE_TRANSPORT_POLICY_PROP,
 };
-use crate::webrtcsink::{MediaUnit, DEFAULT_QUEUE_DEPTH, INITIAL_BITRATE_BPS};
+use crate::webrtcsink::{MediaUnit, INITIAL_BITRATE_BPS};
 
-const LEAVE_TIMEOUT: Duration = Duration::from_secs(2);
 // the service closes an idle socket after 10 minutes and any socket after an hour
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const REJECTED_PORT: &str = "0";
@@ -62,15 +58,7 @@ const MID_LINE_PREFIX: &str = "a=mid:";
 
 pub struct KvsWebRtcSink {
     settings: KvsSettings,
-    track: Track,
-    configured: bool,
-    tx: Option<mpsc::Sender<MediaUnit>>,
-    left: Option<oneshot::Receiver<()>>,
-    keyframe_requested: Arc<AtomicBool>,
-    bitrate_estimate: Arc<AtomicU64>,
-    last_bitrate_sent: u64,
-    frames_sent: u64,
-    timeline: FirstSegmentTimeline,
+    publisher: TrackPublisher,
     stats: WebRtcStatsHandle,
     log_name: LogName,
 }
@@ -79,7 +67,7 @@ impl core::fmt::Debug for KvsWebRtcSink {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("KvsWebRtcSink")
             .field("settings", &self.settings)
-            .field("frames_sent", &self.frames_sent)
+            .field("frames_sent", &self.publisher.frames_sent)
             .finish()
     }
 }
@@ -94,15 +82,7 @@ impl KvsWebRtcSink {
     pub fn new() -> Self {
         Self {
             settings: KvsSettings::default(),
-            track: Track::Video(WebRtcVideoCodec::default()),
-            configured: false,
-            tx: None,
-            left: None,
-            keyframe_requested: Arc::new(AtomicBool::new(false)),
-            bitrate_estimate: Arc::new(AtomicU64::new(0)),
-            last_bitrate_sent: 0,
-            frames_sent: 0,
-            timeline: FirstSegmentTimeline::default(),
+            publisher: TrackPublisher::default(),
             stats: WebRtcStatsHandle::default(),
             log_name: LogName::new(),
         }
@@ -158,7 +138,7 @@ impl KvsWebRtcSink {
     }
 
     pub fn frames_sent(&self) -> u64 {
-        self.frames_sent
+        self.publisher.frames_sent
     }
 
     pub fn stats_handle(&self) -> WebRtcStatsHandle {
@@ -186,25 +166,22 @@ impl KvsWebRtcSink {
             "connected to {} as master, waiting for a viewer",
             channel.arn
         );
-        let (tx, rx) = mpsc::channel(DEFAULT_QUEUE_DEPTH);
-        let (left_tx, left_rx) = oneshot::channel();
+        let (rx, left) = self.publisher.open_session();
         tokio::spawn(run_master(Master {
             settings: self.settings.clone(),
             credentials,
             region,
             channel,
-            track: self.track,
+            track: self.publisher.track,
             signalling: Some(ws.split()),
             reconnect_at: None,
             rx,
-            keyframe_requested: Arc::clone(&self.keyframe_requested),
-            bitrate_estimate: Arc::clone(&self.bitrate_estimate),
+            keyframe_requested: Arc::clone(&self.publisher.keyframe_requested),
+            bitrate_estimate: Arc::clone(&self.publisher.bitrate_estimate),
             stats: self.stats.clone(),
-            left: Some(left_tx),
+            left: Some(left),
             log: MasterLog(self.log_name.clone()),
         }));
-        self.tx = Some(tx);
-        self.left = Some(left_rx);
         Ok(())
     }
 }
@@ -606,9 +583,7 @@ impl AsyncElement for KvsWebRtcSink {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.track = Track::from_caps(absolute_caps).ok_or(G2gError::CapsMismatch)?;
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
+        self.publisher.configure(absolute_caps)
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -643,58 +618,23 @@ impl AsyncElement for KvsWebRtcSink {
     }
 
     fn take_reconfigure(&mut self) -> Option<Reconfigure> {
-        self.keyframe_requested
-            .swap(false, Ordering::Relaxed)
-            .then_some(Reconfigure::ForceKeyframe)
+        self.publisher.take_reconfigure()
     }
 
     fn take_bitrate(&mut self) -> Option<u32> {
-        let current = self.bitrate_estimate.load(Ordering::Relaxed);
-        if current == 0 || current == self.last_bitrate_sent {
-            return None;
-        }
-        self.last_bitrate_sent = current;
-        Some(current.min(u32::MAX as u64) as u32)
+        self.publisher.take_bitrate()
     }
 
     fn process<'a>(
         &'a mut self,
-        mut packet: PipelinePacket,
+        packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
+            if self.publisher.needs_session(&packet)? {
+                self.start_session().await?;
             }
-            self.timeline.follow(&mut packet);
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let slice = frame
-                        .domain
-                        .require_system_slice(short_type_name::<Self>())?;
-                    let unit = MediaUnit {
-                        pts_ns: frame.timing.pts_ns,
-                        capture_time: frame_capture_time(&frame),
-                        data: slice.to_vec(),
-                    };
-                    if self.tx.is_none() {
-                        self.start_session().await?;
-                    }
-                    if let Some(tx) = &self.tx {
-                        // a closed channel means the master task died
-                        tx.send(unit).await.map_err(|_| G2gError::Shutdown)?;
-                    }
-                    self.frames_sent += 1;
-                }
-                PipelinePacket::Eos => {
-                    self.tx = None;
-                    if let Some(left) = self.left.take() {
-                        let _ = tokio::time::timeout(LEAVE_TIMEOUT, left).await;
-                    }
-                }
-                _ => {}
-            }
-            Ok(())
+            self.publisher.send(packet, short_type_name::<Self>()).await
         })
     }
 }
@@ -720,9 +660,9 @@ mod tests {
         use crate::testutil::{looped_frames, CollectSink, LOOPED_RUNNING_TIMES_NS};
 
         let mut sink = KvsWebRtcSink::new();
-        sink.configured = true;
+        sink.publisher.configured = true;
         let (tx, mut units) = mpsc::channel(LOOPED_RUNNING_TIMES_NS.len());
-        sink.tx = Some(tx);
+        sink.publisher.units = Some(tx);
         for packet in looped_frames() {
             g2g_core::runtime::block_on(sink.process(packet, &mut CollectSink::default())).unwrap();
         }
