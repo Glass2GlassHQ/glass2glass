@@ -129,6 +129,9 @@ impl MfPixelFormat {
     }
 }
 
+// the worker waits when the pipeline is this many frames behind, and Media Foundation drops the frames in between
+const QUEUED_FRAMES: usize = 4;
+
 /// Geometry probed from the device's chosen media type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct VideoConfig {
@@ -349,7 +352,7 @@ impl SourceLoop for MfVideoSrc {
 
             // Worker captures and streams frame payloads here; a ready signal
             // reports whether the device opened.
-            let (frame_tx, mut frame_rx) = mpsc::unbounded_channel::<(Vec<u8>, u64)>();
+            let (frame_tx, mut frame_rx) = mpsc::channel::<(Vec<u8>, u64)>(QUEUED_FRAMES);
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), G2gError>>(1);
             let worker = thread::Builder::new()
                 .name(alloc::string::String::from("g2g-mfvideosrc"))
@@ -363,6 +366,8 @@ impl SourceLoop for MfVideoSrc {
                     return Err(e);
                 }
                 Err(_) => {
+                    // tokio's blocking_send returns from a full queue only once the receiver is gone
+                    drop(frame_rx);
                     let _ = worker.join();
                     return Err(G2gError::Timeout);
                 }
@@ -722,7 +727,7 @@ fn capture_worker(
     selector: DeviceSelector,
     config: VideoConfig,
     limit: u64,
-    frame_tx: mpsc::UnboundedSender<(Vec<u8>, u64)>,
+    frame_tx: mpsc::Sender<(Vec<u8>, u64)>,
     ready_tx: std_mpsc::SyncSender<Result<(), G2gError>>,
 ) {
     let result = with_media_foundation(|| {
@@ -741,7 +746,7 @@ unsafe fn run_capture(
     selector: &DeviceSelector,
     config: VideoConfig,
     limit: u64,
-    frame_tx: &mpsc::UnboundedSender<(Vec<u8>, u64)>,
+    frame_tx: &mpsc::Sender<(Vec<u8>, u64)>,
     ready_tx: &std_mpsc::SyncSender<Result<(), G2gError>>,
 ) -> Result<(), G2gError> {
     // SAFETY: reader setup + read loop on the owning thread.
@@ -792,7 +797,10 @@ unsafe fn run_capture(
             if chunk.is_empty() {
                 continue;
             }
-            if frame_tx.send((chunk, mf_ticks_to_ns(timestamp))).is_err() {
+            if frame_tx
+                .blocking_send((chunk, mf_ticks_to_ns(timestamp)))
+                .is_err()
+            {
                 break; // consumer dropped
             }
             emitted += 1;

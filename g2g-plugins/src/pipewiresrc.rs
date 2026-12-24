@@ -404,7 +404,7 @@ fn build_and_run(
     }
     let stream = pw::stream::StreamBox::new(&core, "g2g-pipewiresrc", props).map_err(|_| -1)?;
 
-    let error_tx = audio_tx.clone();
+    let error_tx = audio_tx.queue.clone();
     let drift = cfg.clock.clone();
     let mut last_clock_log_ns = 0u64;
     let _listener = stream

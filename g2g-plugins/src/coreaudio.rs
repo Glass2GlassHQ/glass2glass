@@ -27,11 +27,10 @@ use core::ffi::c_void;
 use core::future::Future;
 use core::pin::Pin;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use objc2_audio_toolbox::{
     kAudioQueueProperty_CurrentDevice, AudioQueueAllocateBuffer, AudioQueueBufferRef,
@@ -63,6 +62,7 @@ use crate::audiooutput::{
     PlayoutGate,
 };
 use crate::audioworker::CommandReceiver;
+use crate::capturequeue::{IdleWatchdog, DEVICE_IDLE_LIMIT};
 use g2g_core::pcm_caps_any_rate_and_channels;
 
 use alloc::boxed::Box;
@@ -78,9 +78,6 @@ const SRC_BUFFERS: usize = 8;
 const BUF_BYTES: u32 = 16 * 1024;
 /// How long to wait on the queue's callback before declaring the device wedged.
 const IO_TIMEOUT: Duration = Duration::from_secs(1);
-/// How long the capture device may deliver nothing before the source fails.
-const CAPTURE_IDLE_LIMIT: Duration = Duration::from_secs(3);
-
 fn hw() -> G2gError {
     G2gError::Hardware(HardwareError::Other)
 }
@@ -803,45 +800,6 @@ pub struct CoreAudioSrc {
 // SAFETY: same single-thread-executor contract as `CoreAudioSink`.
 unsafe impl Send for CoreAudioSrc {}
 
-// fails the capture when the device delivers nothing for CAPTURE_IDLE_LIMIT
-#[derive(Debug)]
-struct IdleWatchdog {
-    stop: Arc<AtomicBool>,
-    thread: JoinHandle<()>,
-}
-
-impl IdleWatchdog {
-    fn spawn(sender: CaptureSender) -> Result<Self, G2gError> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = Arc::clone(&stop);
-        let thread = std::thread::Builder::new()
-            .name(String::from("g2g-coreaudiosrc-watchdog"))
-            .spawn(move || {
-                let mut seen_frames = sender.pushed_frames();
-                let mut last_progress = Instant::now();
-                while !thread_stop.load(Ordering::Acquire) {
-                    std::thread::park_timeout(IO_TIMEOUT);
-                    let pushed_frames = sender.pushed_frames();
-                    if pushed_frames != seen_frames {
-                        seen_frames = pushed_frames;
-                        last_progress = Instant::now();
-                    } else if last_progress.elapsed() >= CAPTURE_IDLE_LIMIT {
-                        sender.fail(hw());
-                        return;
-                    }
-                }
-            })
-            .map_err(|_| hw())?;
-        Ok(Self { stop, thread })
-    }
-
-    fn stop(self) {
-        self.stop.store(true, Ordering::Release);
-        self.thread.thread().unpark();
-        let _ = self.thread.join();
-    }
-}
-
 impl CoreAudioSrc {
     /// A capture source at `sample_rate` / `channels` (S16LE), emitting
     /// `target_buffers` buffers then EOS (`u64::MAX` = capture until stopped).
@@ -1034,7 +992,7 @@ impl SourceLoop for CoreAudioSrc {
             }
             let receiver = self.receiver.take().ok_or(G2gError::NotConfigured)?;
             let state = self.state.as_ref().ok_or(G2gError::NotConfigured)?;
-            let watchdog = IdleWatchdog::spawn(state.sender.as_ref().clone())?;
+            let watchdog = IdleWatchdog::spawn(state.sender.queue.clone(), DEVICE_IDLE_LIMIT)?;
             let queue = state.queue;
             let stop_device = move || {
                 watchdog.stop();

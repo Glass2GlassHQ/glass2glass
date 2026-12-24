@@ -695,7 +695,7 @@ fn read_stream(
         let frames = match read {
             Ok(frames) => frames as usize,
             Err(error) => {
-                sender.fail(error);
+                sender.queue.fail(error);
                 break;
             }
         };

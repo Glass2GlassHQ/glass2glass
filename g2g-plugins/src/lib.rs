@@ -1190,6 +1190,39 @@ mod audioworker;
     all(target_os = "android", feature = "aaudio")
 ))]
 mod audiooutput;
+// Stamping loop shared by the audio capture sources.
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(feature = "alsa-src", feature = "pulse-src", feature = "pipewire")
+    ),
+    all(target_os = "windows", feature = "wasapi-src"),
+    all(
+        target_os = "macos",
+        any(feature = "coreaudio", feature = "avfoundation")
+    ),
+    all(target_os = "android", feature = "aaudio")
+))]
+mod audiocapture;
+// Bounded queue from a capture device's thread to the pipeline.
+#[cfg(any(
+    all(test, feature = "std"),
+    all(
+        target_os = "linux",
+        any(feature = "alsa-src", feature = "pulse-src", feature = "pipewire")
+    ),
+    all(target_os = "windows", feature = "wasapi-src"),
+    all(
+        target_os = "macos",
+        any(
+            feature = "coreaudio",
+            feature = "avfoundation",
+            feature = "screencapture"
+        )
+    ),
+    all(target_os = "android", feature = "aaudio")
+))]
+mod capturequeue;
 // Frame stamps of the camera and screen sources.
 #[cfg(any(
     all(test, feature = "std"),
@@ -1200,17 +1233,6 @@ mod audiooutput;
     )
 ))]
 mod videocapturetimeline;
-// Bounded queue and stamping loop shared by the audio capture sources.
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(feature = "alsa-src", feature = "pulse-src", feature = "pipewire")
-    ),
-    all(target_os = "windows", feature = "wasapi-src"),
-    all(target_os = "macos", feature = "coreaudio"),
-    all(target_os = "android", feature = "aaudio")
-))]
-mod audiocapture;
 #[cfg(any(
     all(
         target_os = "linux",
@@ -1226,7 +1248,10 @@ mod audiocapture;
         target_os = "windows",
         any(feature = "wasapi-sink", feature = "wasapi-src")
     ),
-    all(target_os = "macos", feature = "coreaudio"),
+    all(
+        target_os = "macos",
+        any(feature = "coreaudio", feature = "avfoundation")
+    ),
     all(target_os = "android", feature = "aaudio")
 ))]
 mod skewaverage;
@@ -1937,6 +1962,12 @@ pub mod coreaudiodevice;
     )
 ))]
 pub(crate) mod cvnv12;
+// Queue and frame loop shared by the camera and screen sources.
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "avfoundation", feature = "screencapture")
+))]
+mod cvcapture;
 // AVFoundation camera + mic capture (M738).
 #[cfg(all(target_os = "macos", feature = "avfoundation"))]
 pub mod avf;

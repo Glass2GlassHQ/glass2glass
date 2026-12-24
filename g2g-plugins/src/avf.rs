@@ -13,8 +13,8 @@
 //!
 //! Both drive one `AVCaptureSession` (device -> `AVCaptureDeviceInput` ->
 //! data output) whose delegate delivers sample buffers on a private serial
-//! dispatch queue; a mutex-guarded queue hands them to the element's run loop,
-//! the same callback-boundary shape as the Core Audio elements.
+//! dispatch queue; a bounded queue hands them to the element's run loop, the same
+//! callback-boundary shape as the Core Audio elements.
 //!
 //! Camera and microphone are permission-gated (TCC) and absent on the CI
 //! runner, so the tests probe: no default device (or a denied open) surfaces
@@ -24,9 +24,6 @@
 
 use core::future::Future;
 use core::pin::Pin;
-
-use std::sync::Arc;
-use std::time::Duration;
 
 use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
@@ -43,43 +40,40 @@ use objc2_avf_audio::{
     AVNumberOfChannelsKey, AVSampleRateKey,
 };
 use objc2_core_audio_types::kAudioFormatLinearPCM;
-use objc2_core_foundation::{CFRetained, CFString};
+use objc2_core_foundation::CFString;
 use objc2_core_media::{CMBlockBuffer, CMSampleBuffer};
 use objc2_core_video::{
     kCVPixelBufferHeightKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelBufferWidthKey,
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
 
-use g2g_core::frame::Frame;
-use g2g_core::memory::SystemSlice;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
-use g2g_core::time::ticks_to_ns;
 use g2g_core::{
-    AudioFormat, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
-    HardwareError, Interlace, MemoryDomain, OutputSink, OwnedCvPixelBuffer, PipelinePacket,
-    PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat,
+    AudioFormat, Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome, Dim, G2gError,
+    HardwareError, Interlace, OutputSink, PropError, PropKind, PropValue, PropertySpec, Rate,
+    RawVideoFormat,
 };
 
-use crate::cvnv12::{
-    captured_video_from_sample, pack_nv12_locked, CapturedVideo, CvBufferOwner, Shared,
+use crate::audiocapture::{
+    capture_queue, run_capture, CaptureLoopSettings, CaptureReceiver, CaptureSender, CapturedChunk,
+};
+use crate::capturequeue::{IdleWatchdog, QueueReceiver, QueueSender, DEVICE_IDLE_LIMIT};
+use crate::cvcapture::{
+    captured_video_from_sample, run_video_capture, video_queue, CapturedVideo, VideoCaptureSettings,
 };
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
-use alloc::vec::Vec;
 
-/// How long the run loop waits for the delegate before checking liveness.
-const IO_TIMEOUT: Duration = Duration::from_secs(1);
-/// Consecutive empty waits before the source surfaces a dead device.
-const MAX_IDLE_WAITS: u32 = 3;
+const S16_BYTES: usize = size_of::<i16>();
 
 fn hw() -> G2gError {
     G2gError::Hardware(HardwareError::Other)
 }
 
 struct VideoIvars {
-    shared: Arc<Shared<CapturedVideo>>,
+    sender: QueueSender<CapturedVideo>,
 }
 
 define_class!(
@@ -102,23 +96,21 @@ define_class!(
             let Some(captured) = captured_video_from_sample(sample_buffer) else {
                 return;
             };
-            let shared = &self.ivars().shared;
-            shared.filled.lock().unwrap().push_back(captured);
-            shared.cv.notify_one();
+            self.ivars().sender.push(captured);
         }
     }
 );
 
 impl VideoDelegate {
-    fn new(shared: Arc<Shared<CapturedVideo>>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(VideoIvars { shared });
+    fn new(sender: QueueSender<CapturedVideo>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(VideoIvars { sender });
         // SAFETY: plain NSObject init.
         unsafe { msg_send![super(this), init] }
     }
 }
 
 struct AudioIvars {
-    shared: Arc<Shared<Vec<u8>>>,
+    sender: CaptureSender,
 }
 
 define_class!(
@@ -155,36 +147,35 @@ define_class!(
             }
             // SAFETY: the block guarantees `total_len` contiguous bytes.
             let bytes = unsafe { core::slice::from_raw_parts(data_ptr as *const u8, total_len) };
-            let shared = &self.ivars().shared;
-            shared.filled.lock().unwrap().push_back(bytes.to_vec());
-            shared.cv.notify_one();
+            self.ivars().sender.push(bytes.to_vec());
         }
     }
 );
 
 impl AudioDelegate {
-    fn new(shared: Arc<Shared<Vec<u8>>>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(AudioIvars { shared });
+    fn new(sender: CaptureSender) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(AudioIvars { sender });
         // SAFETY: plain NSObject init.
         unsafe { msg_send![super(this), init] }
     }
 }
 
 /// A running capture session plus everything that must stay alive with it.
-struct SessionState<D> {
+struct SessionState<D, T> {
     session: Retained<AVCaptureSession>,
+    sender: QueueSender<T>,
     _delegate: Retained<D>,
     _queue: DispatchRetained<DispatchQueue>,
 }
 
-impl<D> Drop for SessionState<D> {
+impl<D, T> Drop for SessionState<D, T> {
     fn drop(&mut self) {
         // SAFETY: live session; stopping tears the capture graph down.
         unsafe { self.session.stopRunning() };
     }
 }
 
-impl<D> core::fmt::Debug for SessionState<D> {
+impl<D, T> core::fmt::Debug for SessionState<D, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("SessionState").finish_non_exhaustive()
     }
@@ -251,9 +242,10 @@ pub struct AvfVideoSrc {
     /// Emit retained IOSurface-backed `CVPixelBuffer`s (the zero-copy
     /// domain) instead of packing NV12 to system memory.
     cv_output: bool,
-    state: Option<SessionState<VideoDelegate>>,
-    shared: Arc<Shared<CapturedVideo>>,
+    state: Option<SessionState<VideoDelegate, CapturedVideo>>,
+    receiver: Option<QueueReceiver<CapturedVideo>>,
     configured: bool,
+    clock_sync: Option<ClockSync>,
 }
 
 // SAFETY: the ObjC objects are used on the element's owning task only (the
@@ -271,8 +263,9 @@ impl AvfVideoSrc {
             target_buffers,
             cv_output: false,
             state: None,
-            shared: Arc::new(Shared::default()),
+            receiver: None,
             configured: false,
+            clock_sync: None,
         }
     }
 
@@ -339,7 +332,8 @@ impl AvfVideoSrc {
         unsafe { output.setVideoSettings(Some(&settings)) };
 
         let queue = DispatchQueue::new("g2g.avfvideosrc", None);
-        let delegate = VideoDelegate::new(self.shared.clone());
+        let (sender, receiver) = video_queue();
+        let delegate = VideoDelegate::new(sender.clone());
         // SAFETY: delegate + queue outlive the session (held in SessionState).
         unsafe {
             output.setSampleBufferDelegate_queue(
@@ -354,9 +348,11 @@ impl AvfVideoSrc {
         }
         self.state = Some(SessionState {
             session,
+            sender,
             _delegate: delegate,
             _queue: queue,
         });
+        self.receiver = Some(receiver);
         Ok(())
     }
 }
@@ -390,6 +386,10 @@ impl SourceLoop for AvfVideoSrc {
         self.open()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.clock_sync = Some(sync);
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -438,73 +438,20 @@ impl SourceLoop for AvfVideoSrc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            let mut seq = 0u64;
-            let mut idle = 0u32;
-            while seq < self.target_buffers {
-                let captured = {
-                    let mut filled = self.shared.filled.lock().unwrap();
-                    loop {
-                        if let Some(c) = filled.pop_front() {
-                            idle = 0;
-                            break Some(c);
-                        }
-                        let (guard, timeout) = self
-                            .shared
-                            .cv
-                            .wait_timeout(filled, IO_TIMEOUT)
-                            .map_err(|_| hw())?;
-                        filled = guard;
-                        if timeout.timed_out() && filled.is_empty() {
-                            idle += 1;
-                            break None;
-                        }
-                    }
-                };
-                let Some(c) = captured else {
-                    if idle >= MAX_IDLE_WAITS {
-                        // The camera delivered nothing for several deadlines:
-                        // dead capture, surface rather than hang.
-                        return Err(hw());
-                    }
-                    continue;
-                };
-
-                let arrival_ns = g2g_core::metrics::monotonic_ns();
-                let domain = if self.cv_output {
-                    let ptr = CFRetained::as_ptr(&c.buf).as_ptr() as u64;
-                    MemoryDomain::CvPixelBuffer(OwnedCvPixelBuffer::new(
-                        ptr,
-                        c.width,
-                        c.height,
-                        c.pixel_format,
-                        c.io_surface_backed,
-                        Arc::new(CvBufferOwner(c.buf)),
-                    ))
-                } else {
-                    let packed = pack_nv12_locked(&c.buf, c.width as usize, c.height as usize)
-                        .ok_or_else(hw)?;
-                    MemoryDomain::System(SystemSlice::from_boxed(packed))
-                };
-                let frame = Frame {
-                    domain,
-                    timing: FrameTiming {
-                        pts_ns: arrival_ns,
-                        dts_ns: arrival_ns,
-                        duration_ns: 0,
-                        capture_ns: arrival_ns,
-                        arrival_ns,
-                        keyframe: false,
-                        ..FrameTiming::default()
-                    },
-                    sequence: seq,
-                    meta: Default::default(),
-                };
-                seq += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
-            }
-            self.state = None; // stops the session
-            out.push(PipelinePacket::Eos).await?;
-            Ok(seq)
+            let receiver = self.receiver.take().ok_or(G2gError::NotConfigured)?;
+            let state = self.state.take().ok_or(G2gError::NotConfigured)?;
+            let watchdog = IdleWatchdog::spawn(state.sender.clone(), DEVICE_IDLE_LIMIT)?;
+            let stop_device = move || {
+                watchdog.stop();
+                drop(state);
+            };
+            let settings = VideoCaptureSettings {
+                clock_sync: self.clock_sync.clone(),
+                period_ns: g2g_core::caps::fps_period_ns(NOMINAL_FPS),
+                frame_limit: self.target_buffers,
+                cv_output: self.cv_output,
+            };
+            run_video_capture(receiver, settings, out, stop_device).await
         })
     }
 }
@@ -529,9 +476,10 @@ pub struct AvfAudioSrc {
     sample_rate: u32,
     channels: u8,
     target_buffers: u64,
-    state: Option<SessionState<AudioDelegate>>,
-    shared: Arc<Shared<Vec<u8>>>,
+    state: Option<SessionState<AudioDelegate, CapturedChunk>>,
+    receiver: Option<CaptureReceiver>,
     configured: bool,
+    clock_sync: Option<ClockSync>,
 }
 
 // SAFETY: same contract as `AvfVideoSrc`.
@@ -549,8 +497,9 @@ impl AvfAudioSrc {
             channels: channels.max(1),
             target_buffers,
             state: None,
-            shared: Arc::new(Shared::default()),
+            receiver: None,
             configured: false,
+            clock_sync: None,
         }
     }
 
@@ -602,7 +551,9 @@ impl AvfAudioSrc {
         unsafe { output.setAudioSettings(Some(&settings)) };
 
         let queue = DispatchQueue::new("g2g.avfaudiosrc", None);
-        let delegate = AudioDelegate::new(self.shared.clone());
+        let (capture_sender, receiver) = capture_queue(S16_BYTES * usize::from(self.channels))?;
+        let sender = capture_sender.queue.clone();
+        let delegate = AudioDelegate::new(capture_sender);
         // SAFETY: delegate + queue outlive the session (held in SessionState).
         unsafe {
             output.setSampleBufferDelegate_queue(
@@ -617,9 +568,11 @@ impl AvfAudioSrc {
         }
         self.state = Some(SessionState {
             session,
+            sender,
             _delegate: delegate,
             _queue: queue,
         });
+        self.receiver = Some(receiver);
         Ok(())
     }
 }
@@ -653,6 +606,10 @@ impl SourceLoop for AvfAudioSrc {
         self.open()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.clock_sync = Some(sync);
     }
 
     /// `device` mirrors the camera source's; rate and channels are caps on the
@@ -715,63 +672,20 @@ impl SourceLoop for AvfAudioSrc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            let frame_bytes = 2 * self.channels as usize;
-
-            let mut total_frames = 0u64;
-            let mut seq = 0u64;
-            let mut idle = 0u32;
-            while seq < self.target_buffers {
-                let chunk = {
-                    let mut filled = self.shared.filled.lock().unwrap();
-                    loop {
-                        if let Some(c) = filled.pop_front() {
-                            idle = 0;
-                            break Some(c);
-                        }
-                        let (guard, timeout) = self
-                            .shared
-                            .cv
-                            .wait_timeout(filled, IO_TIMEOUT)
-                            .map_err(|_| hw())?;
-                        filled = guard;
-                        if timeout.timed_out() && filled.is_empty() {
-                            idle += 1;
-                            break None;
-                        }
-                    }
-                };
-                let Some(chunk) = chunk else {
-                    if idle >= MAX_IDLE_WAITS {
-                        return Err(hw());
-                    }
-                    continue;
-                };
-                let frames = (chunk.len() / frame_bytes) as u64;
-                if frames == 0 {
-                    continue;
-                }
-                let pts_ns = ticks_to_ns(total_frames, self.sample_rate);
-                let end_ns = ticks_to_ns(total_frames + frames, self.sample_rate);
-                let frame = Frame::from_system_bytes(
-                    chunk,
-                    FrameTiming {
-                        pts_ns,
-                        dts_ns: pts_ns,
-                        duration_ns: end_ns - pts_ns,
-                        capture_ns: pts_ns,
-                        arrival_ns: g2g_core::metrics::monotonic_ns(),
-                        keyframe: false,
-                        ..FrameTiming::default()
-                    },
-                    seq,
-                );
-                total_frames += frames;
-                seq += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
-            }
-            self.state = None; // stops the session
-            out.push(PipelinePacket::Eos).await?;
-            Ok(seq)
+            let receiver = self.receiver.take().ok_or(G2gError::NotConfigured)?;
+            let state = self.state.take().ok_or(G2gError::NotConfigured)?;
+            let watchdog = IdleWatchdog::spawn(state.sender.clone(), DEVICE_IDLE_LIMIT)?;
+            let stop_device = move || {
+                watchdog.stop();
+                drop(state);
+            };
+            let settings = CaptureLoopSettings {
+                log_category: "avfaudiosrc",
+                sample_rate: self.sample_rate,
+                clock_sync: self.clock_sync.clone(),
+                buffer_limit: self.target_buffers,
+            };
+            run_capture(receiver, settings, out, stop_device).await
         })
     }
 }
