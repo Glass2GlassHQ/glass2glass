@@ -240,7 +240,7 @@ impl RtspServerSrc {
             let mut sinks = sinks;
             let mut pads = ingest_pads(&mut sinks, &formats, &activity, server.frame_period_ns());
             loop {
-                let control = accept_client(&listener).await;
+                let (control, _) = accept_client(|| listener.accept()).await;
                 activity.set(g2g_core::metrics::monotonic_ns());
                 // Anyone connecting during the handshake is refused too, so a
                 // second publisher never waits in the backlog.
@@ -289,7 +289,7 @@ impl RtspServerSrc {
 /// forever; the caller runs it as a `select!` arm alongside the live session.
 async fn refuse_extras(listener: &tokio::net::TcpListener, refused: &Cell<u64>) {
     loop {
-        let sock = accept_client(listener).await;
+        let (sock, _) = accept_client(|| listener.accept()).await;
         refused.set(refused.get().saturating_add(1));
         // Answer on a detached task: this loop is cancelled the instant the live
         // session ends, and a publisher that connected in that same instant must

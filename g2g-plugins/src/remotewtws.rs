@@ -27,6 +27,7 @@ use g2g_core::wire::{decode_packet, encode_packet};
 use g2g_core::{G2gError, NetworkFailure, PipelinePacket};
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::accept_client;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE, MAX_UNREAD_MESSAGES};
 use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{accept_tls, dial_tls};
@@ -61,7 +62,7 @@ pub(crate) async fn accept(
     listener: &TcpListener,
     tls: &Arc<rustls::ServerConfig>,
 ) -> Result<TlsWebSocket<TcpStream>, G2gError> {
-    let (tcp, _) = listener.accept().await.map_err(wt_err)?;
+    let (tcp, _) = accept_client(|| listener.accept()).await;
     let stream = accept_tls(tcp, tls).await?;
     tokio_tungstenite::accept_async(stream)
         .await

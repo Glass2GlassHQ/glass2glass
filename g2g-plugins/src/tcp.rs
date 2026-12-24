@@ -22,7 +22,7 @@
 //! anyway.
 
 use core::future::Future;
-use core::pin::Pin;
+use core::pin::{pin, Pin};
 use core::task::{Context, Poll, Waker};
 
 use alloc::boxed::Box;
@@ -44,6 +44,7 @@ use g2g_core::{
     PropertySpec,
 };
 
+use crate::acceptclient::accept_client;
 use crate::bytestream::{
     byte_frame, DeclaredSourceCaps, BYTESTREAM_FORMAT_PROPERTY, CAPS_PROPERTY,
 };
@@ -389,7 +390,7 @@ impl SourceLoop for TcpServerSrc {
                 return Ok(0);
             }
             let listener = self.listener.adopt()?;
-            let (mut stream, _peer) = listener.accept().await.map_err(io_err)?;
+            let (mut stream, _) = accept_client(|| listener.accept()).await;
             read_until_close(
                 &mut stream,
                 self.settings.blocksize,
@@ -616,13 +617,11 @@ impl TcpServerSink {
     fn take_backlog(&mut self) -> Result<(), G2gError> {
         let listener = self.listener.adopt()?;
         let mut cx = Context::from_waker(Waker::noop());
-        loop {
-            match listener.poll_accept(&mut cx) {
-                Poll::Ready(Ok((stream, _peer))) => self.clients.push(stream),
-                Poll::Ready(Err(e)) => return Err(io_err(e)),
-                Poll::Pending => return Ok(()),
-            }
+        while let Poll::Ready((stream, _)) = pin!(accept_client(|| listener.accept())).poll(&mut cx)
+        {
+            self.clients.push(stream);
         }
+        Ok(())
     }
 
     /// Write `bytes` to every client, dropping the ones the write failed on. No
@@ -681,7 +680,7 @@ impl AsyncElement for TcpServerSink {
                     self.take_backlog()?;
                     if self.clients.is_empty() && self.wait_for_connection {
                         let listener = self.listener.adopt()?;
-                        let (stream, _peer) = listener.accept().await.map_err(io_err)?;
+                        let (stream, _) = accept_client(|| listener.accept()).await;
                         self.clients.push(stream);
                     }
                     let bytes = frame

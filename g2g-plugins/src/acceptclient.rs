@@ -2,22 +2,25 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use core::future::Future;
 use core::time::Duration;
+use std::io;
 
 use g2g_core::g2g_warn;
 use g2g_core::log::Target;
-use tokio::net::{TcpListener, TcpStream};
 
 const RETRY_DELAY: Duration = Duration::from_millis(10);
 
-#[cfg(any(feature = "webrtc", feature = "http-server", feature = "observe"))]
-pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+pub const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
-pub(crate) async fn accept_client(listener: &TcpListener) -> TcpStream {
+pub async fn accept_client<Client, Accept>(accept: impl Fn() -> Accept) -> Client
+where
+    Accept: Future<Output = io::Result<Client>>,
+{
     let mut reported = false;
     loop {
-        match listener.accept().await {
-            Ok((stream, _peer)) => return stream,
+        match accept().await {
+            Ok(client) => return client,
             Err(error) if !reported => {
                 reported = true;
                 g2g_warn!(

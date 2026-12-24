@@ -24,6 +24,7 @@ use g2g_core::log::Target;
 use g2g_core::{g2g_error, g2g_warn};
 use g2g_core::{G2gError, NetworkFailure};
 
+use crate::acceptclient::accept_client;
 use crate::filesink::io_err;
 use crate::remotepassphrase::Passphrase;
 use crate::remotetls::{check_listener, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
@@ -69,7 +70,7 @@ pub(crate) fn listening_server(
 pub(crate) async fn accept_tcp(
     listener: &TcpListener,
 ) -> Result<(TcpStream, SocketAddr), G2gError> {
-    let (stream, peer) = listener.accept().await.map_err(io_err)?;
+    let (stream, peer) = accept_client(|| listener.accept()).await;
     stream.set_nodelay(true).map_err(io_err)?;
     // tcp keeps the connection of a host that lost power open for ever without probes
     let probes = TcpKeepalive::new()

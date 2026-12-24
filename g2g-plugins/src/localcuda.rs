@@ -75,6 +75,7 @@ const SRC_PROPS: &[PropertySpec] = &[
     crate::cudadeviceid::CUDA_DEVICE_ID_PROP,
 ];
 
+use crate::acceptclient::accept_client;
 use crate::arrivalstamp::SenderTimelineShift;
 use crate::localipc;
 
@@ -578,7 +579,7 @@ impl LocalCudaSrc {
         };
         listener.set_nonblocking(true).map_err(io_err)?;
         let listener = tokio::net::UnixListener::from_std(listener).map_err(io_err)?;
-        let (mut stream, _) = listener.accept().await.map_err(io_err)?;
+        let (mut stream, _) = accept_client(|| listener.accept()).await;
         // First message is the NV12 caps (dims).
         let (tag, payload) = read_msg(&mut stream)
             .await?

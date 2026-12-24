@@ -363,7 +363,7 @@ impl FileServer {
 
 async fn accept_file_requests(listener: TcpListener, publisher: FilePublisher) {
     loop {
-        let stream = accept_client(&listener).await;
+        let (stream, _) = accept_client(|| listener.accept()).await;
         tokio::spawn(answer_file_request(stream, publisher.clone()));
     }
 }
@@ -728,7 +728,7 @@ async fn accept_stream_requests(
     arrived: mpsc::UnboundedSender<TcpStream>,
 ) {
     loop {
-        let stream = accept_client(&listener).await;
+        let (stream, _) = accept_client(|| listener.accept()).await;
         tokio::spawn(answer_stream_request(stream, content_type, arrived.clone()));
     }
 }

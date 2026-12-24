@@ -52,6 +52,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::{Mutex, PoisonError};
 
 use tokio::io::unix::AsyncFd;
+use tokio::io::Interest;
 use tokio::sync::Notify;
 
 use g2g_core::frame::Frame;
@@ -69,6 +70,7 @@ use g2g_core::{
 };
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::accept_client;
 use crate::capsfilter::{dmabuf_gst_caps, normalize_gst_caps, parse_caps, read_memory_feature};
 use crate::dmabufmap::DmaBufReadMap;
 use crate::paddedrows::{dmabuf_plane_layout, padded_planes, PaddedPlane};
@@ -580,22 +582,23 @@ impl UnixFdSink {
             let stream = match self.adopt()?.get_ref().accept() {
                 Ok((stream, _peer)) => stream,
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
-                Err(error) => return Err(io_err(error)),
+                Err(error) => {
+                    g2g_core::g2g_warn!(
+                        &Target::category("unixfdsink"),
+                        "accept failed, trying again: {error}"
+                    );
+                    return Ok(());
+                }
             };
             self.attach(stream).await?;
         }
     }
 
     async fn wait_for_client(&mut self) -> Result<(), G2gError> {
-        loop {
-            let mut ready = self.adopt()?.readable().await.map_err(io_err)?;
-            let accepted = ready.try_io(|listener| listener.get_ref().accept());
-            drop(ready);
-            if let Ok(accepted) = accepted {
-                let (stream, _peer) = accepted.map_err(io_err)?;
-                return self.attach(stream).await;
-            }
-        }
+        let listener = self.adopt()?;
+        let (stream, _) =
+            accept_client(|| listener.async_io(Interest::READABLE, UnixListener::accept)).await;
+        self.attach(stream).await
     }
 
     /// Accept new clients and drop the finished ones.

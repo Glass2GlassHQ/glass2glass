@@ -1129,7 +1129,7 @@ async fn accept_connections(
     requests: mpsc::Sender<PendingRequest>,
 ) {
     loop {
-        let stream = accept_client(&listener).await;
+        let (stream, _) = accept_client(|| listener.accept()).await;
         let requests = requests.clone();
         match tls.clone() {
             Some(acceptor) => {

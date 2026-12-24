@@ -1573,13 +1573,8 @@ pub use webrtc_util::IceTransportPolicy;
     all(target_os = "linux", feature = "local-dmabuf")
 ))]
 mod abortondrop;
-#[cfg(any(
-    feature = "webrtc",
-    feature = "http-server",
-    feature = "observe",
-    feature = "rtsp-server"
-))]
-mod acceptclient;
+#[cfg(feature = "std")]
+pub mod acceptclient;
 #[cfg(all(feature = "http-server", feature = "dash"))]
 mod growingfile;
 #[cfg(any(feature = "webrtc", feature = "http-server", feature = "http-src"))]

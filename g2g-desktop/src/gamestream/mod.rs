@@ -14,6 +14,7 @@ mod tls;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, Read, Write};
@@ -23,6 +24,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use g2g_core::log::Target;
+use g2g_plugins::acceptclient::{accept_client, REQUEST_DEADLINE};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
@@ -54,7 +56,6 @@ const CODEC_MODES: u32 = 0x101;
 // moonlight skips HEVC when this is 0
 const MAX_LUMA_PIXELS_HEVC: u64 = 1_869_449_984;
 const PIN_WAIT: Duration = Duration::from_secs(5 * 60);
-const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const PIN_DIGITS: usize = 4;
 const SALT_BYTES: usize = 16;
 const SESSION_KEY_BYTES: usize = 16;
@@ -558,20 +559,28 @@ pub async fn serve(desktop: ServedDesktop, directory: &Path) -> Result<(), Games
         "g2g-desktop host: Moonlight host {} on TCP ports {HTTP_PORT} and {HTTPS_PORT}",
         host.name
     );
+    match serve_on(host, acceptor, Listeners { http, https, rtsp }).await {}
+}
+
+struct Listeners {
+    http: TcpListener,
+    https: TcpListener,
+    rtsp: TcpListener,
+}
+
+async fn serve_on(host: Rc<Host>, acceptor: TlsAcceptor, listeners: Listeners) -> Infallible {
+    let Listeners { http, https, rtsp } = listeners;
     loop {
         tokio::select! {
-            accepted = http.accept() => {
-                let (stream, _) = accepted?;
+            (stream, _) = accept_client(|| http.accept()) => {
                 let task = answer_http(Rc::clone(&host), stream);
                 spawn_local(async move { log_failure(HTTP_PORT, task.await) });
             }
-            accepted = https.accept() => {
-                let (stream, _) = accepted?;
+            (stream, _) = accept_client(|| https.accept()) => {
                 let task = answer_https(Rc::clone(&host), acceptor.clone(), stream);
                 spawn_local(async move { log_failure(HTTPS_PORT, task.await) });
             }
-            accepted = rtsp.accept() => {
-                let (stream, _) = accepted?;
+            (stream, _) = accept_client(|| rtsp.accept()) => {
                 let task = answer_rtsp(Rc::clone(&host), stream);
                 spawn_local(async move { log_failure(RTSP_PORT, task.await) });
             }
@@ -598,5 +607,55 @@ pub fn submit_pin(pin: &str) -> Result<(), GamestreamError> {
     match head.starts_with("HTTP/1.1 200") {
         true => Ok(()),
         false => Err(GamestreamError::PinRefused(message.trim().to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_let_go() {
+        let directory = std::env::temp_dir().join(format!("g2g-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let desktop = ServedDesktop {
+            capture: Box::new(|_| Err("no capture".into())),
+            encoder: StreamEncoder::Nvenc,
+            open_injector: Box::new(|_| unreachable!("no session starts")),
+            apps: None,
+        };
+        let host = Rc::new(Host::load(&directory, desktop).unwrap());
+        std::fs::remove_dir_all(&directory).unwrap();
+        let acceptor = TlsAcceptor::from(tls::server_config(&host.identity).unwrap());
+        let bind = || TcpListener::bind((Ipv4Addr::LOCALHOST, 0));
+        let listeners = Listeners {
+            http: bind().await.unwrap(),
+            https: bind().await.unwrap(),
+            rtsp: bind().await.unwrap(),
+        };
+        let addresses =
+            [&listeners.http, &listeners.https].map(|listener| listener.local_addr().unwrap());
+
+        let clients = async {
+            let mut connected = Vec::new();
+            for address in addresses {
+                connected.push(TcpStream::connect(address).await.unwrap());
+            }
+            tokio::time::timeout(REQUEST_DEADLINE * 2, async {
+                for client in &mut connected {
+                    client.read_to_end(&mut Vec::new()).await.unwrap();
+                }
+            })
+            .await
+            .expect("the host keeps a silent client");
+        };
+        let host = async {
+            tokio::select! {
+                never = serve_on(host, acceptor, listeners) => match never {},
+                () = clients => {}
+            }
+        };
+        tokio::task::LocalSet::new().run_until(host).await;
     }
 }
