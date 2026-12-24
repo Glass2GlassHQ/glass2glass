@@ -51,7 +51,7 @@ async fn assert_decodes_on(source: &str, probability: f64, intact_bytes: usize, 
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn damaged_opus_packets_are_skipped() {
     const OPUS_HEAD_LEN: usize = 19;
     let source = format!(
@@ -61,7 +61,7 @@ async fn damaged_opus_packets_are_skipped() {
     assert_decodes_on(&source, 0.02, OPUS_HEAD_LEN, "opusdec").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn damaged_vorbis_packets_are_skipped() {
     let source = format!(
         "filesrc location={} ! oggdemux stream=vorbis",
@@ -72,7 +72,7 @@ async fn damaged_vorbis_packets_are_skipped() {
     assert_decodes_on(&source, 0.1, headers_len, "vorbisdec").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn damaged_aac_frames_are_skipped() {
     let source = format!(
         "filesrc location={} ! aacparse",
@@ -82,7 +82,7 @@ async fn damaged_aac_frames_are_skipped() {
     assert_decodes_on(&source, 0.002, first_frame_len, "aacdec").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn damaged_mp3_frames_are_skipped() {
     let source = format!(
         "filesrc location={} ! mpegaudioparse",
@@ -92,7 +92,7 @@ async fn damaged_mp3_frames_are_skipped() {
     assert_decodes_on(&source, 0.002, first_frame_len, "mpegaudiodec").await;
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn damaged_jpeg_pictures_are_skipped() {
     let source =
         "videotestsrc num-buffers=20 ! video/x-raw,format=RGBA,width=160,height=120 ! mjpegenc";
@@ -143,7 +143,7 @@ async fn an_opus_packet_that_announces_no_frame_is_skipped() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn aac_main_fails_before_a_frame_decodes_and_is_skipped_after() {
     const ADTS_PROFILE_BYTE: usize = 2;
     const ADTS_PROFILE_BITS: u8 = 0xC0;
@@ -166,7 +166,7 @@ async fn aac_main_fails_before_a_frame_decodes_and_is_skipped_after() {
     assert_eq!(decoded_frames(&sink), 2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_jpeg_size_i420_cannot_hold_still_fails() {
     let line = |width: u32| {
         format!("videotestsrc num-buffers=1 ! video/x-raw,format=RGBA,width={width},height=48 ! mjpegenc")

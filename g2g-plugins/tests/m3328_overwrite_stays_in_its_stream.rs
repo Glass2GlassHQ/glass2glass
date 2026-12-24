@@ -97,7 +97,7 @@ impl Drop for Files {
 
 const RUNNERS: [Runner; 2] = [Runner::Cooperative, Runner::Threaded];
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn elements_that_pass_the_stream_on_pass_the_patch_on() {
     let files = Files::new("kept");
     for runner in RUNNERS {
@@ -122,7 +122,7 @@ async fn elements_that_pass_the_stream_on_pass_the_patch_on() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_tag_in_front_moves_the_patch() {
     let files = Files::new("moved");
     for runner in RUNNERS {
@@ -138,7 +138,7 @@ async fn a_tag_in_front_moves_the_patch() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn another_stream_is_not_patched() {
     let files = Files::new("gdp");
     for runner in RUNNERS {
@@ -152,7 +152,7 @@ async fn another_stream_is_not_patched() {
 }
 
 #[cfg(feature = "aes")]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn encrypted_bytes_are_not_patched() {
     const KEY: &str = "key=000102030405060708090a0b0c0d0e0f iv=000102030405060708090a0b0c0d0e0f per-buffer-padding=false";
     let files = Files::new("aes");
@@ -173,7 +173,7 @@ async fn encrypted_bytes_are_not_patched() {
     any(target_os = "linux", target_os = "macos", windows),
     feature = "ffmpeg"
 ))]
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn decoded_sound_is_not_patched() {
     let files = Files::new("decoded");
     for runner in RUNNERS {
@@ -183,7 +183,7 @@ async fn decoded_sound_is_not_patched() {
 }
 
 // a muxed pad's stream is not the muxer's output
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn a_muxed_file_is_not_patched_by_a_track() {
     let files = Files::new("muxed");
     for runner in RUNNERS {
