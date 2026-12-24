@@ -233,8 +233,10 @@ fn process_std(axis: usize, height: f32) -> (f32, f32) {
 }
 
 // The filter divides by the height, so a flat or non-finite box cannot start or feed a track.
-fn is_trackable(bbox: &BBox) -> bool {
-    let finite = [bbox.x, bbox.y, bbox.w, bbox.h]
+// An infinite confidence is an infinite cost, which `assign` never pairs.
+fn is_trackable(detection: &ObjectDetection) -> bool {
+    let bbox = &detection.bbox;
+    let finite = [bbox.x, bbox.y, bbox.w, bbox.h, detection.confidence]
         .iter()
         .all(|value| value.is_finite());
     finite && bbox.w > 0.0 && bbox.h > 0.0
@@ -366,7 +368,7 @@ impl Tracker {
         let mut high = Vec::new();
         let mut low = Vec::new();
         for (index, detection) in detections.iter().enumerate() {
-            if !is_trackable(&detection.bbox) {
+            if !is_trackable(detection) {
                 continue;
             }
             let confidence = f64::from(detection.confidence);
@@ -697,6 +699,16 @@ mod tests {
         for _ in 0..frames {
             tracker.assign_ids(&[]);
         }
+    }
+
+    #[test]
+    fn an_infinite_confidence_on_a_tracked_box_gets_no_id() {
+        let mut tracker = Tracker::new();
+        let ids = hold(&mut tracker, 3, CONFIDENT);
+        let steady = detection(0.4, 0.4, CONFIDENT);
+        let infinite = detection(0.4, 0.4, f32::INFINITY);
+        assert_eq!(tracker.assign_ids(&[infinite, steady]), [None, ids[2]]);
+        assert!(ids[2].is_some());
     }
 
     #[test]

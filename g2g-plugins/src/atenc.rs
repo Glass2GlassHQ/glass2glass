@@ -485,9 +485,11 @@ impl AsyncElement for AtEnc {
                     let pcm = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if !pcm.len().is_multiple_of(self.bytes_per_frame()) {
-                        return Err(G2gError::CapsMismatch);
-                    }
+                    let pcm = crate::audioconvert::whole_frames(
+                        pcm,
+                        self.bytes_per_frame(),
+                        g2g_core::log::short_type_name::<Self>(),
+                    )?;
                     if self
                         .input
                         .is_some_and(|input| input.breaks_at(&frame.timing))

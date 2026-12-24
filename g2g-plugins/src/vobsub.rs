@@ -727,6 +727,17 @@ mod tests {
     }
 
     #[test]
+    fn a_translucent_cue_keeps_its_colour_on_the_cleared_canvas() {
+        let mut cue = parse_spu(&solid_spu(0, 0, 1, 1, 90)).unwrap();
+        cue.alpha[1] = 8;
+        let mut palette = [0u32; 16];
+        palette[1] = 0x00ff_0000;
+        let mut canvas = vec![0u8; 4];
+        cue.paint(&palette, &mut canvas, 1, 1);
+        assert_eq!(canvas, [255, 0, 0, 8 * 17]);
+    }
+
+    #[test]
     fn clips_a_rectangle_overhanging_the_canvas() {
         let cue = parse_spu(&solid_spu(2, 2, 4, 4, 90)).unwrap();
         let mut palette = [0u32; 16];

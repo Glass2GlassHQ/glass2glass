@@ -48,7 +48,7 @@ use g2g_core::{
     ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
-use crate::audioconvert::{read_sample, samples_to_ns, write_sample};
+use crate::audioconvert::{drop_incomplete_frame, read_sample, samples_to_ns, write_sample};
 use crate::pcm_passthrough;
 
 /// gst `scaletempo`'s default `stride`, the length of one output stride.
@@ -480,15 +480,17 @@ impl AsyncElement for ScaleTempo {
             let (format, channel_count, sample_rate) = self.input.ok_or(G2gError::NotConfigured)?;
             let channels = channel_count as usize;
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
                     let bytes_per_frame =
                         format.bytes_per_sample().ok_or(G2gError::CapsMismatch)? * channels;
+                    drop_incomplete_frame(
+                        &mut frame,
+                        bytes_per_frame,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )?;
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if bytes_per_frame == 0 || bytes.len() % bytes_per_frame != 0 {
-                        return Err(G2gError::CapsMismatch);
-                    }
 
                     let caps = Caps::Audio {
                         format,

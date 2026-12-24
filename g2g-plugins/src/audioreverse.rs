@@ -40,7 +40,7 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
-use crate::audioconvert::{frame_bytes, ns_to_samples, pcm_formats, samples_to_ns};
+use crate::audioconvert::{frame_bytes, ns_to_samples, pcm_formats, samples_to_ns, whole_frames};
 use crate::fifobuffer::FifoBuffer;
 use crate::pcm_passthrough::{self, declared_layout};
 
@@ -260,9 +260,11 @@ impl AsyncElement for AudioReverse {
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if bytes_per_frame == 0 || bytes.len() % bytes_per_frame != 0 {
-                        return Err(G2gError::CapsMismatch);
-                    }
+                    let bytes = whole_frames(
+                        bytes,
+                        bytes_per_frame,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )?;
                     if self.adapter.is_empty() {
                         self.anchor_ns = frame.timing.pts_ns;
                         self.anchor_offset = 0;

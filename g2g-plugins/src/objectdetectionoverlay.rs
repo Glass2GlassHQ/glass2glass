@@ -14,7 +14,7 @@ use crate::analyticsoverlay::{
     caption_bar_origin, palette_color, pixel_rect, score_text, AnalyticsShapes, PaintedDetection,
 };
 use crate::drawnoverlay::{DrawnOverlay, DrawnPicture, OverlayDrawing};
-use crate::paint::{color_property, color_value, text_size, Canvas};
+use crate::paint::{color_property, color_value, premultiply, text_size, Canvas};
 
 const OUTLINE_THICKNESS: i32 = 2;
 const WHITE: [u8; 4] = [u8::MAX; 4];
@@ -88,6 +88,7 @@ impl DetectionDrawing {
             self.draw_box(&mut canvas, painted, picture);
             self.draw_captions(&mut canvas, painted, &shapes, picture);
         }
+        premultiply(&mut layer);
         let whole_picture = OverlayPlacement {
             x: 0,
             y: 0,
@@ -109,7 +110,7 @@ impl DetectionDrawing {
             (Some(corners), _) if self.filled_box => canvas.fill_polygon(corners, color),
             (Some(corners), _) => canvas.outline_polygon(corners, OUTLINE_THICKNESS, color),
             (None, Some((left, top, right, bottom))) if self.filled_box => {
-                canvas.fill_rect(left, top, right - left + 1, bottom - top + 1, color);
+                canvas.fill_between((left, top), (right, bottom), color, None);
             }
             (None, Some(rect)) => canvas.outline_rect(rect, OUTLINE_THICKNESS, color, None),
             (None, None) => {}
@@ -141,8 +142,9 @@ impl DetectionDrawing {
         if let Some(id) = painted.track_id.filter(|_| self.draw_tracking_labels) {
             let text = format!("Track: {id}");
             let (_, text_height) = text_size(&text, scale);
-            let y = bottom - OUTLINE_THICKNESS - text_height;
-            canvas.draw_text(left + OUTLINE_THICKNESS, y, scale, &text, color);
+            let x = left.saturating_add(OUTLINE_THICKNESS);
+            let y = bottom.saturating_sub(OUTLINE_THICKNESS + text_height);
+            canvas.draw_text(x, y, scale, &text, color);
         }
     }
 }

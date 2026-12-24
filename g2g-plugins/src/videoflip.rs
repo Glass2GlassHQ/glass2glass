@@ -82,6 +82,19 @@ pub struct VideoFlip {
     log_name: LogName,
 }
 
+// a 4:2:2 picture on its side is 4:4:0, which no format has
+fn flipped_formats(method: Orientation) -> Vec<RawVideoFormat> {
+    let mut formats = FORMATS.to_vec();
+    if method.swaps_dims() {
+        formats.retain(|format| {
+            format
+                .chroma_shift()
+                .is_none_or(|(across, down)| across == down)
+        });
+    }
+    formats
+}
+
 impl VideoFlip {
     pub fn new(method: Orientation) -> Self {
         Self {
@@ -101,22 +114,6 @@ impl VideoFlip {
     // read per frame since `set_property` can change the method mid-stream
     fn describes(&self) -> bool {
         self.absorbed_orientations.contains(self.method)
-    }
-
-    fn accept_input(&self, caps: &Caps) -> Result<RawStream, G2gError> {
-        let input = RawStream::accept(caps, &FORMATS)?;
-        // A 90-degree rotation transposes the frame, swapping the horizontal and
-        // vertical chroma subsampling. That is fine for symmetric subsampling
-        // (4:2:0, 4:4:4) but a transposed 4:2:2 is not a representable I422 layout,
-        // so reject an asymmetric format under a dimension-swapping method.
-        if self.method.swaps_dims() {
-            if let Some((hs, vs)) = input.format.chroma_shift() {
-                if hs != vs {
-                    return Err(G2gError::CapsMismatch);
-                }
-            }
-        }
-        Ok(input)
     }
 
     /// Output geometry for the configured method: the quarter rotations and the
@@ -319,15 +316,15 @@ impl AsyncElement for VideoFlip {
         Self: 'a;
 
     fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        videofx::intercept_formats(upstream_caps, &FORMATS)
+        videofx::intercept_formats(upstream_caps, &flipped_formats(self.method))
     }
 
     /// Native `DerivedOutput`: any supported raw input maps to the same format
     /// and colour, with width and height swapped for the 90-degree
-    /// rotations and preserved otherwise. The 4:2:2 transpose check is deferred
-    /// to configure.
+    /// rotations and preserved otherwise.
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
         let swaps = self.method.swaps_dims();
+        let formats = flipped_formats(self.method);
         CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
             Caps::RawVideo {
                 format,
@@ -335,7 +332,7 @@ impl AsyncElement for VideoFlip {
                 height,
                 pixel_aspect,
                 ..
-            } if FORMATS.contains(format) => {
+            } if formats.contains(format) => {
                 if !swaps {
                     return CapsSet::one(input.clone());
                 }
@@ -351,7 +348,7 @@ impl AsyncElement for VideoFlip {
     }
 
     fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        let input = self.accept_input(absolute_caps)?;
+        let input = RawStream::accept(absolute_caps, &flipped_formats(self.method))?;
         g2g_info!(
             self,
             "configured {:?} {}x{} {:?}",
@@ -420,7 +417,7 @@ impl AsyncElement for VideoFlip {
                     // `c` is the runner arm's forward *output* caps (it already
                     // called configure_pipeline for our input). Forward it and
                     // record last_caps to suppress the data path's duplicate
-                    // emit; do NOT accept_input, which would clobber the input
+                    // emit; do NOT reconfigure, which would clobber the input
                     // with our own (rotated) output and corrupt the next frame.
                     // A sink that absorbs the orientation answers here, and
                     // `absorb` re-announces the corrected shape in place of the
@@ -698,8 +695,8 @@ fn flip(
         // The fully-planar family (I420 / I422 / I444 at 8 / 10 / 12-bit): flip each
         // of the three planes, treating a sample as an opaque `bytes_per_sample`-wide
         // unit (a flip / rotation moves samples, never blends, so it is depth
-        // agnostic). A dimension-swapping method on an asymmetric (4:2:2) format was
-        // rejected at negotiation, so each plane transposes to a valid output plane.
+        // agnostic). `flipped_formats` has no asymmetric (4:2:2) format for a method
+        // that swaps the sides, so each plane transposes to a valid output plane.
         f => {
             let bps = f.bytes_per_sample();
             let planes = planar_planes(f, in_w, in_h);

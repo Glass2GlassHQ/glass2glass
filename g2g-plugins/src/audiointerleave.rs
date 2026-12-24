@@ -30,7 +30,7 @@ use g2g_core::{
 
 use crate::audioconvert::{
     at_most_a_second_ahead, get_pcm_shape_property, ns_to_samples, samples_to_ns,
-    set_pcm_shape_property, silence_byte, PCM_FORMAT_PROPERTY, PCM_RATE_PROPERTY,
+    set_pcm_shape_property, silence_byte, whole_frames, PCM_FORMAT_PROPERTY, PCM_RATE_PROPERTY,
 };
 use crate::interleave::ChannelPerInput;
 use crate::jointflush::{FanInEvent, JointFlush};
@@ -125,9 +125,7 @@ impl AudioInterleave {
             .domain
             .require_system_slice(short_type_name::<Self>())?;
         let bytes_per_sample = self.shape.bytes_per_sample()?;
-        if !bytes.len().is_multiple_of(bytes_per_sample) {
-            return Err(G2gError::CapsMismatch);
-        }
+        let bytes = whole_frames(bytes, bytes_per_sample, short_type_name::<Self>())?;
         let pad = &mut self.pads[input];
         let sample_rate = self.shape.sample_rate;
         let (start, played) = match frame.timing.pts() {

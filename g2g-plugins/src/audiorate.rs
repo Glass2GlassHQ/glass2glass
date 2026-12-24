@@ -32,7 +32,9 @@ use g2g_core::{
     ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
-use crate::audioconvert::{ns_to_samples, pcm_formats, samples_to_ns, silence_byte};
+use crate::audioconvert::{
+    drop_incomplete_frame, ns_to_samples, pcm_formats, samples_to_ns, silence_byte,
+};
 use crate::pcm_passthrough::{self, declared_layout};
 
 /// gst `audiorate`'s default `tolerance`, 40 ms in ns.
@@ -261,18 +263,20 @@ impl AsyncElement for AudioRate {
                 return Err(G2gError::NotConfigured);
             }
             match packet {
-                PipelinePacket::DataFrame(frame) => {
+                PipelinePacket::DataFrame(mut frame) => {
                     let (format, channels, rate) = self.input.ok_or(G2gError::NotConfigured)?;
                     let bytes_per_frame =
                         format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?
                             * channels as usize;
+                    drop_incomplete_frame(
+                        &mut frame,
+                        bytes_per_frame,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )?;
                     let len = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?
                         .len();
-                    if bytes_per_frame == 0 || len % bytes_per_frame != 0 {
-                        return Err(G2gError::CapsMismatch);
-                    }
                     let samples = (len / bytes_per_frame) as u64;
 
                     let caps = Caps::Audio {

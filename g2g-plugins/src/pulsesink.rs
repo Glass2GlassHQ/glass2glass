@@ -530,17 +530,20 @@ fn play(
                     Ok(payload) => payload,
                     Err(error) => break PlayEnd::Failed(error),
                 };
-                let played = gate.play_in_slices(
-                    rx,
+                let pcm = match crate::audioconvert::whole_frames(
                     payload.as_slice(),
-                    geometry,
-                    &mut stream,
-                    |stream, slice| {
+                    geometry.bytes_per_frame,
+                    ELEMENT_NAME,
+                ) {
+                    Ok(pcm) => pcm,
+                    Err(error) => break PlayEnd::Failed(error),
+                };
+                let played =
+                    gate.play_in_slices(rx, pcm, geometry, &mut stream, |stream, slice| {
                         stream.write(slice)?;
                         written.fetch_add(slice.len() as u64, Ordering::Relaxed);
                         discipline_clock(stream, clock, &mut clock_offset, &mut observed_read_index)
-                    },
-                );
+                    });
                 if let Err(error) = played {
                     return PlayEnd::Failed(error);
                 }

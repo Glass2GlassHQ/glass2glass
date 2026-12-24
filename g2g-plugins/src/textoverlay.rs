@@ -60,7 +60,7 @@ use g2g_core::{
 };
 
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
-use crate::paint::{color_property, color_value, Canvas};
+use crate::paint::{color_property, color_value, premultiply, stack_premultiplied, Canvas};
 // Only the coverage-blitting paths blend directly now; the bitmap path goes
 // through `Canvas::fill_rect`.
 #[cfg(any(feature = "truetype-overlay", feature = "text-shaping"))]
@@ -923,7 +923,13 @@ impl TextOverlay {
     pub fn render_onto(&mut self, rgba: &mut [u8], (width, height): (u32, u32), t_ns: u64) {
         self.width = width;
         self.height = height;
-        self.render_cues(rgba, t_ns);
+        let mut layer = alloc::vec![0; rgba.len()];
+        self.render_cues(&mut layer, t_ns);
+        premultiply(&mut layer);
+        let pixels = rgba.as_chunks_mut::<4>().0.iter_mut();
+        for (dst, src) in pixels.zip(layer.as_chunks::<4>().0) {
+            stack_premultiplied(dst, *src);
+        }
     }
 
     /// Whether any cue covers `t_ns`: a frame with none needs no render pass

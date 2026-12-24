@@ -42,7 +42,9 @@ use g2g_core::{
     PipelinePacket, PropError, PropKind, PropValue, PropertySpec, ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
-use crate::audioconvert::{frame_bytes, ns_to_samples, pcm_formats, samples_to_ns, silence_byte};
+use crate::audioconvert::{
+    frame_bytes, ns_to_samples, pcm_formats, samples_to_ns, silence_byte, whole_frames,
+};
 use crate::fifobuffer::FifoBuffer;
 use crate::pcm_passthrough;
 
@@ -549,9 +551,11 @@ impl AsyncElement for AudioBufferSplit {
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if bytes_per_frame == 0 || bytes.len() % bytes_per_frame != 0 {
-                        return Err(G2gError::CapsMismatch);
-                    }
+                    let bytes = whole_frames(
+                        bytes,
+                        bytes_per_frame,
+                        g2g_core::log::short_type_name::<Self>(),
+                    )?;
                     let input_frames = (bytes.len() / bytes_per_frame) as u64;
                     self.handle_discont(frame.timing.pts_ns, input_frames, out)
                         .await?;

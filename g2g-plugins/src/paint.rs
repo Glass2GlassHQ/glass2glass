@@ -39,19 +39,29 @@ pub(crate) fn color_value(rgba: [u8; 4]) -> PropValue {
 }
 
 /// Source-over blend of one RGBA `src` pixel onto `canvas` at byte offset `d`,
-/// modulating the source alpha by `galpha` (0..=255). Integer math; keeps an
-/// opaque canvas opaque. Callers clip `d` into the canvas first (no bounds
-/// check here, to stay branch-free on the compositor's scaling hot path); pass
-/// `galpha == 255` for an unmodulated overlay paint.
+/// modulating the source alpha by `galpha` (0..=255). Both sides and the result
+/// are straight alpha, so a canvas that starts transparent keeps the colours
+/// drawn on it. Integer math, no bounds check: callers clip `d` into the canvas.
 #[inline]
 pub(crate) fn blend_px(canvas: &mut [u8], d: usize, src: [u8; 4], galpha: u8) {
-    // Effective source alpha = src_a * galpha (0..=255).
-    let a = (src[3] as u32 * galpha as u32 + 127) / 255;
-    let inv = 255 - a;
-    for c in 0..3 {
-        canvas[d + c] = ((src[c] as u32 * a + canvas[d + c] as u32 * inv + 127) / 255) as u8;
+    let alpha = (src[3] as u32 * galpha as u32 + 127) / 255;
+    if alpha == 0 {
+        return;
     }
-    canvas[d + 3] = (a + canvas[d + 3] as u32 * inv / 255) as u8;
+    let canvas_alpha = canvas[d + 3] as u32;
+    if canvas_alpha == 255 {
+        for c in 0..3 {
+            canvas[d + c] = blend_u8(canvas[d + c], src[c], alpha as u8);
+        }
+        return;
+    }
+    let keep = canvas_alpha * (255 - alpha) / 255;
+    let out_alpha = alpha + keep;
+    for c in 0..3 {
+        let sum = src[c] as u32 * alpha + canvas[d + c] as u32 * keep;
+        canvas[d + c] = ((sum + out_alpha / 2) / out_alpha) as u8;
+    }
+    canvas[d + 3] = out_alpha as u8;
 }
 
 /// Blend one source sample over a destination sample with scalar alpha (0..=255).
@@ -68,25 +78,24 @@ pub(crate) fn source_px(canvas: &mut [u8], d: usize, src: [u8; 4], galpha: u8) {
     canvas[d + 3] = ((src[3] as u32 * galpha as u32 + 127) / 255) as u8;
 }
 
-/// Source-over onto a canvas that may itself be transparent, leaving the result
-/// un-premultiplied. [`blend_px`] weights the destination by `255 - a` alone,
-/// which only holds where the destination is opaque: against a cleared canvas it
-/// scales the source colour by its own alpha, so a half transparent subtitle
-/// pixel comes out half dark instead of faint. Identical to `blend_px` once the
-/// destination is opaque.
-pub(crate) fn over_px(canvas: &mut [u8], d: usize, src: [u8; 4]) {
-    let sa = src[3] as u32;
-    let keep = canvas[d + 3] as u32 * (255 - sa) / 255;
-    let out_a = sa + keep;
-    if out_a == 0 {
-        canvas[d..d + 4].copy_from_slice(&[0; 4]);
-        return;
+pub(crate) fn premultiply(layer: &mut [u8]) {
+    for pixel in layer.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3] as u32;
+        if alpha == 0 || alpha == 255 {
+            continue;
+        }
+        for channel in &mut pixel[..3] {
+            *channel = ((*channel as u32 * alpha + 127) / 255) as u8;
+        }
     }
-    for c in 0..3 {
-        canvas[d + c] =
-            ((src[c] as u32 * sa + canvas[d + c] as u32 * keep + out_a / 2) / out_a) as u8;
+}
+
+pub(crate) fn stack_premultiplied(dst: &mut [u8], src: [u8; 4]) {
+    let inverse = 255 - u16::from(src[3]);
+    for (dst, src) in dst.iter_mut().zip(src) {
+        let value = u16::from(src) + (u16::from(*dst) * inverse + 127) / 255;
+        *dst = value.min(255) as u8;
     }
-    canvas[d + 3] = out_a as u8;
 }
 
 /// Blend a premultiplied source onto a straight-alpha destination.
@@ -130,8 +139,8 @@ impl Canvas<'_> {
         color: [u8; 4],
         galpha: u8,
     ) {
-        let columns = x.max(0)..(x + rw).min(self.width);
-        for py in y.max(0)..(y + rh).min(self.height) {
+        let columns = x.max(0)..x.saturating_add(rw).min(self.width);
+        for py in y.max(0)..y.saturating_add(rh).min(self.height) {
             for px in columns.clone() {
                 blend_px(
                     self.pixels,
@@ -180,6 +189,9 @@ impl Canvas<'_> {
     }
 
     pub(crate) fn draw_text(&mut self, x: i32, y: i32, scale: i32, text: &str, color: [u8; 4]) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
         let mut glyph_x = x;
         for character in text.chars() {
             self.blit_glyph(glyph_x, y, scale, glyph(character), color);
@@ -191,11 +203,18 @@ impl Canvas<'_> {
     /// clipped to the canvas.
     pub(crate) fn dot(&mut self, x: i32, y: i32, half: i32, color: [u8; 4], alpha: u8) {
         let side = 2 * half + 1;
-        self.fill_rect_alpha(x - half, y - half, side, side, color, alpha);
+        self.fill_rect_alpha(
+            x.saturating_sub(half),
+            y.saturating_sub(half),
+            side,
+            side,
+            color,
+            alpha,
+        );
     }
 
     /// Blend a straight run of `half`-radius squares between two canvas points
-    /// (Bresenham, integer only for the `no_std` baseline).
+    /// (the pixels of Bresenham, integer only for the `no_std` baseline).
     pub(crate) fn segment(
         &mut self,
         from: (i32, i32),
@@ -204,26 +223,25 @@ impl Canvas<'_> {
         color: [u8; 4],
         alpha: u8,
     ) {
-        let (mut x, mut y) = from;
-        let dx = (to.0 - x).abs();
-        let dy = -(to.1 - y).abs();
-        let sx = if x < to.0 { 1 } else { -1 };
-        let sy = if y < to.1 { 1 } else { -1 };
-        let mut err = dx + dy;
-        loop {
+        let is_wide = to.0.abs_diff(from.0) >= to.1.abs_diff(from.1);
+        let across = |(x, y): (i32, i32)| if is_wide { (x, y) } else { (y, x) };
+        let ((start, side_start), (end, side_end)) = (across(from), across(to));
+        let (extent, _) = across((self.width, self.height));
+        let steps = i64::from(end.abs_diff(start));
+        let side_steps = u64::from(side_end.abs_diff(side_start));
+        let on_canvas = [-half, extent - 1 + half].map(|edge| i64::from(edge) - i64::from(start));
+        let [first, last] = match end >= start {
+            true => on_canvas,
+            false => [-on_canvas[1], -on_canvas[0]],
+        };
+        for step in first.max(0)..=last.min(steps) {
+            // u32 lengths keep the product and its rounding term inside a u64
+            let side_step = (step as u64 * side_steps + steps as u64 / 2) / (steps as u64).max(1);
+            let along = i64::from(start) + step * i64::from(end.cmp(&start) as i8);
+            let side = i64::from(side_start)
+                + side_step as i64 * i64::from(side_end.cmp(&side_start) as i8);
+            let (x, y) = across((along as i32, side as i32));
             self.dot(x, y, half, color, alpha);
-            if x == to.0 && y == to.1 {
-                return;
-            }
-            let e2 = 2 * err;
-            if e2 >= dy {
-                err += dy;
-                x += sx;
-            }
-            if e2 <= dx {
-                err += dx;
-                y += sy;
-            }
         }
     }
 
@@ -254,8 +272,8 @@ impl Canvas<'_> {
                 crossed = Some((left.min(x), right.max(x)));
             }
             if let Some((left, right)) = crossed {
-                let left = (left + 0.5) as i32;
-                self.fill_rect(left, y, (right + 0.5) as i32 - left, 1, color);
+                let last = ((right + 0.5) as i32).saturating_sub(1);
+                self.fill_between(((left + 0.5) as i32, y), (last, y), color, None);
             }
         }
     }
@@ -270,16 +288,23 @@ impl Canvas<'_> {
     ) {
         let (x0, y0, x1, y1) = rect;
         for inset in 0..thickness {
-            for y in [y0 + inset, y1 - inset] {
-                self.run((x0, y), (x1, y), color, dash);
+            for y in [y0.saturating_add(inset), y1.saturating_sub(inset)] {
+                self.fill_between((x0, y), (x1, y), color, dash);
             }
-            for x in [x0 + inset, x1 - inset] {
-                self.run((x, y0), (x, y1), color, dash);
+            for x in [x0.saturating_add(inset), x1.saturating_sub(inset)] {
+                self.fill_between((x, y0), (x, y1), color, dash);
             }
         }
     }
 
-    fn run(&mut self, from: (i32, i32), to: (i32, i32), color: [u8; 4], dash: Option<i32>) {
+    // `from` and `to` are both painted
+    pub(crate) fn fill_between(
+        &mut self,
+        from: (i32, i32),
+        to: (i32, i32),
+        color: [u8; 4],
+        dash: Option<i32>,
+    ) {
         for y in from.1.max(0)..=to.1.min(self.height - 1) {
             for x in from.0.max(0)..=to.0.min(self.width - 1) {
                 let along = if from.1 == to.1 { x } else { y };
@@ -429,6 +454,8 @@ pub(crate) fn blend_layer_into_nv12(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "analytics")]
+    use alloc::vec::Vec;
 
     #[test]
     fn a_color_property_is_argb_of_32_bits() {
@@ -456,6 +483,60 @@ mod tests {
         assert!(pixels[4..].iter().all(|&byte| byte == 0));
     }
 
+    #[cfg(feature = "analytics")]
+    fn drawn_segment(from: (i32, i32), to: (i32, i32), half: i32, side: i32) -> Vec<u8> {
+        let mut pixels = alloc::vec![0; (side * side * 4) as usize];
+        let mut canvas = Canvas {
+            pixels: &mut pixels,
+            width: side,
+            height: side,
+        };
+        canvas.segment(from, to, half, [255; 4], 90);
+        pixels
+    }
+
+    #[cfg(feature = "analytics")]
+    #[test]
+    fn a_segment_clipped_to_a_small_canvas_has_the_pixels_of_the_whole_one() {
+        const WHOLE: i32 = 60;
+        const SMALL: i32 = 9;
+        const ORIGIN: i32 = 25;
+        const ROW_BYTES: usize = (SMALL * 4) as usize;
+        let ends = [3, 11, 24, 27, 30, 34, 41, 56];
+        let points = ends.map(|x| ends.map(|y| (x, y)));
+        let points = points.as_flattened();
+        let pairs = points
+            .iter()
+            .flat_map(|from| points.iter().map(move |to| (*from, *to)));
+        for ((from_x, from_y), (to_x, to_y)) in pairs {
+            for half in [0, 2] {
+                let whole = drawn_segment((from_x, from_y), (to_x, to_y), half, WHOLE);
+                let cropped: Vec<u8> = (ORIGIN..ORIGIN + SMALL)
+                    .flat_map(|y| &whole[((y * WHOLE + ORIGIN) * 4) as usize..][..ROW_BYTES])
+                    .copied()
+                    .collect();
+                let small = drawn_segment(
+                    (from_x - ORIGIN, from_y - ORIGIN),
+                    (to_x - ORIGIN, to_y - ORIGIN),
+                    half,
+                    SMALL,
+                );
+                assert_eq!(small, cropped, "({from_x}, {from_y}) to ({to_x}, {to_y})");
+            }
+        }
+    }
+
+    #[cfg(feature = "analytics")]
+    #[test]
+    fn a_segment_between_the_ends_of_the_coordinate_range_is_drawn() {
+        const SIDE: i32 = 8;
+        let pixels = drawn_segment((i32::MIN, i32::MIN), (i32::MAX, i32::MAX), 0, SIDE);
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (index as i32 % SIDE, index as i32 / SIDE);
+            assert_eq!(pixel[3] != 0, x == y, "({x}, {y})");
+        }
+    }
+
     #[test]
     fn opaque_source_overwrites() {
         let mut buf = [10u8, 20, 30, 255];
@@ -468,6 +549,16 @@ mod tests {
         let mut buf = [10u8, 20, 30, 255];
         blend_px(&mut buf, 0, [200, 100, 50, 0], 255);
         assert_eq!(buf, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn a_colour_drawn_on_a_transparent_canvas_stays() {
+        let mut drawn = [0; 4];
+        blend_px(&mut drawn, 0, [200, 100, 40, 128], 255);
+        assert_eq!(drawn, [200, 100, 40, 128]);
+        // half of the half transparent canvas shows through
+        blend_px(&mut drawn, 0, [0, 0, 0, 255], 128);
+        assert_eq!(drawn, [66, 33, 13, 191]);
     }
 
     #[test]

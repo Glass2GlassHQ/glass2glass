@@ -237,6 +237,53 @@ fn a_scaled_translucent_overlay_matches_the_cpu_compositor() {
 }
 
 #[test]
+fn a_transparent_background_matches_the_cpu_compositor() {
+    let clear = || vec![0; background_frame().len()];
+    for vendor in VENDORS {
+        let Some(device) = device(vendor) else {
+            continue;
+        };
+        let mut hip = HipCompositor::new(WIDTH, HEIGHT, unscaled_pads()).with_background([0; 4]);
+        let out = composite(
+            &mut hip,
+            [
+                (
+                    caps(RawVideoFormat::Rgba8, WIDTH, HEIGHT),
+                    MemoryDomain::Hip(upload(&device, &clear())),
+                ),
+                (
+                    caps(RawVideoFormat::Rgba8, OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                    MemoryDomain::Hip(upload(&device, &translucent_overlay())),
+                ),
+            ],
+        );
+        let mut cpu = Compositor::new(WIDTH, HEIGHT, unscaled_pads()).with_background([0; 4]);
+        let expected = composite(
+            &mut cpu,
+            [
+                (caps(RawVideoFormat::Rgba8, WIDTH, HEIGHT), system(clear())),
+                (
+                    caps(RawVideoFormat::Rgba8, OVERLAY_WIDTH, OVERLAY_HEIGHT),
+                    system(translucent_overlay()),
+                ),
+            ],
+        );
+        assert_close(
+            &hip_bytes(&device, out),
+            expected.as_system_slice().expect("a system frame"),
+            &format!("{vendor:?}"),
+        );
+    }
+}
+
+fn unscaled_pads() -> Vec<CompositorPad> {
+    Vec::from([
+        CompositorPad::at(0, 0),
+        CompositorPad::at(8, 8).with_alpha(160).with_zorder(1),
+    ])
+}
+
+#[test]
 fn the_source_operator_and_keep_aspect_ratio_match_the_cpu_compositor() {
     let pads = || {
         Vec::from([

@@ -1262,8 +1262,7 @@ impl Compositor {
 
     /// Planar / semi-planar YUV compositing: each plane (Y, then the two chroma
     /// planes at the format's subsampling) is blended independently with the
-    /// scalar per-pad alpha, so a YUV mix needs no RGBA round-trip. Overlay
-    /// positions and sizes are aligned to even for the subsampled chroma.
+    /// scalar per-pad alpha, so a YUV mix needs no RGBA round-trip.
     fn compose_planar(&self, base0: &Picture<Box<[u8]>>) -> Box<[u8]> {
         let (w, h) = (self.canvas.out_w as usize, self.canvas.out_h as usize);
         let mut canvas =
@@ -1283,13 +1282,16 @@ impl Compositor {
             let src = &picture.payload;
             let pad = self.canvas.pads[i];
             let src_chans = channels(self.canvas.format, sw as usize, sh as usize);
-            // even-align so a subsampled plane's placement stays on a chroma
-            // sample (harmless for the full-res luma plane).
+            // the origin moves onto a chroma sample of a subsampled plane
             let rect = pad.dest_rect(sw, sh);
-            let (x0, y0) = (rect.x & !1, rect.y & !1);
+            let [_, chroma, _] = dst_chans;
+            let (x0, y0) = (
+                rect.x >> chroma.hs << chroma.hs,
+                rect.y >> chroma.vs << chroma.vs,
+            );
             let scaled = pad
                 .size
-                .map(|_| ((rect.width & !1) as usize, (rect.height & !1) as usize));
+                .map(|_| (rect.width as usize, rect.height as usize));
             // gst's compositor copies planar YUV under the source operator, ignoring pad alpha
             let alpha = match pad.operator {
                 CompositorOperator::Source => 255,
@@ -1306,8 +1308,8 @@ impl Compositor {
                         sc,
                         cx,
                         cy,
-                        dw >> dc.hs,
-                        dh >> dc.vs,
+                        dw.div_ceil(1 << dc.hs),
+                        dh.div_ceil(1 << dc.vs),
                         alpha,
                     ),
                 }
