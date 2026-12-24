@@ -3590,8 +3590,7 @@ fn register_aliases(reg: &mut Registry) {
     reg.register_alias("vah265dec", &["ffmpegvaapidec"]);
     reg.register_alias("vaapih264enc", &["vah264enc"]);
     reg.register_alias("vaapih265enc", &["vah265enc"]);
-    // VPx encoders: gst splits vp8enc / vp9enc; g2g has one vpxenc.
-    reg.register_alias("vp8enc", &["vpxenc"]);
+    // `vpxenc` writes VP9 by default
     reg.register_alias("vp9enc", &["vpxenc"]);
     // gst's libav software H.264 encoder name -> the ffmpeg encoder, software
     // first (`x264enc`, libx264), falling back to the NVENC-backed `ffmpegenc`
@@ -3752,6 +3751,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "webrtcechoprobe" => "webrtcdsp";
         "av1enc" => "av1-encode";
         "vpxenc" => "vpx";
+        "vp8enc" => "vpx";
         "svtav2enc" => "svt-av2";
         "mjpegdec" => "mjpeg";
         "mjpegenc" => "mjpeg-encode";
@@ -4134,6 +4134,10 @@ fn register_feature_gated(reg: &mut Registry) {
     #[cfg(feature = "vpx")]
     reg.register_launch(LaunchFactory::of::<VpxEnc>("vpxenc", || {
         Box::new(VpxEnc::new())
+    }));
+    #[cfg(feature = "vpx")]
+    reg.register_launch(LaunchFactory::of::<VpxEnc>("vp8enc", || {
+        Box::new(VpxEnc::new().with_codec(g2g_core::VideoCodec::Vp8))
     }));
     #[cfg(feature = "svt-av2")]
     reg.register_launch(LaunchFactory::of::<SvtAv2Enc>("svtav2enc", || {

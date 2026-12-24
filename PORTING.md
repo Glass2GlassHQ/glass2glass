@@ -230,7 +230,7 @@ Most names match GStreamer. Differences are handled two ways:
 
 - **Aliases** resolve automatically in the registry (e.g. `autovideosink`,
   `autovideosrc`/`autoaudiosrc`, `avdec_h264`/`avdec_h265` → `ffmpegdec`,
-  `vah264dec`/`vah265dec` → `ffmpegvaapidec`, `vp8enc`/`vp9enc` → `vpxenc`,
+  `vah264dec`/`vah265dec` → `ffmpegvaapidec`, `vp9enc` → `vpxenc`,
   `webmmux` → `matroskamux`, `adder`/`liveadder` → `audiomixer`, `videomixer` →
   `compositor`, `rtmp2sink` → `rtmpsink`, and the plain decoder names
   `vp8dec`/`vp9dec`/`mpeg2dec` → `ffmpegdec`,
