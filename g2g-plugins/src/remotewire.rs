@@ -42,7 +42,7 @@ pub(crate) fn map_wire(e: WireError) -> G2gError {
         WireError::UnsupportedDomain => G2gError::UnsupportedDomain,
         WireError::VersionMismatch { peer } => {
             log_version_mismatch(peer);
-            G2gError::Network(NetworkFailure::Stream)
+            G2gError::Network(NetworkFailure::WireVersion)
         }
         _ => G2gError::Network(NetworkFailure::Stream),
     }

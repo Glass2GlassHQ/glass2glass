@@ -82,6 +82,7 @@ use g2g_core::{
 };
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::accept_client;
 use crate::datachannel::{DataChannelTransportEnds, MAX_MESSAGE_SIZE};
 use crate::datagrammessage::{lock, DatagramOutbox};
 use crate::remotecertificate::{
@@ -89,6 +90,7 @@ use crate::remotecertificate::{
     receive_key_message, send_key_message,
 };
 use crate::remotepassphrase::{Passphrase, KEY_LEN, PASSPHRASE_ACCEPTED};
+use crate::remotesource::{first_to_open, CLIENTS_OPENING_AT_ONCE};
 use crate::remotewire::{
     log_version_mismatch, send_frame_bytes, send_framed, FramedRead, END_OF_STREAM_RECEIPT_TIMEOUT,
     MAX_WIRE_BODY,
@@ -1530,19 +1532,46 @@ pub(crate) enum Connected {
     WebSocket(Box<TlsWebSocket<tokio::net::TcpStream>>),
 }
 
-pub(crate) async fn accept_either(listeners: &Listeners) -> Result<Connected, G2gError> {
-    loop {
-        tokio::select! {
-            session = accept(&listeners.quic) => return session.map(|session| Connected::Quic(Box::new(session))),
-            websocket = crate::remotewtws::accept(&listeners.tcp, &listeners.tls) => match websocket {
-                Ok(websocket) => return Ok(Connected::WebSocket(Box::new(websocket))),
-                Err(_) => g2g_warn!(
-                    Target::category("remotewt"),
-                    "dropped a TCP connection that did not complete the WebSocket handshake"
-                ),
-            },
-        }
+pub(crate) async fn accept_quic(
+    endpoint: &Endpoint,
+) -> Result<(quinn::Incoming, SocketAddr), G2gError> {
+    let incoming = endpoint.accept().await.ok_or(G2gError::NotConfigured)?;
+    let peer = incoming.remote_address();
+    Ok((incoming, peer))
+}
+
+pub(crate) async fn accept_either(
+    listeners: &Listeners,
+    passphrase: Option<&Passphrase>,
+) -> Result<Connected, G2gError> {
+    let quic = first_to_open(
+        CLIENTS_OPENING_AT_ONCE,
+        || accept_quic(&listeners.quic),
+        |incoming| open_quic(incoming, passphrase),
+    );
+    let websocket = first_to_open(
+        CLIENTS_OPENING_AT_ONCE,
+        async || Ok(accept_client(|| listeners.tcp.accept()).await),
+        async |tcp| {
+            let websocket = crate::remotewtws::accept(tcp, &listeners.tls).await?;
+            let mut connected = Connected::WebSocket(Box::new(websocket));
+            receive_key(&mut connected, passphrase).await?;
+            Ok(connected)
+        },
+    );
+    tokio::select! {
+        connected = quic => connected,
+        connected = websocket => connected,
     }
+}
+
+pub(crate) async fn open_quic(
+    incoming: quinn::Incoming,
+    passphrase: Option<&Passphrase>,
+) -> Result<Connected, G2gError> {
+    let mut connected = Connected::Quic(Box::new(accept(incoming).await?));
+    receive_key(&mut connected, passphrase).await?;
+    Ok(connected)
 }
 
 async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<(), G2gError> {
@@ -1561,10 +1590,13 @@ async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<
     }
 }
 
-pub(crate) async fn receive_key(
+async fn receive_key(
     connected: &mut Connected,
-    passphrase: &Passphrase,
+    passphrase: Option<&Passphrase>,
 ) -> Result<(), G2gError> {
+    let Some(passphrase) = passphrase else {
+        return Ok(());
+    };
     match connected {
         Connected::Quic(session) => {
             let (mut tx, mut rx) = session.accept_bi().await.map_err(wt_err)?;
@@ -1643,8 +1675,7 @@ fn negotiated_alpn(connection: &Connection) -> Option<Vec<u8>> {
         .protocol
 }
 
-pub(crate) async fn accept(endpoint: &Endpoint) -> Result<Session, G2gError> {
-    let incoming = endpoint.accept().await.ok_or(G2gError::NotConfigured)?;
+async fn accept(incoming: quinn::Incoming) -> Result<Session, G2gError> {
     let connection = incoming.await.map_err(wt_err)?;
     if negotiated_alpn(&connection).as_deref() == Some(RAW_QUIC_ALPN.as_bytes()) {
         return Ok(Session::raw(connection));
@@ -1841,7 +1872,7 @@ mod tests {
             let receiver = tokio::spawn({
                 let listener = listener.clone();
                 async move {
-                    let session = accept(&listener).await.unwrap();
+                    let session = accept(listener.accept().await.unwrap()).await.unwrap();
                     let mut stream = session.accept_uni().await.unwrap();
                     let _ = stream.read_to_end(usize::MAX).await;
                 }

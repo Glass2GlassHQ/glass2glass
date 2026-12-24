@@ -83,6 +83,8 @@ pub enum NetworkFailure {
     Connect,
     // after media flows: the peer closed or reset the session, or sent something the protocol forbids
     Stream,
+    // the peer's packets have another wire version, so it runs another g2g release
+    WireVersion,
 }
 
 impl G2gError {

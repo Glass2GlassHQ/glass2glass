@@ -60,9 +60,7 @@ use g2g_core::{
 use crate::datachannel::DataChannelEnds;
 use crate::packetclient::PacketClient;
 use crate::packetclient::TransportFuture;
-use crate::remotecertificate::{
-    accept_with_passphrase, CERTIFICATE_PROP, CERT_HASHES_PROP, PRIVATE_KEY_PROP,
-};
+use crate::remotecertificate::{CERTIFICATE_PROP, CERT_HASHES_PROP, PRIVATE_KEY_PROP};
 use crate::remoteclient::{PacketSink, RemoteClient};
 use crate::remotepassphrase::{self, Passphrase};
 use crate::remotewtcamera::{camera_sink, RemoteWtCameraSink};
@@ -456,12 +454,7 @@ impl PacketClient for WtClient {
                 }
                 QuicMode::Listener => {
                     let listeners = self.listeners()?;
-                    accept_with_passphrase(
-                        passphrase.as_ref(),
-                        async || remotewtio::accept_either(listeners).await,
-                        remotewtio::receive_key,
-                    )
-                    .await?
+                    remotewtio::accept_either(listeners, passphrase.as_ref()).await?
                 }
             };
             if let Connected::Quic(session) = &connected {

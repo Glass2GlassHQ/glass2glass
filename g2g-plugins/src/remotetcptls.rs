@@ -25,7 +25,6 @@ use g2g_core::{g2g_error, g2g_warn};
 use g2g_core::{G2gError, NetworkFailure};
 
 use crate::acceptclient::accept_client;
-use crate::filesink::io_err;
 use crate::remotepassphrase::Passphrase;
 use crate::remotetls::{check_listener, HANDSHAKE_TIMEOUT, LOG_CATEGORY};
 use crate::servercertificates::{provider, AcceptedCertificates, ServerCertificates};
@@ -67,31 +66,46 @@ pub(crate) fn listening_server(
         .transpose()
 }
 
-pub(crate) async fn accept_tcp(
-    listener: &TcpListener,
-) -> Result<(TcpStream, SocketAddr), G2gError> {
-    let (stream, peer) = accept_client(|| listener.accept()).await;
-    stream.set_nodelay(true).map_err(io_err)?;
+fn configure_accepted(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
     // tcp keeps the connection of a host that lost power open for ever without probes
     let probes = TcpKeepalive::new()
         .with_time(Duration::from_secs(5))
         .with_interval(Duration::from_secs(1))
         .with_retries(5);
-    SockRef::from(&stream)
-        .set_tcp_keepalive(&probes)
-        .map_err(io_err)?;
-    Ok((stream, peer))
+    SockRef::from(stream).set_tcp_keepalive(&probes)
 }
 
-pub(crate) async fn accept(
+pub(crate) async fn accept_tcp(
     listener: &TcpListener,
+) -> Result<(TcpStream, SocketAddr), G2gError> {
+    loop {
+        let (stream, peer) = accept_client(|| listener.accept()).await;
+        // macos refuses the options of a connection the client already closed
+        match configure_accepted(&stream) {
+            Ok(()) => return Ok((stream, peer)),
+            Err(error) => g2g_warn!(Target::category(LOG_CATEGORY), "dropped {peer}: {error}"),
+        }
+    }
+}
+
+pub(crate) async fn handshake(
+    stream: TcpStream,
     server: Option<&PassphraseServer>,
 ) -> Result<RemoteStream, G2gError> {
-    if let Some(server) = server {
-        return server.accept(listener).await;
+    let Some(server) = server else {
+        return Ok(RemoteStream::Plain(stream));
+    };
+    match server.handshake(stream).await {
+        Ok(tls) => Ok(RemoteStream::Tls(Box::new(tls))),
+        Err(error) => {
+            g2g_warn!(
+                Target::category(LOG_CATEGORY),
+                "the passphrase handshake failed: {error}"
+            );
+            Err(G2gError::Network(NetworkFailure::Connect))
+        }
     }
-    let (stream, _peer) = accept_tcp(listener).await?;
-    Ok(RemoteStream::Plain(stream))
 }
 
 fn tls_err(error: rustls::Error) -> G2gError {
@@ -146,23 +160,6 @@ impl PassphraseServer {
             .await?;
         tls.flush().await?;
         Ok(TlsStream::Server(tls))
-    }
-
-    async fn accept(&self, listener: &TcpListener) -> Result<RemoteStream, G2gError> {
-        loop {
-            let (stream, peer) = accept_tcp(listener).await?;
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.handshake(stream)).await {
-                Ok(Ok(tls)) => return Ok(RemoteStream::Tls(Box::new(tls))),
-                Ok(Err(error)) => g2g_warn!(
-                    Target::category(LOG_CATEGORY),
-                    "dropped {peer}, which failed the passphrase handshake: {error}"
-                ),
-                Err(_) => g2g_warn!(
-                    Target::category(LOG_CATEGORY),
-                    "dropped {peer}, which did not finish the passphrase handshake"
-                ),
-            }
-        }
     }
 }
 

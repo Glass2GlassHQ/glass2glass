@@ -180,6 +180,10 @@ pub(crate) fn check_key(passphrase: &Passphrase, sent: &[u8]) -> Result<(), G2gE
     )) {
         return Ok(());
     }
+    g2g_warn!(
+        Target::category(LOG_CATEGORY),
+        "a peer sent the wrong passphrase"
+    );
     Err(passphrase_refused())
 }
 
@@ -237,32 +241,6 @@ pub(crate) async fn prove_passphrase(
                 "the listener did not answer the passphrase"
             );
             Err(passphrase_refused())
-        }
-    }
-}
-
-pub(crate) async fn accept_with_passphrase<Connection>(
-    passphrase: Option<&Passphrase>,
-    mut accept: impl AsyncFnMut() -> Result<Connection, G2gError>,
-    mut receive_key: impl AsyncFnMut(&mut Connection, &Passphrase) -> Result<(), G2gError>,
-) -> Result<Connection, G2gError> {
-    loop {
-        let mut connection = accept().await?;
-        let Some(passphrase) = passphrase else {
-            return Ok(connection);
-        };
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, receive_key(&mut connection, passphrase))
-            .await
-        {
-            Ok(Ok(())) => return Ok(connection),
-            Ok(Err(_)) => g2g_warn!(
-                Target::category(LOG_CATEGORY),
-                "dropped a peer that sent the wrong passphrase"
-            ),
-            Err(_) => g2g_warn!(
-                Target::category(LOG_CATEGORY),
-                "dropped a peer that sent no passphrase"
-            ),
         }
     }
 }

@@ -47,15 +47,15 @@ use web_transport_quinn::quinn::Endpoint;
 
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
-use g2g_core::{Caps, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
+use g2g_core::{Caps, G2gError, PipelinePacket, PropError, PropKind, PropValue, PropertySpec};
 
 use crate::datachannel::DataChannelEnds;
 use crate::packetclient::TransportFuture;
 use crate::remotecertificate::{
-    accept_with_passphrase, load_certificate, CERTIFICATE_PROP, CERT_HASHES_PROP, PRIVATE_KEY_PROP,
+    load_certificate, CERTIFICATE_PROP, CERT_HASHES_PROP, PRIVATE_KEY_PROP,
 };
 use crate::remotepassphrase::{self, Passphrase};
-use crate::remotesource::{PacketTransport, RemoteSource};
+use crate::remotesource::{first_to_open, PacketTransport, RemoteSource};
 use crate::remotewire::leading_caps;
 use crate::remotewtcamera::{camera_source, RemoteWtCameraSrc};
 use crate::remotewtcommand::OperatorCommandSender;
@@ -227,6 +227,33 @@ pub(crate) fn missing_frame_settings(timeout: Duration) -> VideoSettings {
     }
 }
 
+impl WtTransport {
+    async fn main_camera(
+        &self,
+        connected: Connected,
+        listener: &WtListener,
+    ) -> Result<(WtStream, Caps), G2gError> {
+        // a client that failed or was replaced here leaves its link behind
+        self.connection.lock().abandon_link();
+        // a command from before this connection can be seconds old
+        if let Some(commands) = &listener.channels.command_outbox {
+            commands.discard_unsent();
+        }
+        let link = WtLink::new(
+            connected,
+            ConnectionEnd::VideoReceiver,
+            &listener.cameras,
+            listener.channels.clone(),
+        )
+        .await;
+        self.connection.lock().set_link(link.clone());
+        let settings = missing_frame_settings(Duration::from_millis(listener.frame_timeout_ms));
+        let mut conn = link.accept_camera(MAIN_CAMERA, settings).await?;
+        let caps = leading_caps(conn.recv().await?)?;
+        Ok((conn, caps))
+    }
+}
+
 impl PacketTransport for WtTransport {
     type Conn = WtStream;
     type Listener = WtListener;
@@ -325,18 +352,14 @@ impl PacketTransport for WtTransport {
         Box::pin(async move {
             self.connection.lock().abandon_link();
             let passphrase = self.passphrase.as_ref();
-            let connected = match &listener.kind {
+            match &listener.kind {
                 ListenerKind::Bound(endpoint) => {
-                    accept_with_passphrase(
-                        passphrase,
-                        async || {
-                            Ok(Connected::Quic(Box::new(
-                                remotewtio::accept(endpoint).await?,
-                            )))
-                        },
-                        remotewtio::receive_key,
-                    )
-                    .await?
+                    let open = async |incoming| {
+                        let connected = remotewtio::open_quic(incoming, passphrase).await?;
+                        self.main_camera(connected, listener).await
+                    };
+                    // the cameras and channels of this source are on one connection at a time
+                    first_to_open(1, || remotewtio::accept_quic(endpoint), open).await
                 }
                 ListenerKind::Caller {
                     location,
@@ -352,26 +375,14 @@ impl PacketTransport for WtTransport {
                     )
                     .await?;
                     remotewtio::prove_passphrase(&mut connected, passphrase).await?;
-                    connected
+                    self.main_camera(connected, listener).await
                 }
-            };
-            // a command from before this connection can be seconds old
-            if let Some(commands) = &listener.channels.command_outbox {
-                commands.discard_unsent();
             }
-            let link = WtLink::new(
-                connected,
-                ConnectionEnd::VideoReceiver,
-                &listener.cameras,
-                listener.channels.clone(),
-            )
-            .await;
-            self.connection.lock().set_link(link.clone());
-            let settings = missing_frame_settings(Duration::from_millis(listener.frame_timeout_ms));
-            let mut conn = link.accept_camera(MAIN_CAMERA, settings).await?;
-            let caps = leading_caps(conn.recv().await?)?;
-            Ok((conn, caps))
         })
+    }
+
+    fn dials(&self) -> bool {
+        self.mode == QuicMode::Caller
     }
 
     fn recv(conn: &mut Self::Conn) -> TransportFuture<'_, Option<PipelinePacket>> {
