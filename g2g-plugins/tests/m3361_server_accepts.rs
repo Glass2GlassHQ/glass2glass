@@ -30,6 +30,7 @@ use std::net::{Shutdown, SocketAddr};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::pin::pin;
+use std::sync::{Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -51,7 +52,8 @@ use g2g_plugins::unixfd::UnixFdSink;
 use g2g_plugins::whipserversrc::WhipServerSrc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, Mutex};
+use tokio::runtime::Builder;
+use tokio::sync::broadcast;
 
 const HTTP_REQUEST: &str = "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n";
 const HTTP_ANSWER: &str = "HTTP/1.1 ";
@@ -63,8 +65,13 @@ const ANSWER_LIMIT: Duration = Duration::from_secs(5);
 // longer than any server gives a request, under the virtual clock
 const SILENCE_LIMIT: Duration = Duration::from_secs(120);
 
-// the descriptor limit is one per process
-static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+// the descriptor limit is one per process, and a runtime needs descriptors before its test starts
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn run_alone(runtime: &mut Builder, test: impl Future<Output = ()>) {
+    let _guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    runtime.enable_all().build().unwrap().block_on(test);
+}
 
 struct Discard;
 
@@ -180,45 +187,49 @@ async fn dashboard_server(address: SocketAddr) -> String {
     format!("{:?}", served.await)
 }
 
-#[tokio::test]
-async fn httpserversink_accepts_again_after_a_failed_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let (_sink, address) = httpserversink().await;
-    answers_after_running_out_of_descriptors(
-        std::future::pending(),
-        address,
-        HTTP_REQUEST,
-        HTTP_ANSWER,
-    )
-    .await;
+#[test]
+fn httpserversink_accepts_again_after_a_failed_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let (_sink, address) = httpserversink().await;
+        answers_after_running_out_of_descriptors(
+            std::future::pending(),
+            address,
+            HTTP_REQUEST,
+            HTTP_ANSWER,
+        )
+        .await;
+    });
 }
 
-#[tokio::test]
-async fn whipserversrc_accepts_again_after_a_failed_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let address = free_address();
-    let server = whipserversrc(address);
-    answers_after_running_out_of_descriptors(server, address, HTTP_REQUEST, HTTP_ANSWER).await;
+#[test]
+fn whipserversrc_accepts_again_after_a_failed_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let address = free_address();
+        let server = whipserversrc(address);
+        answers_after_running_out_of_descriptors(server, address, HTTP_REQUEST, HTTP_ANSWER).await;
+    });
 }
 
-#[tokio::test]
-async fn dashboard_accepts_again_after_a_failed_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let address = free_address();
-    let server = dashboard_server(address);
-    answers_after_running_out_of_descriptors(server, address, HTTP_REQUEST, HTTP_ANSWER).await;
+#[test]
+fn dashboard_accepts_again_after_a_failed_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let address = free_address();
+        let server = dashboard_server(address);
+        answers_after_running_out_of_descriptors(server, address, HTTP_REQUEST, HTTP_ANSWER).await;
+    });
 }
 
-#[tokio::test]
-async fn rtspserversrc_accepts_again_after_a_failed_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let address = free_address();
-    let mut source = RtspServerSrc::new(address);
-    let caps = SourceLoop::intercept_caps(&mut source).await.unwrap();
-    SourceLoop::configure_pipeline(&mut source, &caps).unwrap();
-    let mut out = CollectSink::default();
-    let server = async { format!("{:?}", SourceLoop::run(&mut source, &mut out).await) };
-    answers_after_running_out_of_descriptors(server, address, RTSP_REQUEST, RTSP_ANSWER).await;
+#[test]
+fn rtspserversrc_accepts_again_after_a_failed_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let address = free_address();
+        let mut source = RtspServerSrc::new(address);
+        let caps = SourceLoop::intercept_caps(&mut source).await.unwrap();
+        SourceLoop::configure_pipeline(&mut source, &caps).unwrap();
+        let mut out = CollectSink::default();
+        let server = async { format!("{:?}", SourceLoop::run(&mut source, &mut out).await) };
+        answers_after_running_out_of_descriptors(server, address, RTSP_REQUEST, RTSP_ANSWER).await;
+    });
 }
 
 // the only free descriptor goes to the client, so the server that waits for it cannot accept it
@@ -279,157 +290,170 @@ const MPEG_TS: Caps = Caps::ByteStream {
     encoding: ByteStreamEncoding::MpegTs,
 };
 
-#[tokio::test]
-async fn tcpserversrc_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let mut source = TcpServerSrc::new("127.0.0.1", 0);
-    let address = SocketAddr::from(([127, 0, 0, 1], source.bind().unwrap()));
-    source.configure_pipeline(&MPEG_TS).unwrap();
-    let mut out = CollectSink::default();
-    let server = async { format!("{:?}", source.run(&mut out).await) };
-    let ended = waits_until_it_can_accept(server, tcp_client(address, b"bytes")).await;
-    assert_eq!(ended, "Ok(1)");
+#[test]
+fn tcpserversrc_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let mut source = TcpServerSrc::new("127.0.0.1", 0);
+        let address = SocketAddr::from(([127, 0, 0, 1], source.bind().unwrap()));
+        source.configure_pipeline(&MPEG_TS).unwrap();
+        let mut out = CollectSink::default();
+        let server = async { format!("{:?}", source.run(&mut out).await) };
+        let ended = waits_until_it_can_accept(server, tcp_client(address, b"bytes")).await;
+        assert_eq!(ended, "Ok(1)");
+    });
 }
 
-#[tokio::test]
-async fn tcpserversink_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let mut sink = TcpServerSink::new("127.0.0.1", 0);
-    let address = SocketAddr::from(([127, 0, 0, 1], sink.bind().unwrap()));
-    sink.configure_pipeline(&MPEG_TS).unwrap();
-    let mut out = CollectSink::default();
-    let server = async { format!("{:?}", sink.process(data(vec![0; 188]), &mut out).await) };
-    let ended = waits_until_it_can_accept(server, tcp_client(address, b"")).await;
-    assert_eq!(ended, "Ok(())");
+#[test]
+fn tcpserversink_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let mut sink = TcpServerSink::new("127.0.0.1", 0);
+        let address = SocketAddr::from(([127, 0, 0, 1], sink.bind().unwrap()));
+        sink.configure_pipeline(&MPEG_TS).unwrap();
+        let mut out = CollectSink::default();
+        let server = async { format!("{:?}", sink.process(data(vec![0; 188]), &mut out).await) };
+        let ended = waits_until_it_can_accept(server, tcp_client(address, b"")).await;
+        assert_eq!(ended, "Ok(())");
+    });
 }
 
-#[tokio::test]
-async fn tcpserversink_streams_on_while_it_cannot_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let mut sink = TcpServerSink::new("127.0.0.1", 0);
-    let address = SocketAddr::from(([127, 0, 0, 1], sink.bind().unwrap()));
-    sink.configure_pipeline(&MPEG_TS).unwrap();
-    let mut out = CollectSink::default();
-    let _first = std::net::TcpStream::connect(address).unwrap();
-    sink.process(data(vec![0; 188]), &mut out).await.unwrap();
+#[test]
+fn tcpserversink_streams_on_while_it_cannot_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let mut sink = TcpServerSink::new("127.0.0.1", 0);
+        let address = SocketAddr::from(([127, 0, 0, 1], sink.bind().unwrap()));
+        sink.configure_pipeline(&MPEG_TS).unwrap();
+        let mut out = CollectSink::default();
+        let _first = std::net::TcpStream::connect(address).unwrap();
+        sink.process(data(vec![0; 188]), &mut out).await.unwrap();
 
-    let limit = DescriptorLimit::above_open(FREE_DESCRIPTORS);
-    let mut taken: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
-    taken.pop().expect("a descriptor");
-    let _second = std::net::TcpStream::connect(address).unwrap();
-    tokio::time::sleep(SERVER_TURN).await;
-    sink.process(data(vec![0; 188]), &mut out).await.unwrap();
-    assert_eq!(sink.client_count(), 1);
-    drop(taken);
-    drop(limit);
-    sink.process(data(vec![0; 188]), &mut out).await.unwrap();
-    assert_eq!(sink.client_count(), 2);
+        let limit = DescriptorLimit::above_open(FREE_DESCRIPTORS);
+        let mut taken: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        taken.pop().expect("a descriptor");
+        let _second = std::net::TcpStream::connect(address).unwrap();
+        tokio::time::sleep(SERVER_TURN).await;
+        sink.process(data(vec![0; 188]), &mut out).await.unwrap();
+        assert_eq!(sink.client_count(), 1);
+        drop(taken);
+        drop(limit);
+        sink.process(data(vec![0; 188]), &mut out).await.unwrap();
+        assert_eq!(sink.client_count(), 2);
+    });
 }
 
-#[tokio::test]
-async fn rtmpsrc_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let mut source = RtmpSrc::from_listener(listener).unwrap();
-    let caps = source.intercept_caps().await.unwrap();
-    source.configure_pipeline(&caps).unwrap();
-    let mut out = CollectSink::default();
-    let server = async { format!("{:?}", source.run(&mut out).await) };
-    let ended = waits_until_it_can_accept(server, tcp_client(address, b"")).await;
-    assert_eq!(ended, "Ok(0)");
+#[test]
+fn rtmpsrc_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut source = RtmpSrc::from_listener(listener).unwrap();
+        let caps = source.intercept_caps().await.unwrap();
+        source.configure_pipeline(&caps).unwrap();
+        let mut out = CollectSink::default();
+        let server = async { format!("{:?}", source.run(&mut out).await) };
+        let ended = waits_until_it_can_accept(server, tcp_client(address, b"")).await;
+        assert_eq!(ended, "Ok(0)");
+    });
 }
 
-#[tokio::test]
-async fn remotesrc_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let source = RemoteSrc::from_listener(listener).unwrap();
-    waits_until_it_can_accept(discover(source), tcp_client(address, b"")).await;
+#[test]
+fn remotesrc_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let source = RemoteSrc::from_listener(listener).unwrap();
+        waits_until_it_can_accept(discover(source), tcp_client(address, b"")).await;
+    });
 }
 
-#[tokio::test]
-async fn remotewssrc_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let source = RemoteWsSrc::from_listener(listener).unwrap();
-    waits_until_it_can_accept(discover(source), tcp_client(address, b"")).await;
+#[test]
+fn remotewssrc_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let source = RemoteWsSrc::from_listener(listener).unwrap();
+        waits_until_it_can_accept(discover(source), tcp_client(address, b"")).await;
+    });
 }
 
 #[cfg(feature = "local-dmabuf")]
-#[tokio::test]
-async fn dmabufsrc_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let path = socket_path("dmabufsrc");
-    let source = g2g_plugins::localdmabuf::DmaBufSrc::new(path.clone());
-    let sender = || {
-        let sender = UnixStream::connect(&path).unwrap();
-        sender.shutdown(Shutdown::Write).unwrap();
-        sender.into()
-    };
-    waits_until_it_can_accept(discover(source), sender).await;
+#[test]
+fn dmabufsrc_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let path = socket_path("dmabufsrc");
+        let source = g2g_plugins::localdmabuf::DmaBufSrc::new(path.clone());
+        let sender = || {
+            let sender = UnixStream::connect(&path).unwrap();
+            sender.shutdown(Shutdown::Write).unwrap();
+            sender.into()
+        };
+        waits_until_it_can_accept(discover(source), sender).await;
+    });
 }
 
-#[tokio::test]
-async fn shmsink_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let path = socket_path("shmsink");
-    let mut sink = ShmSink::new(path.clone());
-    sink.configure_pipeline(&MPEG_TS).unwrap();
-    let mut out = CollectSink::default();
-    let server = async { format!("{:?}", sink.process(data(vec![0; 188]), &mut out).await) };
-    let ended = waits_until_it_can_accept(server, unix_client(&path)).await;
-    assert_eq!(ended, "Ok(())");
+#[test]
+fn shmsink_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let path = socket_path("shmsink");
+        let mut sink = ShmSink::new(path.clone());
+        sink.configure_pipeline(&MPEG_TS).unwrap();
+        let mut out = CollectSink::default();
+        let server = async { format!("{:?}", sink.process(data(vec![0; 188]), &mut out).await) };
+        let ended = waits_until_it_can_accept(server, unix_client(&path)).await;
+        assert_eq!(ended, "Ok(())");
+    });
 }
 
-#[tokio::test]
-async fn unixfdsink_waits_until_it_can_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let path = socket_path("unixfdsink");
-    let mut sink = UnixFdSink::new(path.clone()).with_wait_for_connection(true);
-    sink.configure_pipeline(&MPEG_TS).unwrap();
-    let mut out = CollectSink::default();
-    let server = async { format!("{:?}", sink.process(data(vec![0; 188]), &mut out).await) };
-    let ended = waits_until_it_can_accept(server, unix_client(&path)).await;
-    assert_eq!(ended, "Ok(())");
+#[test]
+fn unixfdsink_waits_until_it_can_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let path = socket_path("unixfdsink");
+        let mut sink = UnixFdSink::new(path.clone()).with_wait_for_connection(true);
+        sink.configure_pipeline(&MPEG_TS).unwrap();
+        let mut out = CollectSink::default();
+        let server = async { format!("{:?}", sink.process(data(vec![0; 188]), &mut out).await) };
+        let ended = waits_until_it_can_accept(server, unix_client(&path)).await;
+        assert_eq!(ended, "Ok(())");
+    });
 }
 
-#[tokio::test]
-async fn unixfdsink_streams_on_while_it_cannot_accept() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let path = socket_path("unixfdsink-streaming");
-    let mut sink = UnixFdSink::new(path.clone());
-    sink.configure_pipeline(&MPEG_TS).unwrap();
-    let mut out = CollectSink::default();
-    sink.process(data(vec![0; 188]), &mut out).await.unwrap();
-    let limit = DescriptorLimit::above_open(FREE_DESCRIPTORS);
-    let mut taken: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
-    taken.pop().expect("a descriptor");
-    let _client = UnixStream::connect(&path).unwrap();
-    sink.process(data(vec![0; 188]), &mut out).await.unwrap();
-    drop(taken);
-    drop(limit);
+#[test]
+fn unixfdsink_streams_on_while_it_cannot_accept() {
+    run_alone(&mut Builder::new_current_thread(), async {
+        let path = socket_path("unixfdsink-streaming");
+        let mut sink = UnixFdSink::new(path.clone());
+        sink.configure_pipeline(&MPEG_TS).unwrap();
+        let mut out = CollectSink::default();
+        sink.process(data(vec![0; 188]), &mut out).await.unwrap();
+        let limit = DescriptorLimit::above_open(FREE_DESCRIPTORS);
+        let mut taken: Vec<File> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        taken.pop().expect("a descriptor");
+        let _client = UnixStream::connect(&path).unwrap();
+        sink.process(data(vec![0; 188]), &mut out).await.unwrap();
+        drop(taken);
+        drop(limit);
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn httpserversink_lets_a_silent_client_go() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let (_sink, address) = httpserversink().await;
-    lets_a_silent_client_go(std::future::pending(), address).await;
+#[test]
+fn httpserversink_lets_a_silent_client_go() {
+    run_alone(Builder::new_current_thread().start_paused(true), async {
+        let (_sink, address) = httpserversink().await;
+        lets_a_silent_client_go(std::future::pending(), address).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn whipserversrc_lets_a_silent_client_go() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let address = free_address();
-    lets_a_silent_client_go(whipserversrc(address), address).await;
+#[test]
+fn whipserversrc_lets_a_silent_client_go() {
+    run_alone(Builder::new_current_thread().start_paused(true), async {
+        let address = free_address();
+        lets_a_silent_client_go(whipserversrc(address), address).await;
+    });
 }
 
-#[tokio::test(start_paused = true)]
-async fn dashboard_lets_a_silent_client_go() {
-    let _guard = ONE_AT_A_TIME.lock().await;
-    let address = free_address();
-    lets_a_silent_client_go(dashboard_server(address), address).await;
+#[test]
+fn dashboard_lets_a_silent_client_go() {
+    run_alone(Builder::new_current_thread().start_paused(true), async {
+        let address = free_address();
+        lets_a_silent_client_go(dashboard_server(address), address).await;
+    });
 }
