@@ -1337,10 +1337,10 @@ an `SrtSrc` without `keep-listening` or an `SrtSink` without `auto-reconnect`: b
 wait for the next caller, as gst's do. A caller that receives a rejection stops
 calling instead of waiting out its 8 s handshake deadline.
 
-On a SHUTDOWN `SrtSrc` delivers the packets TSBPD still holds at once, in
-order, skipping gaps no sender will fill. A libsrt sender shuts down right
-after its last packet, and libsrt's receiver and gst's srtsrc drop that last
-latency's worth.
+After a SHUTDOWN `SrtSrc` receives and delivers on schedule for one more latency and
+then ends the connection. libsrt sends SHUTDOWN right after its last packet, and it
+can arrive first. libsrt's receiver and gst's srtsrc drop that
+last latency's worth.
 
 Both ends apply the larger of the two latencies in the handshake. `SrtSrc`
 reports it as its latency once a caller connects.

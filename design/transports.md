@@ -2115,9 +2115,10 @@ requests on it. Its history keeps `sender-buffer` ms of packets, capped at half
 the 16-bit sequence space so a sequence number names one packet. A frame whose
 time is not past the last one, as every frame of a source without times, gets the
 time since the first frame was sent (`SendTimestamps`, shared with `srtsink`):
-gst's `ristsrc` requests no lost packet of a stream with one RTP timestamp. It services
-RTCP after each buffer it sends, and at EOS keeps answering for
-`sender-buffer` ms before it sends BYE.
+gst's `ristsrc` requests no lost packet of a stream with one RTP timestamp. Between
+frames a task answers the receivers and sends the reports that are due
+(`AnsweredSockets`, which `srtsink` uses too), so a packet lost right before a pause
+is still resent. At EOS that goes on for `sender-buffer` ms before the sink sends BYE.
 
 The source binds `port` and `port + 1` and replies with RR + SDES to the source
 address of the sender's last RTCP packet, the TR-06-1 NAT rule. The RTP jitter
