@@ -34,9 +34,8 @@ use g2g_core::{
 };
 
 use crate::audiocontainer::{
-    container_caps, emit_pcm, mux_constraint, mux_input_alternatives, parse_constraint,
-    parse_output_alternatives, to_big_endian_wire, PcmContainer, PcmMux, PcmPayload, MAX_CHANNELS,
-    MAX_SAMPLE_RATE, STREAMING_SIZE,
+    container_caps, mux_constraint, mux_input_alternatives, to_big_endian_wire, PcmContainer,
+    PcmData, PcmHeader, PcmMux, PcmParse, MAX_CHANNELS, MAX_SAMPLE_RATE, STREAMING_SIZE,
 };
 use crate::bereader::be_u32;
 use crate::pcmendian::PcmWire;
@@ -173,75 +172,17 @@ fn header(
 ///
 /// let parse = AuParse::new();
 /// ```
+pub type AuParse = PcmParse<AuHeader>;
+
 #[derive(Debug, Default)]
-pub struct AuParse {
-    configured: bool,
-    buf: Vec<u8>,
+pub struct AuHeader {
     format: Option<AuFormat>,
-    header_seen: bool,
-    payload: PcmPayload,
-    emitted: u64,
 }
 
-impl AuParse {
-    pub fn new() -> Self {
-        Self::default()
-    }
+impl PcmHeader for AuHeader {
+    const ENCODING: ByteStreamEncoding = ByteStreamEncoding::Au;
 
-    fn restart(&mut self) {
-        *self = Self {
-            configured: self.configured,
-            emitted: self.emitted,
-            ..Self::default()
-        };
-    }
-
-    async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        if !self.header_seen {
-            if self.buf.len() < HEADER_LEN {
-                return Ok(());
-            }
-            let parsed = parse_header(&self.buf).ok_or(G2gError::CapsMismatch)?;
-            self.buf.drain(..HEADER_LEN);
-            out.push(PipelinePacket::CapsChanged(Caps::Audio {
-                format: parsed.wire.format,
-                channels: parsed.wire.channels,
-                sample_rate: parsed.wire.sample_rate,
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-            }))
-            .await?;
-            self.format = Some(parsed);
-            self.payload = PcmPayload::new(parsed.data_len);
-            self.header_seen = true;
-        }
-        let parsed = self.format.ok_or(G2gError::NotConfigured)?;
-        if parsed.data_offset > 0 {
-            if self.buf.len() < parsed.data_offset {
-                return Ok(());
-            }
-            self.buf.drain(..parsed.data_offset);
-            if let Some(stored) = self.format.as_mut() {
-                stored.data_offset = 0;
-            }
-        }
-        emit_pcm(
-            &mut self.buf,
-            &mut self.payload,
-            &parsed.wire,
-            &mut self.emitted,
-            out,
-        )
-        .await
-    }
-}
-
-impl AsyncElement for AuParse {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    fn metadata(&self) -> ElementMetadata {
+    fn metadata() -> ElementMetadata {
         ElementMetadata::new(
             "AU parser",
             "Codec/Demuxer/Audio",
@@ -250,70 +191,24 @@ impl AsyncElement for AuParse {
         )
     }
 
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        upstream_caps.intersect(&au_caps())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        parse_constraint(ByteStreamEncoding::Au)
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        if !matches!(
-            absolute_caps,
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::Au
+    fn read(&mut self, buf: &mut Vec<u8>) -> Result<Option<PcmData>, G2gError> {
+        let parsed = match self.format {
+            Some(parsed) => parsed,
+            None if buf.len() < HEADER_LEN => return Ok(None),
+            None => {
+                let parsed = parse_header(buf).ok_or(G2gError::CapsMismatch)?;
+                buf.drain(..HEADER_LEN);
+                *self.format.insert(parsed)
             }
-        ) {
-            return Err(G2gError::CapsMismatch);
+        };
+        if buf.len() < parsed.data_offset {
+            return Ok(None);
         }
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let slice = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.buf.extend_from_slice(slice);
-                    self.drain(out).await?;
-                }
-                // a restarted source ends a stream with a gap, and the next one follows
-                PipelinePacket::Eos | PipelinePacket::Gap { .. } => self.drain(out).await?,
-                PipelinePacket::Flush => {
-                    self.restart();
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::CapsChanged(_) => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
-impl PadTemplates for AuParse {
-    fn pad_templates() -> Vec<PadTemplate> {
-        Vec::from([
-            PadTemplate::sink(CapsSet::one(au_caps())),
-            PadTemplate::source(parse_output_alternatives()),
-        ])
+        buf.drain(..parsed.data_offset);
+        Ok(Some(PcmData {
+            wire: parsed.wire,
+            declared_len: parsed.data_len,
+        }))
     }
 }
 
