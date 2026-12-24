@@ -295,7 +295,7 @@ impl FormatConverter {
     }
 }
 
-fn has_chroma(format: Pixel) -> bool {
+pub(crate) fn has_chroma(format: Pixel) -> bool {
     format.descriptor().is_some_and(|descriptor| {
         // SAFETY: `descriptor` points at libavutil's static descriptor table.
         let flags = unsafe { (*descriptor.as_ptr()).flags };

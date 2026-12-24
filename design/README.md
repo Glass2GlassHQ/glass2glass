@@ -619,7 +619,9 @@ description and `vulkanvideodec` reading the VUI or the AV1 `color_config`.
 Codepoints are validated at the parse boundary by `Colorimetry::from_cicp`, where
 anything unmodeled maps to `Unknown` and never a guess.
 
-Decoders copy the input caps' colorimetry onto their raw output caps. Transforms
+Decoders copy the input caps' colorimetry onto their raw output caps. Where
+`ffmpegdec` converts a monochrome picture to YUV, libswscale writes BT.601 limited
+range, and the output caps have that instead. Transforms
 that change the picture (`videoscale`, `videocrop`, `videoflip`, `videobox`,
 `videoconvert`) build theirs from a `videofx::RawStream`, a copy of the input with
 the changed fields replaced, so colorimetry, pixel aspect ratio and scan structure
