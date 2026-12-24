@@ -431,6 +431,8 @@ impl<U> DemuxSeek<U> {
             seek.rate
         };
         self.segment_mode = seek.flags.contains(SeekFlags::SEGMENT);
+        // the seek ends the wait at a segment end, also for a caller that repositions first
+        self.phase = Phase::Idle;
         Some(seek)
     }
 
@@ -587,9 +589,12 @@ impl<U> DemuxSeek<U> {
         }
         // a SEGMENT seek whose stop lies past the last unit ends here, gst posts segment-done at the end of the stream
         let segment_end_ns = self.sent_segment.stop.or(self.position_ns);
-        if let (Phase::Idle, true, Some(segment_end_ns)) =
-            (self.phase, self.segment_mode, segment_end_ns)
-        {
+        if let (Phase::Idle, true, false, Some(segment_end_ns)) = (
+            self.phase,
+            self.segment_mode,
+            awaiting_flush,
+            segment_end_ns,
+        ) {
             if self.takes_seeks_after_end() {
                 self.end_segment(segment_end_ns);
             }
