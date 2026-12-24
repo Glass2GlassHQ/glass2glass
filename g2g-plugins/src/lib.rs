@@ -501,8 +501,7 @@ pub mod trim;
     feature = "vulkan-video",
     feature = "mediacodec-wgpu",
     feature = "d3d12-decode",
-    feature = "dmabuf-wgpu",
-    feature = "libcamera-dmabuf"
+    feature = "dmabuf-wgpu"
 ))]
 pub mod gpu;
 // GPU / compute device discovery (M939): wgpu adapters, CUDA devices, VAAPI nodes.
@@ -2563,10 +2562,6 @@ pub mod v4l2device;
 // modern Linux camera path: covers UVC webcams plus CSI/ISP cameras. Linux-only.
 #[cfg(all(target_os = "linux", feature = "libcamera"))]
 pub mod libcamerasrc;
-
-// Zero-copy libcamera -> GPU dma-buf import feasibility probe (Linux + GPU).
-#[cfg(all(target_os = "linux", feature = "libcamera-dmabuf"))]
-pub mod libcamera_dmabuf;
 
 // Zero-copy DMABUF -> wgpu buffer import element (Linux + GPU).
 #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]

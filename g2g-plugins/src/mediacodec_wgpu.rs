@@ -32,7 +32,6 @@
 //!
 //! Android only (`mediacodec-wgpu` feature).
 
-use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -64,17 +63,11 @@ pub struct InteropDevice {
 ///
 /// Forces the Vulkan backend (the only one with an AHB import path) and enables
 /// `VK_ANDROID_external_memory_android_hardware_buffer` +
-/// `VK_EXT_queue_family_foreign` via wgpu-hal's create-device callback
+/// `VK_EXT_queue_family_foreign`
 /// (`VK_KHR_sampler_ycbcr_conversion` / external-memory are Vulkan 1.1 core).
 /// Fails loud if the adapter is not Vulkan or the extension is absent.
 pub async fn create_android_interop_device() -> Result<InteropDevice, G2gError> {
-    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
-        flags: wgpu::InstanceFlags::default(),
-        memory_budget_thresholds: Default::default(),
-        backend_options: Default::default(),
-        display: None,
-    });
+    let instance = crate::gpu::new_vulkan_instance();
     let adapter = instance
         .request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -83,46 +76,17 @@ pub async fn create_android_interop_device() -> Result<InteropDevice, G2gError> 
         .await
         .map_err(gpu_err)?;
 
-    let features = wgpu::Features::empty();
-    let limits = wgpu::Limits::default();
-    let memory_hints = wgpu::MemoryHints::default();
-
-    // Open via the hal escape hatch so we can add the AHB device extensions;
-    // wgpu-hal fills in the rest of the feature / queue chain.
-    // SAFETY: we only read the hal adapter and immediately open a device from
-    // it; the guard outlives the open call. Backend mismatch yields None.
-    let open = unsafe {
-        let hal_adapter = adapter
-            .as_hal::<wgpu_hal::api::Vulkan>()
-            .ok_or(G2gError::Hardware(HardwareError::Other))?;
-        hal_adapter.open_with_callback(
-            features,
-            &limits,
-            &memory_hints,
-            Some(Box::new(
-                |args: wgpu_hal::vulkan::CreateDeviceCallbackArgs| {
-                    args.extensions
-                        .push(ash::android::external_memory_android_hardware_buffer::NAME);
-                    args.extensions.push(ash::ext::queue_family_foreign::NAME);
-                },
-            )),
-        )
-    }
-    .map_err(gpu_err)?;
-
-    // SAFETY: `open` was produced by this adapter's hal, as required.
-    let (device, queue) = unsafe {
-        adapter.create_device_from_hal(
-            open,
-            &wgpu::DeviceDescriptor {
-                label: Some("mediacodec-wgpu-interop"),
-                required_features: features,
-                required_limits: limits,
-                ..Default::default()
-            },
-        )
-    }
-    .map_err(gpu_err)?;
+    let (device, queue) = crate::gpu::open_vulkan_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("mediacodec-wgpu-interop"),
+            ..Default::default()
+        },
+        &[
+            ash::android::external_memory_android_hardware_buffer::NAME,
+            ash::ext::queue_family_foreign::NAME,
+        ],
+    )?;
 
     Ok(InteropDevice {
         device,

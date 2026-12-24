@@ -5,8 +5,8 @@
 //! `DmaBufToWgpu`: a dma-buf frame is imported into a GPU-resident `wgpu::Buffer`
 //! with no CPU copy. Validated on this host (RTX 3060) by *exporting* GPU memory
 //! as a dma-buf fd and re-importing it through the element: a discrete GPU can
-//! bind a GPU-visible dma-buf (unlike a CPU/vmalloc-backed camera buffer, per
-//! `libcamera_dmabuf`). Skips cleanly when no Vulkan adapter is present.
+//! bind a GPU-visible dma-buf (unlike a CPU/vmalloc-backed camera buffer).
+//! Skips cleanly when no Vulkan adapter is present.
 #![cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
 
 #[path = "common/collect_sink.rs"]

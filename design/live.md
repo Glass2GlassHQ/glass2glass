@@ -112,16 +112,11 @@ rather than built in CI.
 The g2g-ml `libcamera-wgpu` feature chains
 `LibCameraSrc -> VideoConvert(NV12) -> WgpuPreprocess` to turn live frames into
 a normalized f32 NCHW tensor on the GPU, validated from camera to tensor on an
-RTX 3060. Zero-copy dma-buf import of libcamera buffers into wgpu, the Linux
-analog of the CUDA and AHardwareBuffer interop, sits under `libcamera-dmabuf`.
-libcamera exports a real dma-buf fd, but on a USB camera plus discrete NVIDIA
-GPU the driver advertises the buffer as importable through
-`vkGetMemoryFdPropertiesKHR` while `vkAllocateMemory` fails to bind it, because
-the buffer is CPU/vmalloc backed and the dGPU cannot map it. CPU upload is the
-correct path for that configuration. Zero-copy is expected to work on an
-integrated GPU with shared memory or a CSI/ISP camera with GPU-visible buffers,
-so the import-to-texture element is gated behind the on-hardware probe rather
-than shipped blind.
+RTX 3060. The frames are copied. libcamera exports a real dma-buf fd, but on a USB
+camera plus discrete NVIDIA GPU the driver advertises the buffer as importable
+through `vkGetMemoryFdPropertiesKHR` while `vkAllocateMemory` fails to bind it,
+because the buffer is CPU/vmalloc backed and the dGPU cannot map it. An
+integrated GPU binds such a buffer (`dmabuftowgpu import-adapter=integrated`).
 
 ### PipeWireSrc and PipeWireVideoSrc
 
