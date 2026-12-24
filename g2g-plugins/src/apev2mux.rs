@@ -44,7 +44,7 @@ use g2g_core::{
     PipelinePacket, PropError, PropValue, PropertySpec, Tag, TagList,
 };
 
-use crate::id3::{parse_id3v1, ID3V1_LEN};
+use crate::id3::{split_id3v1, ID3V1_LEN};
 use crate::mux::push_muxed_bytes;
 use crate::streamtags::StreamTags;
 use crate::tagproperty::TagsProperty;
@@ -135,7 +135,7 @@ impl ApeV2Mux {
     /// was there.
     async fn finish(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let mut tail: Vec<u8> = core::mem::take(&mut self.buf);
-        let id3v1 = split_id3v1(&mut tail);
+        let id3v1 = split_id3v1(&mut tail).map_or_else(Vec::new, |(block, _)| block);
         strip_apev2(&mut tail);
         tail.extend_from_slice(&self.tag_bytes());
         tail.extend_from_slice(&id3v1);
@@ -145,18 +145,6 @@ impl ApeV2Mux {
         }
         Ok(())
     }
-}
-
-/// Split a trailing ID3v1 block off `tail`, returning it (empty when there is
-/// none). The APEv2 tag goes ahead of it, so it has to come off first.
-fn split_id3v1(tail: &mut Vec<u8>) -> Vec<u8> {
-    let Some(start) = tail.len().checked_sub(ID3V1_LEN) else {
-        return Vec::new();
-    };
-    if parse_id3v1(&tail[start..]).is_none() {
-        return Vec::new();
-    }
-    tail.split_off(start)
 }
 
 /// Parse a trailing APEv2 tag: the tags it carries and how many bytes at the

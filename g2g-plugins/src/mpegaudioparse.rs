@@ -50,7 +50,7 @@ use crate::audioframe::{
 use crate::compressed_audio_passthrough::OVERLAP_PREROLL_FRAMES;
 use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
-use crate::id3::{parse_id3v1, LeadingId3v2, ID3V1_LEN};
+use crate::id3::{split_id3v1, LeadingId3v2, ID3V1_LEN};
 use crate::pcmclip::within_presentation;
 use crate::streamtags::{announced, send_held};
 use g2g_core::time::ticks_to_ns;
@@ -133,22 +133,6 @@ impl MpegAudioParse {
     fn consume(&mut self, n: usize) {
         self.buf.drain(..n);
         self.buf_offset += n as u64;
-    }
-
-    /// Drop the ID3v1 block at the end of the stream, reading its fields. Called
-    /// once the last byte has arrived, the only point at which a trailing `TAG`
-    /// block can be told from audio.
-    fn strip_id3v1(&mut self) {
-        let Some(start) = self.buf.len().checked_sub(ID3V1_LEN) else {
-            return;
-        };
-        let Some(tags) = parse_id3v1(&self.buf[start..]) else {
-            return;
-        };
-        if self.tags.is_empty() {
-            self.tags = tags;
-        }
-        self.buf.truncate(start);
     }
 
     /// Emit every frame the buffer holds whole. Until `eos`, the last
@@ -444,7 +428,11 @@ impl AsyncElement for MpegAudioParse {
                     {
                         return Ok(());
                     }
-                    self.strip_id3v1();
+                    if let Some((_, tags)) = split_id3v1(&mut self.buf) {
+                        if self.tags.is_empty() {
+                            self.tags = tags;
+                        }
+                    }
                     self.drain(true, out).await?;
                     self.announce_tags();
                     send_held(&mut self.held_tags, out).await?;

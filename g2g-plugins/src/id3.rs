@@ -562,6 +562,13 @@ pub(crate) fn parse_id3v1(buf: &[u8]) -> Option<TagList> {
     Some(tags)
 }
 
+// takes the ID3v1 block off the end of a stream, with the tags in it
+pub(crate) fn split_id3v1(stream: &mut Vec<u8>) -> Option<(Vec<u8>, TagList)> {
+    let start = stream.len().checked_sub(ID3V1_LEN)?;
+    let tags = parse_id3v1(&stream[start..])?;
+    Some((stream.split_off(start), tags))
+}
+
 /// The key an ID3v1 year is published under. ID3v2 keeps its frame id, and the
 /// v1 block has no frame ids, so the recording year needs a name of its own.
 const ID3V1_YEAR_KEY: &str = "date";

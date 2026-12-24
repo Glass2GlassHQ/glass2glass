@@ -28,7 +28,7 @@ use g2g_core::{
     OutputSink, PipelinePacket, TagList, TagScope,
 };
 
-use crate::id3::{parse_id3v1, LeadingId3v2, ID3V1_LEN};
+use crate::id3::{split_id3v1, LeadingId3v2, ID3V1_LEN};
 use crate::streamtags::announced;
 
 /// # Example
@@ -113,20 +113,6 @@ impl Id3Demux {
         out.push(PipelinePacket::DataFrame(frame)).await?;
         Ok(())
     }
-
-    /// Drop the ID3v1 block at the end of the stream, reading its fields.
-    fn strip_id3v1(&mut self) {
-        let Some(start) = self.buf.len().checked_sub(ID3V1_LEN) else {
-            return;
-        };
-        let Some(tags) = parse_id3v1(&self.buf[start..]) else {
-            return;
-        };
-        if self.tags.is_empty() {
-            self.tags = tags;
-        }
-        self.buf.truncate(start);
-    }
 }
 
 impl AsyncElement for Id3Demux {
@@ -196,7 +182,11 @@ impl AsyncElement for Id3Demux {
                 // Only the end of the stream can tell a trailing `TAG` block
                 // from payload.
                 PipelinePacket::Eos => {
-                    self.strip_id3v1();
+                    if let Some((_, tags)) = split_id3v1(&mut self.buf) {
+                        if self.tags.is_empty() {
+                            self.tags = tags;
+                        }
+                    }
                     self.drain(true, out).await?;
                     self.announce_tags(out).await?;
                 }

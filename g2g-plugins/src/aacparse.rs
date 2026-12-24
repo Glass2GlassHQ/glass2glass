@@ -58,7 +58,7 @@ use crate::audioframe::{FrameLocator, Located, SyncFrameHeader};
 use crate::compressed_audio_passthrough::{push_admitted, OVERLAP_PREROLL_FRAMES};
 use crate::demuxseek::DemuxSeek;
 use crate::frame_clock::FrameClock;
-use crate::id3::{parse_id3v1, ID3V1_LEN};
+use crate::id3::split_id3v1;
 use g2g_core::time::ticks_to_ns;
 
 /// Samples per channel one AAC access unit decodes to. An SBR / HE-AAC stream
@@ -646,16 +646,6 @@ impl AacParse {
         Ok(())
     }
 
-    // a trailing ID3v1 block leaves the last frame no successor header to confirm its sync
-    fn strip_id3v1(&mut self) {
-        let Some(start) = self.buf.len().checked_sub(ID3V1_LEN) else {
-            return;
-        };
-        if parse_id3v1(&self.buf[start..]).is_some() {
-            self.buf.truncate(start);
-        }
-    }
-
     // The framing the held buffers show, `None` while they show none: a file can
     // open on junk that runs past the first read before its first sync.
     fn held_framing(&self) -> Option<Framing> {
@@ -918,7 +908,8 @@ impl AsyncElement for AacParse {
                         self.forward_held(out).await?;
                     }
                     if self.framing == Framing::Adts {
-                        self.strip_id3v1();
+                        // a trailing ID3v1 block leaves the last frame no successor header to confirm its sync
+                        split_id3v1(&mut self.buf);
                         self.drain(true, out).await?;
                     }
                     if self.framing == Framing::Latm && self.headers_emitted == 0 {
