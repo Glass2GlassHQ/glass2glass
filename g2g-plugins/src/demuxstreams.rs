@@ -6,7 +6,19 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::runtime::StreamSelectController;
-use g2g_core::{BusHandle, BusMessage, Stream, StreamCollection};
+use g2g_core::{BusHandle, BusMessage, Frame, FrameTiming, Stream, StreamCollection};
+
+pub(crate) fn config_frame(blob: Vec<u8>, pts_ns: u64, seq: u64) -> Frame {
+    Frame::from_system_bytes(
+        blob,
+        FrameTiming {
+            pts_ns,
+            dts_ns: pts_ns,
+            ..FrameTiming::default()
+        },
+        seq,
+    )
+}
 
 pub(crate) fn post_collection(
     posted: &mut bool,

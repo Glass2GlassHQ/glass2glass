@@ -152,6 +152,10 @@ pub enum PipelinePacket {
     /// Bytes for a byte-stream sink to write over its output from `offset`,
     /// sent by a muxer that fills in a header field at the end of the stream.
     /// `filesink` seeks back to apply it, a sink that cannot seek ignores it.
+    /// The offset counts the bytes of one stream, so the runner hands it only to
+    /// an element that passes its input stream on: a transform whose output caps
+    /// are its input caps, or the followed input of a fan-in. A tag writer moves
+    /// the offset by the bytes it adds, and `aesenc` and `aesdec` drop the packet.
     Overwrite { offset: u64, frame: Frame },
     /// One SCTE-35 `splice_info_section`, its splice times on the pipeline's
     /// 90 kHz clock. It travels with the video like gst's SCTE-35 event: an

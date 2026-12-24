@@ -27,7 +27,7 @@ use g2g_core::{
 };
 
 use crate::apev2mux::{apev2_start_len, parse_apev2_tail, APE_FOOTER_LEN, APE_PREAMBLE, TAIL_HELD};
-use crate::id3::{parse_id3v1, ID3V1_LEN};
+use crate::id3::split_id3v1;
 use crate::streamtags::announced;
 
 /// # Example
@@ -119,7 +119,7 @@ impl ApeDemux {
     /// forward the payload plus the ID3v1 block (id3demux strips that).
     async fn finish(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let mut tail: Vec<u8> = core::mem::take(&mut self.buf);
-        let id3v1 = split_id3v1(&mut tail);
+        let id3v1 = split_id3v1(&mut tail).map_or_else(Vec::new, |(block, _)| block);
         if let Some((tags, total)) = parse_apev2_tail(&tail) {
             if self.tags.is_empty() {
                 self.tags = tags;
@@ -132,16 +132,6 @@ impl ApeDemux {
         tail.extend_from_slice(&id3v1);
         self.emit(tail, out).await
     }
-}
-
-fn split_id3v1(tail: &mut Vec<u8>) -> Vec<u8> {
-    let Some(start) = tail.len().checked_sub(ID3V1_LEN) else {
-        return Vec::new();
-    };
-    if parse_id3v1(&tail[start..]).is_none() {
-        return Vec::new();
-    }
-    tail.split_off(start)
 }
 
 impl AsyncElement for ApeDemux {

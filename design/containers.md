@@ -192,8 +192,8 @@ The first frame out is the `fLaC` header, which `matroskamux`, `oggmux`,
 `eflvmux` and `mp4mux` take as codec config. The sample count, the
 frame sizes and the MD5 of the samples are known only at the end, so STREAMINFO
 opens with zeros and a `PipelinePacket::Overwrite` fills them in at EOS, which
-`filesink` applies. The muxers drop that packet, because its offset counts bytes
-of the FLAC stream. New caps or a new `Segment` finish the stream and start
+`filesink` applies. The runner drops that packet at a decoder or a muxer, because
+its offset counts bytes of the FLAC stream. New caps or a new `Segment` finish the stream and start
 another one, with its own header.
 
 A channel layout other than the FLAC default for its channel count goes into the

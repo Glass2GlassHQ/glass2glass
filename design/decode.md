@@ -415,6 +415,13 @@ the next buffer opens another file. `typefind` knows the three formats by conten
 
 An empty packet is skipped, since libavcodec takes one as the end of the stream.
 
+A decoder skips a unit that does not decode, with a warning, and goes on with the
+next one, as the ffmpeg CLI does. `opusdec` with `plc=true` fills the hole as it
+fills a lost packet, and mpeghdec conceals a damaged unit itself. `aacdec`,
+`mpegaudiodec`, `mjpegdec` and `jpegxsdec` still fail for a format they do not take,
+as long as no unit has decoded. The still image decoders and `jpeg2000dec` fail the
+run on a file that does not decode.
+
 The other codecs libavcodec decodes open the same way. H.266 opens
 libavcodec's native `vvc` decoder (FFmpeg 7.0 and later) with the SPS and PPS
 as extradata. A ProRes decoder gets

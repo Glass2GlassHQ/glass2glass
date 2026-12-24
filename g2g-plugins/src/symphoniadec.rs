@@ -87,6 +87,8 @@ mod element {
     pub struct SymphoniaDec<C: SymphoniaCodec> {
         decoder: Option<(C::Config, Box<dyn AudioDecoder>)>,
         configured: bool,
+        // a frame of these caps has decoded, so a later failure is damage and not the format
+        format_decodes: bool,
         output: PcmOutput,
         codec: PhantomData<C>,
     }
@@ -112,6 +114,7 @@ mod element {
             Self {
                 decoder: None,
                 configured: false,
+                format_decodes: false,
                 output: PcmOutput::default(),
                 codec: PhantomData,
             }
@@ -131,28 +134,32 @@ mod element {
                 );
                 return Ok(None);
             };
-            let decoder = match self.decoder.take() {
-                Some((open_config, decoder)) if open_config == config => decoder,
-                _ => C::open(config).map_err(|error| {
-                    g2g_error!(target, "symphonia cannot decode {config:?}: {error}");
-                    G2gError::CapsMismatch
-                })?,
+            let decoded = match &mut self.decoder {
+                Some((open_config, decoder)) if *open_config == config => {
+                    decode_to_s16(decoder.as_mut(), unit)
+                }
+                _ => C::open(config).and_then(|decoder| {
+                    let (_, decoder) = self.decoder.insert((config, decoder));
+                    decode_to_s16(decoder.as_mut(), unit)
+                }),
             };
-            let (_, decoder) = self.decoder.insert((config, decoder));
-            match decode_to_s16(decoder.as_mut(), unit) {
-                Ok(pcm) => Ok(Some(pcm)),
+            match decoded {
+                Ok(pcm) => {
+                    self.format_decodes = true;
+                    Ok(Some(pcm))
+                }
+                Err(error @ SymphoniaError::Unsupported(_)) if !self.format_decodes => {
+                    g2g_error!(target, "symphonia cannot decode {config:?}: {error}");
+                    Err(G2gError::CapsMismatch)
+                }
                 // the ffmpeg CLI logs a frame its decoder rejects and decodes on
-                Err(SymphoniaError::DecodeError(reason)) => {
+                Err(error) => {
                     g2g_warn!(
                         target,
-                        "skipped a {}-byte frame symphonia rejects: {reason}",
+                        "skipped a {}-byte frame symphonia rejects: {error}",
                         frame.len()
                     );
                     Ok(None)
-                }
-                Err(error) => {
-                    g2g_error!(target, "symphonia cannot decode {config:?}: {error}");
-                    Err(G2gError::CapsMismatch)
                 }
             }
         }
@@ -193,6 +200,7 @@ mod element {
             match absolute_caps {
                 Caps::Audio { format, .. } if Self::decodes(*format) => {
                     self.configured = true;
+                    self.format_decodes = false;
                     Ok(ConfigureOutcome::Accepted)
                 }
                 _ => Err(G2gError::CapsMismatch),

@@ -76,6 +76,8 @@ pub mod batcher;
 // no feature gate.
 pub mod postprocess;
 
+#[cfg(feature = "analytics")]
+mod attachedtensor;
 pub mod tensor_bytes;
 
 // The dims checks a model's declared input and output must pass, shared by the

@@ -797,8 +797,6 @@ impl MultiInputElement for OggMuxN {
                     self.streams[input].built_headers = None;
                     return Ok(());
                 }
-                // `flacenc` patches its own stream header, not the muxed bytes
-                PipelinePacket::Overwrite { .. } => return Ok(()),
                 other => {
                     out.push(other).await?;
                     return Ok(());

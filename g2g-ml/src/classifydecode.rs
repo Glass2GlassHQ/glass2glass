@@ -6,6 +6,7 @@ use core::future::Future;
 use core::pin::Pin;
 use std::sync::Arc;
 
+use crate::attachedtensor::decode_attached_tensor;
 use crate::postprocess::softmax;
 use crate::tensor_bytes::finite_f32_from_le_bytes;
 
@@ -13,7 +14,7 @@ use g2g_core::log::path_io_err;
 use g2g_core::{
     AnalyticsMeta, AnalyticsNode, AsyncElement, Caps, CapsConstraint, CapsSet, Classification,
     ConfigureOutcome, G2gError, NamedTensor, OutputSink, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, RelationKind, TensorDType, TensorMeta,
+    PropValue, PropertySpec, RelationKind, TensorDType,
 };
 
 // the default of gst's classifiertensordecoder
@@ -235,40 +236,11 @@ impl AsyncElement for ClassifierDecoder {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(mut frame) => {
-                    let tensor = frame.meta.get::<TensorMeta>().and_then(|tensors| {
-                        if self.tensor_name.is_empty() {
-                            tensors.only()
-                        } else {
-                            tensors.get(&self.tensor_name)
-                        }
-                    });
-                    let Some(tensor) = tensor.cloned() else {
-                        out.push(PipelinePacket::DataFrame(frame)).await?;
-                        return Ok(());
-                    };
-                    match frame.meta.get_mut::<AnalyticsMeta>() {
-                        Some(analytics) => self.decode(&tensor, analytics)?,
-                        None => {
-                            let mut analytics = AnalyticsMeta::new();
-                            self.decode(&tensor, &mut analytics)?;
-                            frame.meta.attach(analytics);
-                        }
-                    }
-                    out.push(PipelinePacket::DataFrame(frame)).await?;
-                }
-                // g2g's transform arm sends this element its own solved output caps.
-                PipelinePacket::CapsChanged(caps) => {
-                    out.push(PipelinePacket::CapsChanged(caps)).await?;
-                }
-                // The runner's transform arm forwards EOS.
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
+            let tensor_name = self.tensor_name.clone();
+            decode_attached_tensor(&tensor_name, packet, out, |tensor, analytics| {
+                self.decode(tensor, analytics)
+            })
+            .await
         })
     }
 }

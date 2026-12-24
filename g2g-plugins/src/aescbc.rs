@@ -530,6 +530,8 @@ impl AsyncElement for AesCbc {
                     self.held.clear();
                     out.push(PipelinePacket::Flush).await.map(|_| ())
                 }
+                // every AES-CBC block depends on the block before it, so plain bytes cannot be patched in
+                PipelinePacket::Overwrite { .. } => Ok(()),
                 other => out.push(other).await.map(|_| ()),
             }
         })

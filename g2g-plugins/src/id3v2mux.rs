@@ -70,6 +70,8 @@ pub struct Id3V2Mux {
     /// Bytes not yet forwarded: the head until the tag is decided.
     buf: Vec<u8>,
     header_written: bool,
+    // how much further into the output than into the input the payload starts
+    payload_shift: i64,
     sequence: u64,
 }
 
@@ -91,6 +93,7 @@ impl Id3V2Mux {
             head_examined: false,
             buf: Vec::new(),
             header_written: false,
+            payload_shift: 0,
             sequence: 0,
         }
     }
@@ -119,6 +122,7 @@ impl Id3V2Mux {
             }
             self.head_examined = true;
             self.replaced_skip = id3v2_len(&self.buf).unwrap_or(0);
+            self.payload_shift = -(self.replaced_skip as i64);
         }
         let drop = self.replaced_skip.min(self.buf.len());
         self.buf.drain(..drop);
@@ -144,6 +148,7 @@ impl Id3V2Mux {
         if !self.header_written {
             self.header_written = true;
             let tag = self.tag_bytes();
+            self.payload_shift += tag.len() as i64;
             self.emit(tag, out).await?;
         }
         let data: Vec<u8> = core::mem::take(&mut self.buf);
@@ -216,6 +221,12 @@ impl AsyncElement for Id3V2Mux {
                 }
                 PipelinePacket::Tags { tags, scope } => {
                     self.stream_tags.note(&tags, scope);
+                }
+                PipelinePacket::Overwrite { offset, frame } => {
+                    if let Some(offset) = offset.checked_add_signed(self.payload_shift) {
+                        out.push(PipelinePacket::Overwrite { offset, frame })
+                            .await?;
+                    }
                 }
                 other => {
                     out.push(other).await?;

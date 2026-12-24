@@ -52,7 +52,9 @@ use crate::audioframe::SyncFrameHeader;
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::dcaparse::DcaHeader;
 use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
-use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
+use crate::demuxstreams::{
+    config_frame, confirm_selection, map_ports, post_collection, take_selection,
+};
 use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
 pub use crate::mpeg2video::{parse_sequence_header, SequenceHeader};
@@ -1916,18 +1918,6 @@ impl PsUnit {
 
 fn ns_from_90khz(t: Option<u64>) -> Option<u64> {
     t.map(|t| (t as u128 * 1_000_000_000 / 90_000) as u64)
-}
-
-fn config_frame(blob: Vec<u8>, pts_ns: u64, seq: u64) -> Frame {
-    Frame::from_system_bytes(
-        blob,
-        FrameTiming {
-            pts_ns,
-            dts_ns: pts_ns,
-            ..FrameTiming::default()
-        },
-        seq,
-    )
 }
 
 impl AsyncElement for PsDemux {
