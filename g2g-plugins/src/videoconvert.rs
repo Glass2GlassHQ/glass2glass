@@ -846,10 +846,10 @@ fn convert_strided(
             h,
         ),
         // GBR_10LE reaches every other format through RGBA, the precision the colour step works at
-        (Gbr10Le, Rgba8 | Bgra8) => gbr10_to_rgba(src, to, w, h, &mut hub.depth),
-        (Rgba8 | Bgra8, Gbr10Le) => rgba_to_gbr10(src, from, w, h, &mut hub.depth),
+        (Gbr10Le, Rgba8 | Bgra8) => gbr10_to_rgba(src, to, w, h, &mut hub.depths.luma),
+        (Rgba8 | Bgra8, Gbr10Le) => rgba_to_gbr10(src, from, w, h, &mut hub.depths.luma),
         (Gbr10Le, _) => convert_strided(
-            &gbr10_to_rgba(src, Rgba8, w, h, &mut hub.depth),
+            &gbr10_to_rgba(src, Rgba8, w, h, &mut hub.depths.luma),
             Rgba8,
             to,
             (w, h),
@@ -862,7 +862,7 @@ fn convert_strided(
             Rgba8,
             w,
             h,
-            &mut hub.depth,
+            &mut hub.depths.luma,
         ),
         (Nv12, I420) => nv12_to_i420(src, w, h),
         (I420, Nv12) => i420_to_nv12(src, w, h),
@@ -875,10 +875,14 @@ fn convert_strided(
         (Yuyv, Nv12) => yuyv_to_yuv420(src, w, h, true),
         (Yuyv, Rgba8) => yuyv_to_rgb(src, w, h, 0, 2, matrix),
         (Yuyv, Bgra8) => yuyv_to_rgb(src, w, h, 2, 0, matrix),
-        (P010, Nv12) | (Nv12, P010) => rescale_semi_planar(src, from, to, w, h, &mut hub.depth),
+        (P010, Nv12) | (Nv12, P010) => {
+            rescale_semi_planar(src, from, to, w, h, matrix, &mut hub.depths)
+        }
         // A420 is an I420 frame with the alpha plane appended.
         (A420, I420) => src[..frame_byte_size(I420, w as u32, h as u32)].into(),
-        (f, Nv12 | I420) if f.is_planar_yuv() => planar_to_yuv420(src, f, to, w, h, &mut hub.depth),
+        (f, Nv12 | I420) if f.is_planar_yuv() => {
+            planar_to_yuv420(src, f, to, w, h, matrix, &mut hub.depths)
+        }
         // Any conversion involving a high-bit-depth / 4:2:2 / 4:4:4 format (the
         // pairs above are the fast 8-bit paths) goes through the general hub:
         // unpack to 4:4:4 YUV at a working depth, then repack to the target.
@@ -915,7 +919,7 @@ fn pack_rows(src: &[u8], rows: usize, src_stride: usize, row_bytes: usize) -> Bo
 /// (4:4:4) planar YUV intermediate at a single working depth, then repacked to the
 /// target: this turns the N x N matrix into N unpackers + N packers. Chroma is
 /// upsampled by replication and downsampled by box-averaging; bit depth is scaled
-/// by the full-range ratio; the YUV <-> RGB color step runs at 8-bit, the
+/// as [`DepthScale`] says; the YUV <-> RGB color step runs at 8-bit, the
 /// precision an `Rgba8` endpoint carries anyway.
 fn convert_via_hub(
     src: &[u8],
@@ -931,38 +935,82 @@ fn convert_via_hub(
 }
 
 /// The 4:4:4 Y, U, V planes and the 8-bit alpha [`to_hub`] fills and
-/// [`from_hub`] reads, and the depth table the repack scales through.
+/// [`from_hub`] reads, and the depth tables the repack scales through.
 #[derive(Debug, Default)]
 struct HubScratch {
     y: Vec<i32>,
     u: Vec<i32>,
     v: Vec<i32>,
     alpha: Vec<u8>,
-    depth: DepthTable,
+    depths: DepthTables,
 }
 
-/// [`scale_depth`] between one pair of bit depths, as a lookup table.
+/// How a sample moves between two bit depths. Limited range luma and every chroma
+/// sample shift, which keeps black, white and neutral chroma on their codes. RGB
+/// and full range luma stretch, which keeps the highest code the highest.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DepthScale {
+    #[default]
+    Shift,
+    Stretch,
+}
+
+impl DepthScale {
+    fn of_luma(matrix: &YuvRgbMatrix) -> Self {
+        match matrix.full_range {
+            true => Self::Stretch,
+            false => Self::Shift,
+        }
+    }
+
+    /// One sample from `from_d`-bit to `to_d`-bit, rounded to nearest.
+    fn apply(self, value: i32, from_d: u8, to_d: u8) -> i32 {
+        let (from_max, to_max) = ((1i64 << from_d) - 1, (1i64 << to_d) - 1);
+        let value = i64::from(value);
+        let scaled = match self {
+            Self::Stretch => (value * to_max + from_max / 2) / from_max,
+            Self::Shift => ((value << to_d) + (1i64 << from_d) / 2) >> from_d,
+        };
+        scaled.clamp(0, to_max) as i32
+    }
+}
+
+#[derive(Debug, Default)]
+struct DepthTables {
+    luma: DepthTable,
+    chroma: DepthTable,
+}
+
+impl DepthTables {
+    fn set(&mut self, from_d: u8, to_d: u8, matrix: &YuvRgbMatrix) {
+        self.luma.set(from_d, to_d, DepthScale::of_luma(matrix));
+        self.chroma.set(from_d, to_d, DepthScale::Shift);
+    }
+}
+
+/// [`DepthScale::apply`] between one pair of bit depths, as a lookup table.
 #[derive(Debug, Default)]
 struct DepthTable {
     from: u8,
     to: u8,
+    scale: DepthScale,
     values: Vec<i32>,
 }
 
 impl DepthTable {
-    /// Make this the `from_d` to `to_d` table, rebuilt only when the pair changes.
-    fn set(&mut self, from_d: u8, to_d: u8) {
-        if (self.from, self.to) == (from_d, to_d) && !self.values.is_empty() {
+    /// Make this the `from_d` to `to_d` table, rebuilt only when the arguments change.
+    fn set(&mut self, from_d: u8, to_d: u8, scale: DepthScale) {
+        if (self.from, self.to, self.scale) == (from_d, to_d, scale) && !self.values.is_empty() {
             return;
         }
-        (self.from, self.to) = (from_d, to_d);
+        (self.from, self.to, self.scale) = (from_d, to_d, scale);
         self.values = (0..1i32 << from_d)
-            .map(|value| scale_depth(value, from_d, to_d))
+            .map(|value| scale.apply(value, from_d, to_d))
             .collect();
     }
 
     /// `value` rescaled. A sample above the source depth's range (stray high
-    /// bits in a 16-bit word) takes the top value, as [`scale_depth`] clamps it.
+    /// bits in a 16-bit word) takes the top value.
     fn get(&self, value: i32) -> i32 {
         self.values[(value as usize).min(self.values.len() - 1)]
     }
@@ -976,15 +1024,23 @@ fn rescale_semi_planar(
     to: RawVideoFormat,
     w: usize,
     h: usize,
-    depth: &mut DepthTable,
+    matrix: &YuvRgbMatrix,
+    depths: &mut DepthTables,
 ) -> Box<[u8]> {
     let (cw, ch) = chroma_420_size(w, h);
-    let samples = w * h + 2 * cw * ch;
+    let luma_samples = w * h;
+    let samples = luma_samples + 2 * cw * ch;
     let (reader, writer) = (SemiPlanar::of(from), SemiPlanar::of(to));
-    depth.set(from.bit_depth(), to.bit_depth());
+    depths.set(from.bit_depth(), to.bit_depth(), matrix);
     let mut dst = vec![0u8; samples * writer.bytes_per_sample];
-    for index in 0..samples {
-        writer.write(&mut dst, index, depth.get(reader.read(src, index)));
+    let planes = [
+        (0..luma_samples, &depths.luma),
+        (luma_samples..samples, &depths.chroma),
+    ];
+    for (plane, depth) in planes {
+        for index in plane {
+            writer.write(&mut dst, index, depth.get(reader.read(src, index)));
+        }
     }
     dst.into_boxed_slice()
 }
@@ -995,10 +1051,11 @@ fn planar_to_yuv420(
     to: RawVideoFormat,
     w: usize,
     h: usize,
-    depth: &mut DepthTable,
+    matrix: &YuvRgbMatrix,
+    depths: &mut DepthTables,
 ) -> Box<[u8]> {
     // the hub's arithmetic, reading chroma where it lies instead of through three full-size planes
-    depth.set(from.bit_depth(), 8);
+    depths.set(from.bit_depth(), 8, matrix);
     let two_bytes = from.bytes_per_sample() == 2;
     let read = |offset: usize, index: usize| -> i32 {
         match two_bytes {
@@ -1021,12 +1078,12 @@ fn planar_to_yuv420(
         true => {
             let (samples, _) = src[luma_offset..luma_offset + 2 * n].as_chunks::<2>();
             for (out, sample) in luma.iter_mut().zip(samples) {
-                *out = depth.get(i32::from(u16::from_le_bytes(*sample))) as u8;
+                *out = depths.luma.get(i32::from(u16::from_le_bytes(*sample))) as u8;
             }
         }
         false => {
             for (out, &sample) in luma.iter_mut().zip(&src[luma_offset..luma_offset + n]) {
-                *out = depth.get(i32::from(sample)) as u8;
+                *out = depths.luma.get(i32::from(sample)) as u8;
             }
         }
     }
@@ -1045,22 +1102,13 @@ fn planar_to_yuv420(
                 }
             }
             let count = (rows.len() * columns.len()) as i32;
-            let average_u = depth.get((sum_u + count / 2) / count) as u8;
-            let average_v = depth.get((sum_v + count / 2) / count) as u8;
+            let average_u = depths.chroma.get((sum_u + count / 2) / count) as u8;
+            let average_v = depths.chroma.get((sum_v + count / 2) / count) as u8;
             let (u_at, v_at) = chroma_420_offsets(n, cw * ch, cy * cw + cx, interleaved);
             (dst[u_at], dst[v_at]) = (average_u, average_v);
         }
     }
     dst.into_boxed_slice()
-}
-
-/// Scale one sample from `from_d`-bit to `to_d`-bit full range, rounded to nearest.
-fn scale_depth(v: i32, from_d: u8, to_d: u8) -> i32 {
-    if from_d == to_d {
-        return v;
-    }
-    let (fm, tm) = (((1i64 << from_d) - 1).max(1), (1i64 << to_d) - 1);
-    (((v as i64 * tm + fm / 2) / fm) as i32).clamp(0, tm as i32)
 }
 
 const NEUTRAL_CHROMA_8: i32 = 128;
@@ -1223,14 +1271,19 @@ fn from_hub(
         RawVideoFormat::Rgba8 | RawVideoFormat::Bgra8 | RawVideoFormat::Yuyv => 8,
         f => f.bit_depth(),
     };
-    hub.depth.set(wd, target_depth);
-    let (y, u, v, alpha, depth) = (&hub.y, &hub.u, &hub.v, &hub.alpha, &hub.depth);
+    hub.depths.set(wd, target_depth, matrix);
+    let (y, u, v, alpha) = (&hub.y, &hub.u, &hub.v, &hub.alpha);
+    let (luma_depth, chroma_depth) = (&hub.depths.luma, &hub.depths.chroma);
     match to {
         RawVideoFormat::Rgba8 | RawVideoFormat::Bgra8 => {
             let (r_off, b_off) = crate::pixel::rgba_rb_offsets(to);
             let mut dst = vec![0u8; n * 4];
             for i in 0..n {
-                let (yy, uu, vv) = (depth.get(y[i]), depth.get(u[i]), depth.get(v[i]));
+                let (yy, uu, vv) = (
+                    luma_depth.get(y[i]),
+                    chroma_depth.get(u[i]),
+                    chroma_depth.get(v[i]),
+                );
                 let (r, g, b) = matrix.yuv_to_rgb(yy, uu, vv);
                 let p = i * 4;
                 dst[p + r_off] = r as u8;
@@ -1244,26 +1297,26 @@ fn from_hub(
             .flat_map(|i| {
                 [
                     alpha[i],
-                    depth.get(y[i]) as u8,
-                    depth.get(u[i]) as u8,
-                    depth.get(v[i]) as u8,
+                    luma_depth.get(y[i]) as u8,
+                    chroma_depth.get(u[i]) as u8,
+                    chroma_depth.get(v[i]) as u8,
                 ]
             })
             .collect(),
-        RawVideoFormat::Gray8 => y.iter().map(|&luma| depth.get(luma) as u8).collect(),
+        RawVideoFormat::Gray8 => y.iter().map(|&luma| luma_depth.get(luma) as u8).collect(),
         RawVideoFormat::Nv12 | RawVideoFormat::P010 => {
             let (cw, ch) = chroma_420_size(w, h);
             let semi_planar = SemiPlanar::of(to);
             let mut dst = vec![0u8; (n + 2 * cw * ch) * semi_planar.bytes_per_sample];
             for (i, &luma) in y.iter().enumerate() {
-                semi_planar.write(&mut dst, i, depth.get(luma));
+                semi_planar.write(&mut dst, i, luma_depth.get(luma));
             }
             for cy in 0..ch {
                 for cx in 0..cw {
                     let (su, sv) = avg_chroma(u, v, w, h, cx, cy, 1, 1);
                     let ci = cy * cw + cx;
-                    semi_planar.write(&mut dst, n + 2 * ci, depth.get(su));
-                    semi_planar.write(&mut dst, n + 2 * ci + 1, depth.get(sv));
+                    semi_planar.write(&mut dst, n + 2 * ci, chroma_depth.get(su));
+                    semi_planar.write(&mut dst, n + 2 * ci + 1, chroma_depth.get(sv));
                 }
             }
             dst.into_boxed_slice()
@@ -1278,10 +1331,10 @@ fn from_hub(
                     // an odd width's last group repeats the edge luma
                     let right = (left + 1).min(row * w + w - 1);
                     let group = row * stride + cx * YUYV_GROUP_BYTES;
-                    dst[group] = depth.get(y[left]) as u8;
-                    dst[group + 1] = depth.get(su) as u8;
-                    dst[group + 2] = depth.get(y[right]) as u8;
-                    dst[group + 3] = depth.get(sv) as u8;
+                    dst[group] = luma_depth.get(y[left]) as u8;
+                    dst[group + 1] = chroma_depth.get(su) as u8;
+                    dst[group + 2] = luma_depth.get(y[right]) as u8;
+                    dst[group + 3] = chroma_depth.get(sv) as u8;
                 }
             }
             dst.into_boxed_slice()
@@ -1294,7 +1347,6 @@ fn from_hub(
             let planes = planar_planes(f, w, h);
             let mut dst = vec![0u8; frame_byte_size(f, w as u32, h as u32)];
             let mut wr = |off: usize, idx: usize, val: i32| {
-                let val = depth.get(val);
                 if bps == 2 {
                     let b = (val as u16).to_le_bytes();
                     dst[off + idx * 2] = b[0];
@@ -1304,15 +1356,15 @@ fn from_hub(
                 }
             };
             for (i, &val) in y.iter().enumerate() {
-                wr(planes[0].0, i, val);
+                wr(planes[0].0, i, luma_depth.get(val));
             }
             let (_, cw, chh) = planes[1];
             for cy in 0..chh {
                 for cx in 0..cw {
                     let (su, sv) = avg_chroma(u, v, w, h, cx, cy, hs, vs);
                     let ci = cy * cw + cx;
-                    wr(planes[1].0, ci, su);
-                    wr(planes[2].0, ci, sv);
+                    wr(planes[1].0, ci, chroma_depth.get(su));
+                    wr(planes[2].0, ci, chroma_depth.get(sv));
                 }
             }
             if let Some(plane) = f.alpha_plane() {
@@ -1592,7 +1644,7 @@ fn gbr10_to_rgba(
     h: usize,
     depth: &mut DepthTable,
 ) -> Box<[u8]> {
-    depth.set(TEN_BIT_SAMPLE_BITS as u8, 8);
+    depth.set(TEN_BIT_SAMPLE_BITS as u8, 8, DepthScale::Stretch);
     let offsets = gbr10_rgb_offsets(w, h);
     let channels = rgba_channel_offsets(to);
     let mut dst = vec![u8::MAX; w * h * 4];
@@ -1612,7 +1664,7 @@ fn rgba_to_gbr10(
     h: usize,
     depth: &mut DepthTable,
 ) -> Box<[u8]> {
-    depth.set(8, TEN_BIT_SAMPLE_BITS as u8);
+    depth.set(8, TEN_BIT_SAMPLE_BITS as u8, DepthScale::Stretch);
     let offsets = gbr10_rgb_offsets(w, h);
     let channels = rgba_channel_offsets(from);
     let mut dst = vec![0u8; frame_byte_size(RawVideoFormat::Gbr10Le, w as u32, h as u32)];
@@ -2263,7 +2315,7 @@ mod tests {
     }
 
     #[test]
-    fn p010_nv12_rescale_matches_the_full_range_depth_scale() {
+    fn p010_nv12_rescale_shifts_every_sample() {
         let words = |samples: &[u16]| -> Vec<u8> {
             samples
                 .iter()
@@ -2281,7 +2333,7 @@ mod tests {
             2,
             Colorimetry::UNKNOWN,
         );
-        let expected = ten_bit.map(|sample| scale_depth(sample as i32, 10, 8) as u8);
+        let expected = [0u8, 1, 128, 255, 1, 255];
         assert_eq!(&nv12[..], &expected[..]);
         let back = convert(
             &nv12,
@@ -2291,7 +2343,7 @@ mod tests {
             2,
             Colorimetry::UNKNOWN,
         );
-        let widened = expected.map(|sample| (scale_depth(sample as i32, 8, 10) as u16) << 6);
+        let widened = [0u16, 4, 512, 1020, 4, 1020].map(|sample| sample << 6);
         assert_eq!(&back[..], &words(&widened)[..]);
     }
 
@@ -2433,10 +2485,102 @@ mod tests {
         assert_eq!(widened, [0x0FFF, 0x0808, 0x0010, 0]);
     }
 
+    // one row of 4:4:4 samples, the same codes in each plane
+    fn rescaled(
+        codes: &[u16],
+        (from, to): (RawVideoFormat, RawVideoFormat),
+        range: ColorRange,
+    ) -> [Vec<u16>; 3] {
+        let wide = |format: RawVideoFormat| format.bytes_per_sample() == 2;
+        let plane: Vec<u8> = codes
+            .iter()
+            .flat_map(|code| code.to_le_bytes()[..from.bytes_per_sample()].to_vec())
+            .collect();
+        let colorimetry = Colorimetry {
+            range,
+            ..Colorimetry::UNKNOWN
+        };
+        let converted = convert(&plane.repeat(3), from, to, codes.len(), 1, colorimetry);
+        let samples: Vec<u16> = match wide(to) {
+            true => converted
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|sample| u16::from_le_bytes(*sample))
+                .collect(),
+            false => converted.iter().map(|&sample| u16::from(sample)).collect(),
+        };
+        [0, 1, 2].map(|plane| samples[plane * codes.len()..][..codes.len()].to_vec())
+    }
+
+    // the outputs are what ffmpeg 8 writes with `-sws_dither none`
+    #[test]
+    fn depth_changes_give_the_codes_ffmpeg_gives() {
+        const EIGHT: RawVideoFormat = RawVideoFormat::I444;
+        const TEN: RawVideoFormat = RawVideoFormat::I444p10;
+        const TWELVE: RawVideoFormat = RawVideoFormat::I444p12;
+        type Case<'a> = (
+            (RawVideoFormat, RawVideoFormat),
+            &'a [u16],
+            &'a [u16],
+            &'a [u16],
+        );
+        // the formats, the input, then the output as shifted samples and as full range luma
+        let cases: [Case; 6] = [
+            (
+                (EIGHT, TEN),
+                &[16, 100, 128, 200, 235, 255],
+                &[64, 400, 512, 800, 940, 1020],
+                &[64, 401, 514, 803, 943, 1023],
+            ),
+            (
+                (EIGHT, TWELVE),
+                &[16, 100, 128, 200, 235, 255],
+                &[256, 1600, 2048, 3200, 3760, 4080],
+                &[257, 1606, 2056, 3212, 3774, 4095],
+            ),
+            (
+                (TEN, EIGHT),
+                &[65, 513, 514, 940, 942, 1023],
+                &[16, 128, 129, 235, 236, 255],
+                &[16, 128, 129, 235, 236, 255],
+            ),
+            (
+                (TWELVE, EIGHT),
+                &[257, 2049, 2056, 3761, 3768, 4095],
+                &[16, 128, 129, 235, 236, 255],
+                &[16, 128, 129, 235, 236, 255],
+            ),
+            (
+                (TEN, TWELVE),
+                &[65, 401, 513, 801, 941, 1023],
+                &[260, 1604, 2052, 3204, 3764, 4092],
+                &[260, 1605, 2054, 3207, 3767, 4095],
+            ),
+            (
+                (TWELVE, TEN),
+                &[257, 1601, 2050, 3201, 3761, 4095],
+                &[64, 400, 513, 800, 940, 1023],
+                &[64, 400, 513, 800, 940, 1023],
+            ),
+        ];
+        for (formats, input, shifted, full_luma) in cases {
+            for range in [ColorRange::Unknown, ColorRange::Limited] {
+                assert_eq!(rescaled(input, formats, range), [shifted; 3], "{formats:?}");
+            }
+            let [luma, u, v] = rescaled(input, formats, ColorRange::Full);
+            assert_eq!([u, v], [shifted; 2], "{formats:?} full range chroma");
+            // ffmpeg repeats the high bits instead of multiplying, one code off at most
+            for (code, expected) in luma.iter().zip(full_luma) {
+                assert!(code.abs_diff(*expected) <= 1, "{formats:?} {luma:?}");
+            }
+        }
+    }
+
     #[test]
     fn hub_scales_depth_8_to_10() {
-        // 2x2 I420 (8-bit): luma all 255, chroma 128. Converting to I420p10 scales
-        // each sample to 10-bit full range (luma 255 -> 1023) as little-endian u16.
+        // 2x2 I420 (8-bit): luma all 255, chroma 128. Converting to I420p10 shifts
+        // each untagged sample up by two bits (luma 255 -> 1020) as little-endian u16.
         let src = vec![255u8, 255, 255, 255, 128, 128];
         let out = convert(
             &src,
@@ -2448,7 +2592,7 @@ mod tests {
         );
         assert_eq!(out.len(), (4 + 1 + 1) * 2);
         let rd = |o: usize| u16::from_le_bytes([out[o], out[o + 1]]);
-        assert_eq!(rd(0), 1023, "luma 255 -> 10-bit 1023");
+        assert_eq!(rd(0), 1020, "luma 255 -> 10-bit 1020");
     }
 
     #[test]

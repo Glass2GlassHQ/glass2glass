@@ -114,6 +114,7 @@ impl YuvToRgbWeights {
 /// limited-range numbers those paths always used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct YuvRgbMatrix {
+    pub(crate) full_range: bool,
     luma_from_rgb: [i32; 3],
     cb_from_rgb: [i32; 3],
     cr_from_rgb: [i32; 3],
@@ -142,6 +143,7 @@ impl YuvRgbMatrix {
 
         let weights = YuvToRgbWeights::new(colorimetry);
         Self {
+            full_range: conversion.full_range,
             luma_from_rgb: [
                 round_to_i32(luma_scale * kr),
                 round_to_i32(luma_scale * kg),

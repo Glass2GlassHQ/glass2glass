@@ -734,6 +734,8 @@ full-resolution planes of 10-bit little-endian samples, ffmpeg's `gbrp10le`.
 `videoconvert` repacks r210 to and from it without loss, and converts it to and
 from every other format through 8-bit RGBA. The CPU paths take odd sizes on that
 layout.
+Between bit depths `videoconvert` shifts limited range luma and all chroma, as ffmpeg
+does, and stretches RGB and full range luma to the target's highest code.
 `videoconvert` and `colorspace` average an edge chroma sample over the pixels
 inside the picture and give the last luma column or row the last chroma sample on
 the way back. `videoscale` and `videoconvertscale` map chroma positions through
