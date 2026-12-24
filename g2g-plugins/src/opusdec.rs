@@ -568,9 +568,13 @@ impl OpusDec {
         timing: FrameTiming,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
+        // container timestamps count the pre-skip the decoder drops
+        let pts_ns = timing
+            .pts_ns
+            .saturating_sub(ticks_to_ns(u64::from(self.pre_skip), OPUS_RATE_HZ));
         let Some((timing, pcm)) = clip_pcm_to_segment(
             &self.segment,
-            timing,
+            FrameTiming { pts_ns, ..timing },
             pcm,
             self.bytes_per_sample(),
             OPUS_RATE_HZ,
@@ -578,13 +582,8 @@ impl OpusDec {
         else {
             return Ok(());
         };
-        // container timestamps count the pre-skip the decoder drops
-        let pts_ns = timing
-            .pts_ns
-            .saturating_sub(ticks_to_ns(u64::from(self.pre_skip), OPUS_RATE_HZ));
         let timing = FrameTiming {
-            pts_ns,
-            dts_ns: pts_ns,
+            dts_ns: timing.pts_ns,
             ..timing
         };
         let new_caps = self.output_caps();

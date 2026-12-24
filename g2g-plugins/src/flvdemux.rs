@@ -55,7 +55,7 @@ use crate::audioframe::{ac3_header, eac3_access_unit};
 use crate::av1parse::{has_sequence_header, parse_av1c_config};
 use crate::avidemux::{is_pcm, pcm_alternatives};
 use crate::bereader::{take_be_u16, take_be_u32};
-use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SharedSegment, TailRead};
 use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
 use crate::flv::{
     tail_duration_ns, ConfiguredUnit, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK,
@@ -545,6 +545,8 @@ impl FlvDemux {
             if !self.emitter.carries(u) {
                 continue;
             }
+            let preroll_ns = decoder_preroll_ns(&FlvDemux::output_caps(self.emitter.stream));
+            self.seek.set_preroll_ns(0, preroll_ns);
             // M362 seek: hold units from the keyframe at/before the target (the
             // FLV frame-type flag) until the target, then a fresh segment and them.
             let admitted =
@@ -900,6 +902,8 @@ impl FlvDemuxN {
             let Some(port) = self.emitters.iter().position(|e| e.carries(unit)) else {
                 continue;
             };
+            let preroll_ns = decoder_preroll_ns(&FlvDemux::output_caps(self.emitters[port].stream));
+            self.seek.set_preroll_ns(port, preroll_ns);
             let admitted = self.seek.admit_reordered(
                 port,
                 unit.pts_ns(),

@@ -856,7 +856,9 @@ from the last keyframe at or before the target and, when the first unit with pts
 or after the target arrives, hands them back with a `Segment` starting at the
 target. The keyframe test follows decode order and the release follows pts, so
 reordered B-frames below the target still go out and the decoder's segment check
-drops them. A run of more than 1024 units without a keyframe releases early under
+drops them. An Opus port keeps 500 ms ahead of the target and a Vorbis port 200 ms
+(`decoder_preroll_ns`), from which their decoders give the samples of an uninterrupted
+decode, and an index lookup aims that much earlier (`m3397_opus_vorbis_preroll`). A run of more than 1024 units without a keyframe releases early under
 the same segment. That is correct
 for any container without an index, being a re-scan, with an index-derived offset a
 later optimization.

@@ -42,7 +42,7 @@ use g2g_core::{
     StreamType, SubPictureFormat, Tag, TagList, TagScope, VideoCodec,
 };
 
-use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
+use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, TailRead};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::mpegts::{
     latest_pts_90khz, ticks_90khz_to_ns, unwrap_metadata_au_cells, EitSlot, EsUnit, TsDemuxer,
@@ -1703,6 +1703,8 @@ impl TsDemuxN {
             .last_stamp
             .map_or((0, 0), |stamp| (stamp.pts_ns, stamp.dts_ns));
         let keyframe = is_keyframe(stream, &u.data);
+        self.seek
+            .set_preroll_ns(port, decoder_preroll_ns(&output_caps(stream)));
         let admitted = self
             .seek
             .admit_reordered(port, position_ns, decode_ns, keyframe, u);

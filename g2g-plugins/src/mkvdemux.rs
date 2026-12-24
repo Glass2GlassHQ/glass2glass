@@ -59,7 +59,7 @@ use crate::outputselector::push_to_every_port;
 use crate::streamtags::{tags_packet, HeldTags};
 
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
-use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment};
+use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SharedSegment};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
 use crate::openingunits::{OpeningUnits, UnitPlace};
@@ -210,7 +210,9 @@ impl CuePrefetch {
             } => {
                 demux.push_data(slice);
                 if !demux.cues().is_empty() {
-                    let off = demux.cue_seek_offset(target_pts_ns).unwrap_or(0);
+                    let off = demux
+                        .cue_seek_offset(seek.decode_start_ns(target_pts_ns))
+                        .unwrap_or(0);
                     seek.begin_indexed_seek(target_pts_ns, off);
                     *self = CuePrefetch::Idle;
                 }
@@ -736,6 +738,8 @@ impl MkvDemux {
         let expected = selected_track.as_slice();
         let place = |f: &crate::matroska::MkvFrame| opening_place(f, expected);
         let places = frames.iter().filter_map(place).collect();
+        let preroll_ns = decoder_preroll_ns(&Self::output_caps(self.stream));
+        self.seek.set_preroll_ns(0, preroll_ns);
         for f in self.opening.pass(frames, expected, places, ended) {
             self.seek.note_stream_start(f.pts_ns);
             if Some(f.track) != selected_track {
@@ -1965,6 +1969,10 @@ impl MkvDemuxN {
     ) -> Result<(), G2gError> {
         // gst's matroskademux counts on a cue being stored less than this behind the other tracks
         const TEXT_LAG_NS: u64 = 500_000_000;
+        for (port, &stream) in self.ports.iter().enumerate() {
+            let preroll_ns = decoder_preroll_ns(&MkvDemux::output_caps(stream));
+            self.seek.set_preroll_ns(port, preroll_ns);
+        }
         for f in self.past_opening(ended) {
             self.seek.note_track_unit(f.track, f.pts_ns);
             let pts_ns = f.pts_ns;

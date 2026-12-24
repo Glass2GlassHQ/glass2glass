@@ -47,7 +47,7 @@ use g2g_core::{
 };
 
 use crate::cenc::FileWindow;
-use crate::demuxseek::{with_stream_time, Admitted, DemuxSeek};
+use crate::demuxseek::{decoder_preroll_ns, with_stream_time, Admitted, DemuxSeek};
 use crate::demuxstreams::{confirm_selection, map_ports, take_selection};
 #[cfg(feature = "mp4-cenc")]
 use crate::fmp4::SampleDecrypt;
@@ -905,6 +905,7 @@ impl Mp4DemuxN {
             let track_id = track.track_id;
             if self.port_track_ids[port] != Some(track_id) {
                 let caps = nego_caps(&track.kind).0;
+                self.seek.set_preroll_ns(port, decoder_preroll_ns(&caps));
                 self.ports[port] = PortTrack::Track(Mp4Port { track_id, caps });
                 self.port_track_ids[port] = Some(track_id);
                 self.announced[port] = false; // re-emit caps for the new track
@@ -1067,6 +1068,11 @@ impl Mp4DemuxN {
             self.post_stream_collection(tracks);
         }
         self.apply_stream_selection(tracks);
+        for (port, track_id) in self.port_track_ids.iter().enumerate() {
+            let track = tracks.iter().find(|t| Some(t.track_id) == *track_id);
+            let preroll_ns = track.map_or(0, |t| decoder_preroll_ns(&nego_caps(&t.kind).0));
+            self.seek.set_preroll_ns(port, preroll_ns);
+        }
         self.announce_tags(tracks);
         Ok(())
     }
