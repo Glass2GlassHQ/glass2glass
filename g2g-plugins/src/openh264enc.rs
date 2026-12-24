@@ -166,6 +166,11 @@ fn set_slice_count(encoder: &mut Encoder, settings: &Settings) -> Result<(), G2g
     Ok(())
 }
 
+// H.264 crops a 4:2:0 picture in steps of two samples, so OpenH264 drops an odd last column and row
+fn coded_size(size: u32) -> u32 {
+    size & !1
+}
+
 pub struct OpenH264Enc {
     settings: Settings,
     width: u32,
@@ -233,10 +238,14 @@ impl OpenH264Enc {
     }
 
     fn output_caps(width: Dim, height: Dim, framerate: Rate, pixel_aspect: PixelAspect) -> Caps {
+        let coded = |size: Dim| match size {
+            Dim::Fixed(size) => Dim::Fixed(coded_size(size)),
+            size => size,
+        };
         Caps::CompressedVideo {
             codec: VideoCodec::H264,
-            width,
-            height,
+            width: coded(width),
+            height: coded(height),
             framerate,
             colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect,
@@ -273,6 +282,7 @@ impl OpenH264Enc {
 
     fn encode(&mut self, i420: &[u8], pts_ns: u64) -> Result<Option<Vec<u8>>, G2gError> {
         let format = RawVideoFormat::I420;
+        let (coded_width, coded_height) = (coded_size(self.width), coded_size(self.height));
         let plane = |index: usize| -> Result<&[u8], G2gError> {
             let offset = format
                 .plane_offset(index, self.width, self.height)
@@ -282,7 +292,7 @@ impl OpenH264Enc {
                 .plane_stride(index, self.width)
                 .ok_or(G2gError::CapsMismatch)?;
             let rows = format
-                .plane_rows(index, self.height)
+                .plane_rows(index, coded_height)
                 .ok_or(G2gError::CapsMismatch)?;
             let length = usize::try_from(u64::from(stride) * u64::from(rows))
                 .map_err(|_| G2gError::CapsMismatch)?;
@@ -297,7 +307,7 @@ impl OpenH264Enc {
         };
         let source = YUVSlices::new(
             (plane(0)?, plane(1)?, plane(2)?),
-            (self.width as usize, self.height as usize),
+            (coded_width as usize, coded_height as usize),
             (stride(0)?, stride(1)?, stride(2)?),
         );
         let timestamp = if pts_ns == FrameTiming::PTS_NONE {
@@ -414,6 +424,9 @@ impl AsyncElement for OpenH264Enc {
         else {
             return Err(G2gError::CapsMismatch);
         };
+        if coded_size(*width) == 0 || coded_size(*height) == 0 {
+            return Err(G2gError::CapsMismatch);
+        }
         let picture = |enc: &Self| {
             (
                 enc.width,
@@ -667,10 +680,14 @@ mod tests {
     const MAX_MEAN_LUMA_ERROR: f64 = 2.0;
 
     fn i420_caps() -> Caps {
+        i420_caps_of(WIDTH, HEIGHT)
+    }
+
+    fn i420_caps_of(width: u32, height: u32) -> Caps {
         Caps::RawVideo {
             format: RawVideoFormat::I420,
-            width: Dim::Fixed(WIDTH),
-            height: Dim::Fixed(HEIGHT),
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
             framerate: Rate::Fixed(30 << 16),
             interlace: Interlace::Progressive,
             colorimetry: Colorimetry::UNKNOWN,
@@ -753,6 +770,49 @@ mod tests {
                 "frame {index}: mean luma error {mean_error}"
             );
         }
+    }
+
+    #[test]
+    fn an_odd_size_loses_its_last_column_and_row() {
+        // luma 16 to 215 across the picture, one chroma value per plane
+        let (width, height) = (WIDTH + 1, HEIGHT + 1);
+        let chroma_samples = (width.div_ceil(2) * height.div_ceil(2)) as usize;
+        let luma_at = |column: u32| (16 + column * 3) as u8;
+        let mut pixels: Vec<u8> = (0..height).flat_map(|_| (0..width).map(luma_at)).collect();
+        pixels.extend(core::iter::repeat_n(90u8, chroma_samples));
+        pixels.extend(core::iter::repeat_n(180u8, chroma_samples));
+        let frame = Frame::from_system_bytes(pixels, FrameTiming::default(), 0);
+        let encoded = run_packets(
+            &mut OpenH264Enc::new(),
+            &i420_caps_of(width, height),
+            [PipelinePacket::DataFrame(frame)],
+        );
+        let coded_caps = OpenH264Enc::output_caps(
+            Dim::Fixed(WIDTH),
+            Dim::Fixed(HEIGHT),
+            Rate::Fixed(30 << 16),
+            PixelAspect::Any,
+        );
+        assert!(
+            matches!(&encoded.packets[0], PipelinePacket::CapsChanged(caps) if *caps == coded_caps),
+            "{:?}",
+            encoded.packets[0]
+        );
+        let access_units = encoded.packets.into_iter().skip(1);
+        let decoded = run_packets(&mut OpenH264Dec::new(), &coded_caps, access_units);
+        let picture = &frame_payloads(&decoded.packets)[0];
+        let luma_size = (WIDTH * HEIGHT) as usize;
+        assert_eq!(picture.len(), luma_size * 3 / 2);
+        for (index, &luma) in picture[..luma_size].iter().enumerate() {
+            let expected = luma_at(index as u32 % WIDTH);
+            assert!(
+                luma.abs_diff(expected) <= 6,
+                "luma sample {index}: {luma}, not {expected}"
+            );
+        }
+        let (u, v) = picture[luma_size..].split_at(luma_size / 4);
+        assert!(u.iter().all(|sample| sample.abs_diff(90) <= 4), "{u:?}");
+        assert!(v.iter().all(|sample| sample.abs_diff(180) <= 4), "{v:?}");
     }
 
     struct KeyframeRequestSink {
