@@ -235,6 +235,9 @@ pub struct RtspResponder {
     ingest_codec: Option<VideoCodec>,
 }
 
+// each announced track gets two UDP sockets
+const MAX_ANNOUNCED_TRACKS: usize = 16;
+
 /// Default RTSP session timeout (RFC 2326 §12.37's default).
 pub const DEFAULT_SESSION_TIMEOUT_SECS: u32 = 60;
 
@@ -393,6 +396,12 @@ impl RtspResponder {
                     return (self.respond(req.cseq, "200 OK", &[], b""), RtspEvent::None);
                 };
                 let announced = tracks_of(sdp);
+                if announced.len() > MAX_ANNOUNCED_TRACKS {
+                    return (
+                        self.respond(req.cseq, "413 Request Entity Too Large", &[], b""),
+                        RtspEvent::None,
+                    );
+                }
                 let codec = announced.iter().find_map(|track| match track.media.as_ref()?.caps {
                     Caps::CompressedVideo { codec, .. } => Some(codec),
                     _ => None,

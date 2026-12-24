@@ -245,7 +245,7 @@ impl RtspServerSrc {
                 // Anyone connecting during the handshake is refused too, so a
                 // second publisher never waits in the backlog.
                 let session = tokio::select! {
-                    r = handshake(control, server.responder(VIDEO_PORT), &activity) => r?,
+                    session = handshake(control, server.responder(VIDEO_PORT), &activity) => session,
                     _ = inactive_for(&activity, timeout_ns) => None,
                     _ = refuse_extras(&listener, &refused) => unreachable!("refusal never ends"),
                 };

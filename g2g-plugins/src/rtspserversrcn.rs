@@ -246,7 +246,7 @@ async fn publisher_worker(
         };
         activity.set(g2g_core::metrics::monotonic_ns());
         let session = tokio::select! {
-            r = handshake(control, server.responder(first_port), &activity) => r?,
+            session = handshake(control, server.responder(first_port), &activity) => session,
             _ = inactive_for(&activity, timeout_ns) => None,
         };
         let Some(session) = session else {
