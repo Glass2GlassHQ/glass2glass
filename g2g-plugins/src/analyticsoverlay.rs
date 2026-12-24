@@ -529,7 +529,8 @@ pub(crate) fn caption_bar_origin(
     frame_w: i32,
 ) -> (i32, i32) {
     let bar_x = x0.min((frame_w - bar_w).max(0)).max(0);
-    let bar_y = if y0 - bar_h >= 0 { y0 - bar_h } else { y0 };
+    let above = y0.saturating_sub(bar_h);
+    let bar_y = if above >= 0 { above } else { y0 };
     (bar_x, bar_y)
 }
 
@@ -905,12 +906,18 @@ impl AnalyticsOverlay {
         let Some((x0, y0, x1, y1)) = pixel_rect(painted.segmentation.bbox, w, h) else {
             return;
         };
-        let (span_w, span_h) = ((x1 - x0 + 1) as u32, (y1 - y0 + 1) as u32);
+        let (span_w, span_h) = (
+            u64::from(x1.abs_diff(x0)) + 1,
+            u64::from(y1.abs_diff(y0)) + 1,
+        );
+        let sample_at = |inside: u32, samples: u32, span: u64| {
+            (u64::from(inside) * u64::from(samples) / span) as u32
+        };
         let color = palette_color(painted.palette_index);
         for y in y0.max(0)..=y1.min(h - 1) {
-            let j = (y - y0) as u32 * mask.height() / span_h;
+            let j = sample_at(y.abs_diff(y0), mask.height(), span_h);
             for x in x0.max(0)..=x1.min(w - 1) {
-                let i = (x - x0) as u32 * mask.width() / span_w;
+                let i = sample_at(x.abs_diff(x0), mask.width(), span_w);
                 let coverage = mask.sample(i, j).unwrap_or(0) as u32;
                 if coverage == 0 {
                     continue;
@@ -928,8 +935,8 @@ impl AnalyticsOverlay {
 pub(crate) fn pixel_rect(bbox: BBox, w: i32, h: i32) -> Option<(i32, i32, i32, i32)> {
     let x0 = (bbox.x * w as f32 + 0.5) as i32;
     let y0 = (bbox.y * h as f32 + 0.5) as i32;
-    let x1 = ((bbox.x + bbox.w) * w as f32 + 0.5) as i32 - 1;
-    let y1 = ((bbox.y + bbox.h) * h as f32 + 0.5) as i32 - 1;
+    let x1 = (((bbox.x + bbox.w) * w as f32 + 0.5) as i32).saturating_sub(1);
+    let y1 = (((bbox.y + bbox.h) * h as f32 + 0.5) as i32).saturating_sub(1);
     if x1 < x0 || y1 < y0 {
         return None;
     }
