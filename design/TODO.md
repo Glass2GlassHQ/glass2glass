@@ -509,9 +509,8 @@ unless it says otherwise.
   tags of an Opus file.
 - **Tags in the stream:** `matroskamux` and fragmented `mp4mux` write the tags that
   arrive after the header, as in a remux of a Matroska file whose `Tags` element is
-  behind the clusters. A branch attached to a running graph gets the tags sent
-  before it was attached. A stream selection during a run sends the tags of
-  the newly selected track. `dashsink` writes the tags of its inputs.
+  behind the clusters. A stream selection during a run sends the tags of the newly
+  selected track. `dashsink` writes the tags of its inputs.
 - **ReplayGain analysis:** `rganalysis forced=false`, which skips a track
   that already has gain tags, and an album gain for the items of a
   `uriplaylistbin`, which reach `rganalysis` as one track.
