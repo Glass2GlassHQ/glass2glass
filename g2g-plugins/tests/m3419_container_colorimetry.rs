@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use collect_sink::{feed_in_chunks, CollectSink};
 use g2g_core::{AsyncElement, ByteStreamEncoding, Caps, Colorimetry, PipelinePacket, PropValue};
+use g2g_plugins::flvdemux::FlvDemux;
 use g2g_plugins::mkvdemux::MkvDemux;
 use g2g_plugins::mp4demux::Mp4Demux;
 use launch::{launch, launch_path, registry, try_run};
@@ -125,6 +126,20 @@ async fn containers_keep_the_colorimetry_of_every_codec() {
                 assert_eq!(read, expected, "{line}, {colorimetry}");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn flv_keeps_the_colorimetry_of_vp9() {
+    let clip = red_clip("flv.yuv");
+    let file = TemporaryFile::new("vp9.flv");
+    for colorimetry in ["bt709", "1:6:14:7", "2:4:0:1"] {
+        let expected = Colorimetry::from_gst_string(colorimetry).unwrap();
+        let line = "vp9enc ! vp9parse ! eflvmux";
+        mux(&clip.0, colorimetry, line, &file.0).await;
+        let container = ByteStreamEncoding::Flv;
+        let read = demuxed_colorimetry(FlvDemux::new(), container, "vp9", &file.0).await;
+        assert_eq!(read, expected, "{colorimetry}");
     }
 }
 

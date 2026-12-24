@@ -239,6 +239,21 @@ pub(crate) fn parse_keyframe(packet: &[u8]) -> Option<Vp9KeyFrame> {
     })
 }
 
+pub(crate) fn vpcc_colorimetry(vpcc: &[u8]) -> Option<g2g_core::Colorimetry> {
+    const FULL_RANGE_FLAG: u8 = 1;
+    // version 0 has other fields at these places
+    let [1, _, _, _, _profile, _level, depth_chroma_range, primaries, transfer, matrix, ..] = vpcc
+    else {
+        return None;
+    };
+    Some(g2g_core::Colorimetry::from_cicp(
+        *primaries,
+        *transfer,
+        *matrix,
+        depth_chroma_range & FULL_RANGE_FLAG != 0,
+    ))
+}
+
 pub(crate) fn color_space_cicp(color_space: u32) -> Option<[u8; 3]> {
     // CICP primaries, transfer and matrix of the presets gst's vp9parse picks
     match color_space {

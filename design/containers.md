@@ -1117,9 +1117,9 @@ The QuickTime `nclc` form of `colr` has no range, which stays unknown, and so do
 point g2g has no name for. The container counts over the bitstream, as in gst and in
 ISO/IEC 14496-12, and a parser fills the fields the container leaves unknown. ffmpeg
 does the opposite for codecs whose bitstream states the colour. Where a `colr` and a
-`vpcC` differ, the `colr` counts, as in ffmpeg. gst takes the `vpcC`. `ffmpegdec` keeps
-the BT.601 matrix for motion JPEG, which JFIF fixes. The test is
-`m3419_container_colorimetry`.
+`vpcC` differ, the `colr` counts, as in ffmpeg. gst takes the `vpcC`. `mjpegdec` gives
+the JFIF colours whatever the container states. `flvdemux` takes the colours of the
+`vpcC` of a VP9 track. The test is `m3419_container_colorimetry`.
 
 ### Matroska tags
 

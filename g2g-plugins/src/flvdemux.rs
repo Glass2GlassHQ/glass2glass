@@ -66,6 +66,7 @@ use crate::openingunits::{OpeningUnits, UnitPlace};
 use crate::opusparse::{parse_opus_head, OPUS_RATE_HZ};
 use crate::outputselector::push_to_every_port;
 use crate::streamtags::{announced, send_held, HeldTags};
+use crate::vp9parse::vpcc_colorimetry;
 
 /// Which elementary stream an [`FlvDemux`] instance forwards. An FLV stream
 /// interleaves one video and one audio track; this element has one output pad, so
@@ -218,6 +219,15 @@ impl StreamEmitter {
             FlvTrack::Video => {
                 self.video_init = video_init(codec, &config);
                 self.need_param_sets = true;
+                if codec == FlvCodec::Vp9 {
+                    if let Some(stated) = vpcc_colorimetry(&config) {
+                        let mut caps = FlvDemux::output_caps(self.stream);
+                        if let Caps::CompressedVideo { colorimetry, .. } = &mut caps {
+                            *colorimetry = stated;
+                        }
+                        self.unannounced_caps = Some(caps);
+                    }
+                }
             }
             FlvTrack::Audio => {
                 // FLV carries FLAC's STREAMINFO body, and the decoders take the native header

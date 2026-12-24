@@ -55,6 +55,7 @@ use crate::tilegridassembler::GridTile;
 use crate::uncompressedvideo::{
     aligned_rows_are_tight, copy_raw_video_frame, quicktime_raw_video, RawVideoStorage,
 };
+use crate::vp9parse::vpcc_colorimetry;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Header {
@@ -1328,21 +1329,6 @@ pub(crate) fn stated_colorimetry(children: &[u8]) -> Option<Colorimetry> {
         (Some(colr), Some(vpcc)) => Some(colr.intersect(&vpcc).unwrap_or(colr)),
         (colr, vpcc) => colr.or(vpcc),
     }
-}
-
-fn vpcc_colorimetry(vpcc: &[u8]) -> Option<Colorimetry> {
-    const FULL_RANGE_FLAG: u8 = 1;
-    // version 0 has other fields at these places
-    let [1, _, _, _, _profile, _level, depth_chroma_range, primaries, transfer, matrix, ..] = vpcc
-    else {
-        return None;
-    };
-    Some(Colorimetry::from_cicp(
-        *primaries,
-        *transfer,
-        *matrix,
-        depth_chroma_range & FULL_RANGE_FLAG != 0,
-    ))
 }
 
 // None for a colr that carries an ICC profile instead of code points
