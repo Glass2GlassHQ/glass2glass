@@ -1744,7 +1744,10 @@ shared area that is reused once every client has acknowledged it. The protocol h
 no caps or timestamps, so `shmsrc` declares its caps and `is-live=true` stamps
 frames at arrival. `shmpipe.rs` has the commands and the allocator, `shmposix.rs`
 the unix socket and POSIX shared memory, `shmwindows.rs` the named pipe and the
-file mapping.
+file mapping. At EOS the sink waits up to 2 s for the last acknowledgements and then
+closes the channel. It announces the end of the area only when every buffer came
+back: gst's `filesink` keeps the last one, and gst's `shmsrc` crashes when it frees a
+buffer of a closed area.
 
 GStreamer has no `shm` plugin on Windows, so both ends there are g2g. Its
 `win32ipcvideosink` uses a different protocol. `socket-path` is a pipe name, with
