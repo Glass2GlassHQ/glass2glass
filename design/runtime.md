@@ -604,9 +604,15 @@ presentation time across the Periods for DASH (a segment's time plus its Period'
 Period holding the target, then the segment. A TS segment's PTS carry the encoder's own start, 1.4 s for ffmpeg. So the
 source sends its post-flush `Segment` with the first media it fetches after the
 seek, once it has read the earliest PTS in it, with the same reader the demuxer uses
-(`tsdemux::earliest_pts_ns`, `fmp4::earliest_fragment_pts_ns`). `start` is the
+(`tsdemux::earliest_pts_ns`, `InitTimestamps::earliest_presentation_ns`). `start` is the
 target moved onto those timestamps and `time` is the target itself, so the sink
-clips the frames before the target and reports positions in playlist time. A
+clips the frames before the target and reports positions in playlist time. For fMP4 the
+earliest time is the one any track presents after its edit list, on the timeline the tracks
+share. `Mp4DemuxN` moves that `Segment` to each port by the media the track's edit list
+skips, as it does with the segment of a seek it serves itself, and keeps its `time` and
+`base`. `fmp4demux` leaves edit lists out of its timestamps and moves the `Segment` back to
+media time (`m3392_adaptive_fmp4_segments`). gst's `hlsdemux2` and `dashdemux2` ignore the
+edit lists. A
 segment with no readable timestamp keeps the `Segment` on playlist time, with a
 warning. At an HLS `#EXT-X-DISCONTINUITY` and a DASH Period boundary the source sends a `Segment` the same way, its
 `base` the playlist time played since the first media out or the last seek, so

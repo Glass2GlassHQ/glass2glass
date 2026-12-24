@@ -103,11 +103,12 @@ pub(crate) fn presentation_after(first_pts_ns: u64, priming_ns: u64) -> Segment 
 }
 
 // a segment on the timeline tracks share, moved to one track's timestamps
-pub(crate) fn shifted_by(segment: Segment, shift_ns: u64) -> Segment {
+pub(crate) fn shifted_by(segment: Segment, shift_ns: i128) -> Segment {
+    let shifted = |ns: u64| (i128::from(ns) + shift_ns).clamp(0, i128::from(u64::MAX)) as u64;
     Segment {
-        start: segment.start.saturating_add(shift_ns),
-        stop: segment.stop.map(|stop| stop.saturating_add(shift_ns)),
-        position: segment.position.saturating_add(shift_ns),
+        start: shifted(segment.start),
+        stop: segment.stop.map(shifted),
+        position: shifted(segment.position),
         ..segment
     }
 }

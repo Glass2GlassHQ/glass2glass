@@ -37,6 +37,7 @@ const TOLERANCE_NS: u64 = 11_112;
 pub(crate) struct FirstFrame {
     pub(crate) running_ns: u64,
     pub(crate) pts_ns: u64,
+    pub(crate) position_ns: Option<u64>,
 }
 
 // how long the video sink takes over each frame, none unless a test sets it
@@ -85,10 +86,11 @@ impl AsyncElement for FirstFrameClock {
                 let pts_ns = frame.timing.pts_ns;
                 if let Some(running_ns) = self.segment.to_running_time(pts_ns) {
                     let mut presented = PRESENTED.lock().unwrap();
-                    presented
-                        .entry(self.kind)
-                        .or_default()
-                        .push(FirstFrame { running_ns, pts_ns });
+                    presented.entry(self.kind).or_default().push(FirstFrame {
+                        running_ns,
+                        pts_ns,
+                        position_ns: self.segment.to_stream_time(pts_ns),
+                    });
                 }
             }
             _ => {}

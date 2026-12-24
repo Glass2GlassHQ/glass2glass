@@ -574,7 +574,6 @@ impl TilePlayback<'_> {
 
 #[derive(Debug, Clone, Copy)]
 struct BaseSpan {
-    earliest_pts_ns: u64,
     start_ns: u64,
     end_ns: u64,
 }
@@ -587,7 +586,6 @@ fn base_span(segments: &[u8], base: &TrackHeader) -> Option<BaseSpan> {
     samples
         .iter()
         .map(|sample| BaseSpan {
-            earliest_pts_ns: sample.timing.pts_ns,
             start_ns: sample.timing.dts_ns,
             end_ns: sample
                 .timing
@@ -595,7 +593,6 @@ fn base_span(segments: &[u8], base: &TrackHeader) -> Option<BaseSpan> {
                 .saturating_add(sample.timing.duration_ns),
         })
         .reduce(|span, sample| BaseSpan {
-            earliest_pts_ns: span.earliest_pts_ns.min(sample.earliest_pts_ns),
             start_ns: span.start_ns.min(sample.start_ns),
             end_ns: span.end_ns.max(sample.end_ns),
         })
@@ -609,18 +606,21 @@ fn fragment_track_ids(segments: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-// a tile track with no fragment gets one that states so, for the demuxer not to wait for it, and returns the base's first pts
-pub(crate) fn state_absent_tiles(segments: &mut Vec<u8>, tracks: &[TrackHeader]) -> Option<u64> {
-    let base_id = tracks.iter().find_map(|track| track.tile_base)?;
-    let base = tracks.iter().find(|track| track.track_id == base_id)?;
-    let span = base_span(segments, base)?;
+// a tile track with no fragment gets one that states so, for the demuxer not to wait for it
+pub(crate) fn state_absent_tiles(segments: &mut Vec<u8>, tracks: &[TrackHeader]) {
+    let Some(base_id) = tracks.iter().find_map(|track| track.tile_base) else {
+        return;
+    };
+    let base = tracks.iter().find(|track| track.track_id == base_id);
+    let Some(span) = base.and_then(|base| base_span(segments, base)) else {
+        return;
+    };
     let present = fragment_track_ids(segments);
     for tile in tracks {
         if tile.tile_base == Some(base_id) && !present.contains(&tile.track_id) {
             segments.extend(absent_track_fragment(tile, span.start_ns..span.end_ns));
         }
     }
-    Some(span.earliest_pts_ns)
 }
 
 #[cfg(test)]

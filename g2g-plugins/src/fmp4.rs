@@ -73,6 +73,9 @@ pub(crate) struct Header {
     pub(crate) cenc: Option<CencTrack>,
     pub(crate) pixel_aspect: PixelAspect,
     trex_defaults: SampleDefaults,
+    // media ticks ahead of what the edit list presents, and how long after the movie the track starts
+    media_start: u64,
+    delay_ns: u64,
 }
 
 /// In-place sample decryptor: given the crypto resolved for a sample (scheme, IV,
@@ -190,6 +193,9 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
         };
 
     let single_track = boxes(moov).filter(|(kind, _)| *kind == b"trak").count() == 1;
+    let edits = edit_list(trak);
+    // mvhd lays out its version and timescale the way mdhd does
+    let movie = find_box(moov, b"mvhd").and_then(|mvhd| read_mdhd(mvhd).ok());
     Ok(Header {
         fragment_track_id: (!single_track).then_some(tkhd.track_id),
         codec,
@@ -201,6 +207,10 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
         cenc: cenc_track(cenc, stbl)?,
         pixel_aspect: first_entry_pixel_aspect(entries),
         trex_defaults: trex_defaults(moov, tkhd.track_id),
+        media_start: edit_media_start(&edits),
+        delay_ns: movie.map_or(0, |movie| {
+            ticks_to_ns(leading_empty_ticks(&edits), movie.timescale)
+        }),
     })
 }
 
@@ -547,12 +557,6 @@ impl TrackHeader {
     // false for a track whose samples form pictures only with another track's
     pub(crate) fn stands_alone(&self) -> bool {
         self.tile_base.is_none() && !self.is_enhancement_layer
-    }
-
-    // what the edit list adds to a media time to present it
-    #[cfg(feature = "hls")]
-    pub(crate) fn edit_shift_ns(&self) -> i128 {
-        i128::from(self.delay_ns) - i128::from(ticks_to_ns(self.media_start, self.timescale))
     }
 
     // gst's qtdemux moves a track's segment by the shift its samples take, so A/V stay in sync
@@ -3111,6 +3115,14 @@ pub(crate) struct FragmentTrack<'a> {
 }
 
 impl Header {
+    // what the edit list adds to the sample times read with `fragment_starts` to present them
+    pub(crate) fn edit_shift_ns(&self, fragment_starts: &FragmentStarts) -> i128 {
+        let first = fragment_starts.0.first();
+        let shift = first.map_or(0, |start| start.composition_shift);
+        let media_start_ns = ticks_to_ns(self.media_start.saturating_add(shift), self.timescale);
+        i128::from(self.delay_ns) - i128::from(media_start_ns)
+    }
+
     pub(crate) fn fragment_track(&self) -> FragmentTrack<'_> {
         FragmentTrack {
             track_id: self.fragment_track_id,
@@ -3120,20 +3132,6 @@ impl Header {
             trex_defaults: self.trex_defaults,
         }
     }
-}
-
-// the pts fmp4demux stamps on the earliest presented sample of these fragments
-#[cfg(any(feature = "hls", feature = "dash"))]
-pub(crate) fn earliest_fragment_pts_ns(data: &[u8], header: &Header) -> Option<u64> {
-    let track = FragmentTrack {
-        cenc: None,
-        ..header.fragment_track()
-    };
-    parse_fragments(data, track, 0, &mut FragmentStarts::default(), None)
-        .ok()?
-        .iter()
-        .map(|sample| sample.pts_ns)
-        .min()
 }
 
 /// Split every sample of a single-track fMP4 out of its `mdat`, converting AVCC

@@ -767,8 +767,11 @@ impl MkvDemux {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         if let Some(seg) = admitted.segment {
-            out.push(PipelinePacket::Segment(shifted_by(seg, priming_ns)))
-                .await?;
+            out.push(PipelinePacket::Segment(shifted_by(
+                seg,
+                i128::from(priming_ns),
+            )))
+            .await?;
         }
         for f in admitted {
             // Stream start: map the first emitted timestamp to running time 0.

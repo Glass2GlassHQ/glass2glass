@@ -269,7 +269,7 @@ impl ItemTimeline {
         self.segment = Segment {
             base: self.item_start_ns.saturating_add(segment.base),
             time: segment.time.saturating_add(stream_time_ns(self.offset_ns)),
-            ..shifted_by(segment, self.offset_ns)
+            ..shifted_by(segment, i128::from(self.offset_ns))
         };
         self.segment
     }

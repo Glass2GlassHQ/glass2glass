@@ -88,7 +88,7 @@ use crate::fetch::{
     MAX_SEGMENT_BYTES,
 };
 use crate::fmp4::{TrackHeader, TrackKind};
-use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline};
+use crate::fmp4segment::InitTimestamps;
 use crate::hls::{parse, ByteRange, KeyMethod, MasterPlaylist, MediaPlaylist, Playlist};
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
@@ -243,7 +243,6 @@ impl HlsSrc {
             media.discontinuity_sequence,
             media.playlist_start_ns,
             pts_ns,
-            media.timestamps.edit_shift_ns(),
         );
         timeline.segment_ahead(self, placed.presentation_ns, discontinuity, || {
             Some(placed.media_ns)
@@ -585,16 +584,13 @@ pub(crate) async fn first_media(
     let init = init_segment_bytes(client, media_url, media).await?;
     let index = first_segment_index(media)?;
     let segment = first_segment_clear_bytes(client, media_url, media).await?;
-    let timestamps = init.as_deref().map_or(
-        SegmentTimestamps::MpegTs,
-        SegmentTimestamps::of_init_segment,
-    );
+    let timestamps = init.as_deref().map_or(SegmentTimestamps::MpegTs, |init| {
+        SegmentTimestamps::Fmp4(InitTimestamps::of(init))
+    });
     let playlist_start_ns = segment_start_ns(media, index);
     let offset_ns = timestamps
         .earliest_pts_ns(&segment, playlist_start_ns)
-        .map(|pts_ns| {
-            i128::from(pts_ns) + timestamps.edit_shift_ns() - i128::from(playlist_start_ns)
-        });
+        .map(|pts_ns| i128::from(pts_ns) - i128::from(playlist_start_ns));
     let (encoding, bytes) = match init {
         Some(init) => (ByteStreamEncoding::IsoBmff, init),
         None => (ByteStreamEncoding::MpegTs, segment),
@@ -939,14 +935,13 @@ impl SharedPlaylistClock {
         discontinuity_sequence: u64,
         playlist_start_ns: u64,
         pts_ns: u64,
-        edit_shift_ns: i128,
     ) -> PlacedMedia {
-        let edited_ns = i128::from(pts_ns) + edit_shift_ns;
+        let media_ns = i128::from(pts_ns);
         let offset_ns = *self
             .offsets()
             .entry(discontinuity_sequence)
-            .or_insert(edited_ns - i128::from(playlist_start_ns));
-        match u64::try_from(edited_ns - offset_ns) {
+            .or_insert(media_ns - i128::from(playlist_start_ns));
+        match u64::try_from(media_ns - offset_ns) {
             Ok(presentation_ns) => PlacedMedia {
                 presentation_ns,
                 media_ns: pts_ns,
@@ -954,7 +949,7 @@ impl SharedPlaylistClock {
             // media ahead of the presentation's start is decoded and not presented
             Err(_) => PlacedMedia {
                 presentation_ns: 0,
-                media_ns: (offset_ns - edit_shift_ns) as u64,
+                media_ns: offset_ns as u64,
             },
         }
     }
@@ -964,54 +959,17 @@ impl SharedPlaylistClock {
 #[derive(Debug)]
 enum SegmentTimestamps {
     MpegTs,
-    Fmp4 {
-        header: crate::fmp4::Header,
-        edit_shift_ns: i128,
-    },
+    Fmp4(InitTimestamps),
     // subtitle cues are timed on the playlist
     Text,
-    Fmp4WithoutVideo {
-        track: Option<TrackTimeline>,
-        edit_shift_ns: i128,
-    },
 }
 
 impl SegmentTimestamps {
-    fn of_init_segment(init: &[u8]) -> Self {
-        let header = crate::fmp4::parse_header(init).ok();
-        let tracks = crate::fmp4::parse_all_tracks(init).unwrap_or_default();
-        let edit_shift_ns = tracks
-            .iter()
-            .find(|track| header.is_none() || matches!(track.kind, TrackKind::Video { .. }))
-            .map_or(0, TrackHeader::edit_shift_ns);
-        match header {
-            Some(header) => Self::Fmp4 {
-                header,
-                edit_shift_ns,
-            },
-            None => Self::Fmp4WithoutVideo {
-                track: first_track_timeline(init),
-                edit_shift_ns,
-            },
-        }
-    }
-
-    // the demuxer leaves the edit list out of the timestamps it reads
-    fn edit_shift_ns(&self) -> i128 {
-        match self {
-            Self::Fmp4 { edit_shift_ns, .. } | Self::Fmp4WithoutVideo { edit_shift_ns, .. } => {
-                *edit_shift_ns
-            }
-            Self::MpegTs | Self::Text => 0,
-        }
-    }
-
     fn earliest_pts_ns(&self, segment: &[u8], playlist_start_ns: u64) -> Option<u64> {
         match self {
             Self::MpegTs => crate::tsdemux::earliest_pts_ns(segment),
-            Self::Fmp4 { header, .. } => crate::fmp4::earliest_fragment_pts_ns(segment, header),
+            Self::Fmp4(init) => init.earliest_presentation_ns(segment),
             Self::Text => Some(playlist_start_ns),
-            Self::Fmp4WithoutVideo { track, .. } => earliest_media_ns(segment, track.as_ref()?),
         }
     }
 }
@@ -1293,10 +1251,7 @@ impl SourceLoop for HlsSrc {
             let mut segment_timestamps = if text_mode {
                 SegmentTimestamps::Text
             } else if media.first_init_segment().is_some() {
-                SegmentTimestamps::Fmp4WithoutVideo {
-                    track: None,
-                    edit_shift_ns: 0,
-                }
+                SegmentTimestamps::Fmp4(InitTimestamps::default())
             } else {
                 SegmentTimestamps::MpegTs
             };
@@ -1372,7 +1327,8 @@ impl SourceLoop for HlsSrc {
                         if text_mode {
                             init_tracks = tracks;
                         } else if !bytes.is_empty() {
-                            segment_timestamps = SegmentTimestamps::of_init_segment(&bytes);
+                            segment_timestamps =
+                                SegmentTimestamps::Fmp4(InitTimestamps::of(&bytes));
                             window.admit(
                                 QueuedMedia {
                                     bytes,
@@ -2243,24 +2199,24 @@ mod tests {
         const VIDEO_PTS_NS: u64 = 1_200_000_000;
         const AUDIO_PTS_NS: u64 = 1_000_000_000;
         let clock = SharedPlaylistClock::default();
-        let video = clock.place(1, PLAYLIST_START_NS, VIDEO_PTS_NS, 0);
-        let audio = clock.place(1, PLAYLIST_START_NS, AUDIO_PTS_NS, 0);
+        let video = clock.place(1, PLAYLIST_START_NS, VIDEO_PTS_NS);
+        let audio = clock.place(1, PLAYLIST_START_NS, AUDIO_PTS_NS);
         assert_eq!(video.presentation_ns, PLAYLIST_START_NS);
         assert_eq!(
             video.presentation_ns - audio.presentation_ns,
             VIDEO_PTS_NS - AUDIO_PTS_NS
         );
         // the first track in is at presentation time 0, so the media ahead of it is cut
-        clock.place(0, 0, VIDEO_PTS_NS, 0);
+        clock.place(0, 0, VIDEO_PTS_NS);
         assert_eq!(
-            clock.place(0, 0, AUDIO_PTS_NS, 0),
+            clock.place(0, 0, AUDIO_PTS_NS),
             PlacedMedia {
                 presentation_ns: 0,
                 media_ns: VIDEO_PTS_NS
             }
         );
         // an edit list that presents the audio later brings it back in line
-        let edited = clock.place(0, 0, AUDIO_PTS_NS, i128::from(VIDEO_PTS_NS));
+        let edited = clock.place(0, 0, AUDIO_PTS_NS + VIDEO_PTS_NS);
         assert_eq!(edited.presentation_ns, AUDIO_PTS_NS);
     }
 }

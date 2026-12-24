@@ -123,7 +123,7 @@ impl SharedSegment {
         if let Some(seek_segment) = self.seek_segment {
             if !self.sent[port] {
                 self.sent[port] = true;
-                let presented = shifted_by(seek_segment, priming_ns);
+                let presented = shifted_by(seek_segment, i128::from(priming_ns));
                 out.push_to(port, PipelinePacket::Segment(presented))
                     .await?;
             }

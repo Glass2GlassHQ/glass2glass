@@ -1409,6 +1409,15 @@ impl Mp4DemuxN {
         }
     }
 
+    // hlssrc and dashsrc place a segment on the presentation timeline the tracks share, any other source leaves the runner's opening one
+    fn source_segment(&self) -> Option<Segment> {
+        Some(self.upstream_segment).filter(|segment| {
+            self.seek_segment.is_none()
+                && self.fragmented != Some(false)
+                && *segment != Segment::new()
+        })
+    }
+
     async fn emit_fragment(
         &mut self,
         forwarded: &[TrackHeader],
@@ -1420,6 +1429,13 @@ impl Mp4DemuxN {
         let samples = edit_track_samples(forwarded, samples);
         self.learn_presentation_start(forwarded, presented_pts(&samples));
         for port in 0..self.announced.len() {
+            // the init segment after a discontinuity can carry another edit list
+            let track = forwarded
+                .iter()
+                .find(|track| Some(track.track_id) == self.port_track_ids[port]);
+            if let Some(track) = track.filter(|_| self.announced[port]) {
+                self.port_edit[port] = track.presentation_segment();
+            }
             let sent = self.segment_sent[port];
             // the first fragment of a track no port forwards can only move the stream time
             let next = Segment {
@@ -1476,11 +1492,16 @@ impl Mp4DemuxN {
     /// presentation, so the priming before it and the frames an edit cuts are
     /// clipped, starting no earlier than the stream start its positions count from.
     fn port_segment(&self, port: usize) -> Segment {
-        let requested = match self.seek_segment {
-            Some(seek_segment) => shifted_by(seek_segment, self.port_edit[port].start),
+        let edit = &self.port_edit[port];
+        let source_segment = self.source_segment();
+        let requested = match self.seek_segment.or(source_segment) {
+            Some(shared) => shifted_by(shared, i128::from(edit.start)),
             None => self.upstream_segment,
         };
-        let presented = within_presentation(requested, &self.port_edit[port]);
+        let presented = within_presentation(requested, edit);
+        if source_segment.is_some() {
+            return presented;
+        }
         let Some(presentation_start_ns) = self.presentation_start_ns else {
             return presented;
         };
