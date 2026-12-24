@@ -182,6 +182,8 @@ libraries installed.
     output after about 120 frames, so `MfDecode` decodes in software only.
 - `mfh265dec` refuses a stream cropped at its left or top edge: take the crop out of
   the SPS and cut the picture afterwards, as `mfh264dec` does.
+- Run `mfh264dec`, `mfh265dec` and `mfaacdec` behind `breakmydata` on Windows. They pass on
+  every error of Media Foundation, so a damaged unit it refuses ends the pipeline.
 - `v4l2slh264dec` sets up its queues again on a mid-stream size change instead of
   refusing the stream.
 - **Decoder features:**
