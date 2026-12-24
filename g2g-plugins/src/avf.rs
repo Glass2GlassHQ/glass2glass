@@ -50,13 +50,13 @@ use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSStr
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    AudioFormat, Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome, Dim, G2gError,
-    HardwareError, Interlace, OutputSink, PropError, PropKind, PropValue, PropertySpec, Rate,
-    RawVideoFormat,
+    Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome, Dim, G2gError, HardwareError,
+    Interlace, OutputSink, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat,
 };
 
 use crate::audiocapture::{
-    capture_queue, run_capture, CaptureLoopSettings, CaptureReceiver, CaptureSender, CapturedChunk,
+    capture_queue, run_capture, CaptureReceiver, CaptureSender, CaptureSettings, CapturedChunk,
+    CHANNELS_PROPERTY, SAMPLE_RATE_PROPERTY,
 };
 use crate::capturequeue::{IdleWatchdog, QueueReceiver, QueueSender, DEVICE_IDLE_LIMIT};
 use crate::cvcapture::{
@@ -473,13 +473,10 @@ impl SourceLoop for AvfVideoSrc {
 pub struct AvfAudioSrc {
     /// `AVCaptureDevice` unique id to open; empty takes the default mic.
     device: String,
-    sample_rate: u32,
-    channels: u8,
-    target_buffers: u64,
+    capture: CaptureSettings,
     state: Option<SessionState<AudioDelegate, CapturedChunk>>,
     receiver: Option<CaptureReceiver>,
     configured: bool,
-    clock_sync: Option<ClockSync>,
 }
 
 // SAFETY: same contract as `AvfVideoSrc`.
@@ -493,13 +490,15 @@ impl AvfAudioSrc {
     pub fn new(sample_rate: u32, channels: u8, target_buffers: u64) -> Self {
         Self {
             device: String::new(),
-            sample_rate: sample_rate.max(1),
-            channels: channels.max(1),
-            target_buffers,
+            capture: CaptureSettings {
+                sample_rate: sample_rate.max(1),
+                channels: channels.max(1),
+                num_buffers: target_buffers,
+                ..CaptureSettings::default()
+            },
             state: None,
             receiver: None,
             configured: false,
-            clock_sync: None,
         }
     }
 
@@ -508,15 +507,6 @@ impl AvfAudioSrc {
     pub fn with_device(mut self, unique_id: impl Into<String>) -> Self {
         self.device = unique_id.into();
         self
-    }
-
-    fn caps(&self) -> Caps {
-        Caps::Audio {
-            format: AudioFormat::PcmS16Le,
-            channels: self.channels,
-            sample_rate: self.sample_rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-        }
     }
 
     fn open(&mut self) -> Result<(), G2gError> {
@@ -540,8 +530,8 @@ impl AvfAudioSrc {
                 AVLinearPCMIsNonInterleaved.ok_or_else(hw)?,
             ];
             let fmt = NSNumber::numberWithUnsignedInt(kAudioFormatLinearPCM);
-            let rate = NSNumber::numberWithDouble(self.sample_rate as f64);
-            let ch = NSNumber::numberWithUnsignedInt(self.channels as u32);
+            let rate = NSNumber::numberWithDouble(self.capture.sample_rate as f64);
+            let ch = NSNumber::numberWithUnsignedInt(self.capture.channels as u32);
             let bits = NSNumber::numberWithUnsignedInt(16);
             let no = NSNumber::numberWithBool(false);
             let values: [&AnyObject; 6] = [&fmt, &rate, &ch, &bits, &no, &no];
@@ -551,7 +541,8 @@ impl AvfAudioSrc {
         unsafe { output.setAudioSettings(Some(&settings)) };
 
         let queue = DispatchQueue::new("g2g.avfaudiosrc", None);
-        let (capture_sender, receiver) = capture_queue(S16_BYTES * usize::from(self.channels))?;
+        let (capture_sender, receiver) =
+            capture_queue(S16_BYTES * usize::from(self.capture.channels))?;
         let sender = capture_sender.queue.clone();
         let delegate = AudioDelegate::new(capture_sender);
         // SAFETY: delegate + queue outlive the session (held in SessionState).
@@ -593,13 +584,15 @@ impl SourceLoop for AvfAudioSrc {
     }
 
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
-        core::future::ready(Ok(self.caps()))
+        core::future::ready(Ok(self.capture.caps()))
     }
 
     fn caps_constraint<'a>(
         &'a mut self,
     ) -> impl Future<Output = Result<CapsConstraint<'a>, G2gError>> + 'a {
-        core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(self.caps()))))
+        core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(
+            self.capture.caps(),
+        ))))
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -609,7 +602,7 @@ impl SourceLoop for AvfAudioSrc {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.capture.clock_sync = Some(sync);
     }
 
     /// `device` mirrors the camera source's; rate and channels are caps on the
@@ -622,9 +615,8 @@ impl SourceLoop for AvfAudioSrc {
                 PropKind::Str,
                 "AVCaptureDevice unique id, the persistent id (empty = default microphone)",
             ),
-            PropertySpec::new("samplerate", PropKind::Uint, "samples per second")
-                .with_default("48000"),
-            PropertySpec::new("channels", PropKind::Uint, "channel count").with_default("2"),
+            SAMPLE_RATE_PROPERTY,
+            CHANNELS_PROPERTY,
             crate::numbuffers::num_buffers_property("buffers to capture then EOS (-1 = forever)"),
         ];
         PROPS
@@ -635,24 +627,7 @@ impl SourceLoop for AvfAudioSrc {
             "device" => {
                 self.device = value.as_str().ok_or(PropError::Type)?.to_string();
             }
-            // Zero would divide by zero in the run loop's per-frame timing, so
-            // a degenerate PCM shape is refused instead of applied.
-            "samplerate" => {
-                let rate = value.as_uint().ok_or(PropError::Type)?;
-                if rate == 0 || rate > u32::MAX as u64 {
-                    return Err(PropError::Value);
-                }
-                self.sample_rate = rate as u32;
-            }
-            "channels" => {
-                let channels = value.as_uint().ok_or(PropError::Type)?;
-                if channels == 0 || channels > u8::MAX as u64 {
-                    return Err(PropError::Value);
-                }
-                self.channels = channels as u8;
-            }
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.target_buffers, &value)?,
-            _ => return Err(PropError::Unknown),
+            _ => self.capture.set_property(name, &value)?,
         }
         Ok(())
     }
@@ -660,10 +635,7 @@ impl SourceLoop for AvfAudioSrc {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "device" => Some(PropValue::Str(self.device.clone())),
-            "samplerate" => Some(PropValue::Uint(u64::from(self.sample_rate))),
-            "channels" => Some(PropValue::Uint(u64::from(self.channels))),
-            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.target_buffers)),
-            _ => None,
+            _ => self.capture.get_property(name),
         }
     }
 
@@ -679,12 +651,7 @@ impl SourceLoop for AvfAudioSrc {
                 watchdog.stop();
                 drop(state);
             };
-            let settings = CaptureLoopSettings {
-                log_category: "avfaudiosrc",
-                sample_rate: self.sample_rate,
-                clock_sync: self.clock_sync.clone(),
-                buffer_limit: self.target_buffers,
-            };
+            let settings = self.capture.loop_settings("avfaudiosrc");
             run_capture(receiver, settings, out, stop_device).await
         })
     }

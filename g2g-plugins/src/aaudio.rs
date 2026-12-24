@@ -45,7 +45,9 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::audiocapture::{capture_queue, run_capture, CaptureLoopSettings, CaptureSender};
+use crate::audiocapture::{
+    capture_queue, run_capture, CaptureLoopSettings, CaptureSender, CaptureSettings,
+};
 use crate::audiooutput::{
     DeviceCmd, DevicePlayback, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd,
     PlayoutGate,
@@ -184,15 +186,15 @@ fn open_stream(
         builder = builder.device_id(id);
     }
     let stream = builder
-            // PerformanceMode::None (not LowLatency): low-latency opens an MMAP
-            // stream that is callback-driven, on which a blocking `write` with a
-            // timeout fails. This element drives the stream synchronously with
-            // blocking writes, so it needs the legacy buffered path. (A
-            // callback-based low-latency mode is a follow-up.)
-            .performance_mode(AudioPerformanceMode::None)
-            .sharing_mode(AudioSharingMode::Shared)
-            .open_stream()
-            .map_err(audio_err)?;
+        // PerformanceMode::None (not LowLatency): low-latency opens an MMAP
+        // stream that is callback-driven, on which a blocking `write` with a
+        // timeout fails. This element drives the stream synchronously with
+        // blocking writes, so it needs the legacy buffered path. (A
+        // callback-based low-latency mode is a follow-up.)
+        .performance_mode(AudioPerformanceMode::None)
+        .sharing_mode(AudioSharingMode::Shared)
+        .open_stream()
+        .map_err(audio_err)?;
     stream.request_start().map_err(audio_err)?;
     Ok(stream)
 }
@@ -482,13 +484,10 @@ impl PadTemplates for AAudioSink {
 pub struct AAudioSrc {
     /// Requested rate / channels; the opened stream's actuals (which the device
     /// may pick differently) are reported as the caps.
-    req_sample_rate: u32,
-    req_channels: u8,
-    target_buffers: u64,
+    capture: CaptureSettings,
     stream: Option<AudioStream>,
     caps: Option<Caps>,
     configured: bool,
-    clock_sync: Option<ClockSync>,
 }
 
 // SAFETY: same single-thread-executor contract as `AAudioSink`.
@@ -497,9 +496,7 @@ unsafe impl Send for AAudioSrc {}
 impl core::fmt::Debug for AAudioSrc {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AAudioSrc")
-            .field("req_sample_rate", &self.req_sample_rate)
-            .field("req_channels", &self.req_channels)
-            .field("target_buffers", &self.target_buffers)
+            .field("capture", &self.capture)
             .field("caps", &self.caps)
             .field("configured", &self.configured)
             .finish_non_exhaustive()
@@ -513,13 +510,15 @@ impl AAudioSrc {
     /// `num-buffers` properties.
     pub fn new(sample_rate: u32, channels: u8, target_buffers: u64) -> Self {
         Self {
-            req_sample_rate: sample_rate.max(1),
-            req_channels: channels.max(1),
-            target_buffers,
+            capture: CaptureSettings {
+                sample_rate: sample_rate.max(1),
+                channels: channels.max(1),
+                num_buffers: target_buffers,
+                ..CaptureSettings::default()
+            },
             stream: None,
             caps: None,
             configured: false,
-            clock_sync: None,
         }
     }
 
@@ -532,9 +531,9 @@ impl AAudioSrc {
         let stream = AudioStreamBuilder::new()
             .map_err(audio_err)?
             .direction(AudioDirection::Input)
-            .format(NdkAudioFormat::PCM_I16)
-            .channel_count(self.req_channels as i32)
-            .sample_rate(self.req_sample_rate as i32)
+            .format(ndk_format(self.capture.format).ok_or(G2gError::CapsMismatch)?)
+            .channel_count(self.capture.channels as i32)
+            .sample_rate(self.capture.sample_rate as i32)
             // PerformanceMode::None for the same reason as the sink: blocking
             // `read` needs the legacy buffered path, not the MMAP low-latency one.
             .performance_mode(AudioPerformanceMode::None)
@@ -591,7 +590,7 @@ impl SourceLoop for AAudioSrc {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.capture.clock_sync = Some(sync);
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
@@ -599,36 +598,11 @@ impl SourceLoop for AAudioSrc {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        match name {
-            // Zero is not a stream AAudio can open, so a degenerate PCM shape is
-            // refused instead of carried into the builder.
-            "samplerate" => {
-                let rate = value.as_uint().ok_or(PropError::Type)?;
-                if rate == 0 || rate > u32::MAX as u64 {
-                    return Err(PropError::Value);
-                }
-                self.req_sample_rate = rate as u32;
-            }
-            "channels" => {
-                let channels = value.as_uint().ok_or(PropError::Type)?;
-                if channels == 0 || channels > u8::MAX as u64 {
-                    return Err(PropError::Value);
-                }
-                self.req_channels = channels as u8;
-            }
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.target_buffers, &value)?,
-            _ => return Err(PropError::Unknown),
-        }
-        Ok(())
+        self.capture.set_property(name, &value)
     }
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
-        match name {
-            "samplerate" => Some(PropValue::Uint(u64::from(self.req_sample_rate))),
-            "channels" => Some(PropValue::Uint(u64::from(self.req_channels))),
-            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.target_buffers)),
-            _ => None,
-        }
+        self.capture.get_property(name)
     }
 
     fn run<'a>(&'a mut self, out: &'a mut dyn OutputSink) -> Self::RunFuture<'a> {
@@ -663,10 +637,8 @@ impl SourceLoop for AAudioSrc {
                 let _ = worker.join();
             };
             let settings = CaptureLoopSettings {
-                log_category: "aaudiosrc",
                 sample_rate,
-                clock_sync: self.clock_sync.clone(),
-                buffer_limit: self.target_buffers,
+                ..self.capture.loop_settings("aaudiosrc")
             };
             run_capture(receiver, settings, out, stop_device).await
         })

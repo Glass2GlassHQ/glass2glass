@@ -53,9 +53,10 @@ use g2g_core::{
 
 use crate::alsapcm::{alsa_params, device_permutation, invert, permute, PcmConfig, FORMATS};
 use crate::audiocapture::{
-    capture_queue, run_capture, wait_for_device, CaptureLoopSettings, CaptureSender,
+    capture_queue, run_capture, wait_for_device, CaptureSender, CaptureSettings, CHANNELS_PROPERTY,
+    FORMAT_PROPERTY, SAMPLE_RATE_PROPERTY,
 };
-use crate::audioconvert::{audio_format_from_str, audio_format_to_str};
+use crate::audioconvert::audio_format_to_str;
 
 /// Ring-buffer span, microseconds (gst `alsasrc buffer-time`).
 const DEFAULT_BUFFER_US: u32 = 200_000;
@@ -83,14 +84,9 @@ const CLOCK_LOG_INTERVAL_NS: u64 = 1_000_000_000;
 #[derive(Debug)]
 pub struct AlsaSrc {
     device: String,
-    format: AudioFormat,
-    channels: u8,
-    rate: u32,
+    capture: CaptureSettings,
     buffer_us: u32,
     latency_us: u32,
-    /// `u64::MAX` = capture until error or downstream shutdown; else stop after
-    /// N periods and emit EOS (the bounded / test path).
-    num_buffers: u64,
     configured: bool,
     /// ADC-disciplined capture clock. The worker feeds it
     /// `(monotonic_now, frames_captured)` observations so its `now_ns()` tracks
@@ -99,9 +95,6 @@ pub struct AlsaSrc {
     /// Whether to offer [`clock`](Self::clock) to the pipeline's clock election
     /// (the `provide-clock` property, default on).
     provide_clock: bool,
-    /// The elected clock, when one was handed over: capture stamps land on its
-    /// running time instead of this source's own zero.
-    clock_sync: Option<ClockSync>,
 }
 
 impl Default for AlsaSrc {
@@ -116,16 +109,12 @@ impl AlsaSrc {
     pub fn new() -> Self {
         Self {
             device: String::from("default"),
-            format: AudioFormat::PcmS16Le,
-            channels: 2,
-            rate: 48_000,
+            capture: CaptureSettings::default(),
             buffer_us: DEFAULT_BUFFER_US,
             latency_us: DEFAULT_LATENCY_US,
-            num_buffers: u64::MAX,
             configured: false,
             clock: Arc::new(DriftClock::new(Arc::new(MonotonicClock))),
             provide_clock: true,
-            clock_sync: None,
         }
     }
 
@@ -144,19 +133,19 @@ impl AlsaSrc {
 
     /// Request a PCM sample format (any of the five [`FORMATS`] map).
     pub fn with_format(mut self, format: AudioFormat) -> Self {
-        self.format = format;
+        self.capture.format = format;
         self
     }
 
     /// Request a sample rate in Hz.
     pub fn with_rate(mut self, rate: u32) -> Self {
-        self.rate = rate;
+        self.capture.sample_rate = rate;
         self
     }
 
     /// Request a channel count.
     pub fn with_channels(mut self, channels: u8) -> Self {
-        self.channels = channels;
+        self.capture.channels = channels;
         self
     }
 
@@ -174,17 +163,12 @@ impl AlsaSrc {
 
     /// Stop after `n` captured periods and emit EOS.
     pub fn with_num_buffers(mut self, n: u64) -> Self {
-        self.num_buffers = n;
+        self.capture.num_buffers = n;
         self
     }
 
     fn caps(&self) -> Result<Caps, G2gError> {
-        let caps = Caps::Audio {
-            format: self.format,
-            channels: self.channels,
-            sample_rate: self.rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-        };
+        let caps = self.capture.caps();
         // Reject a format no ALSA device opens (compressed, mulaw, ...) up front.
         alsa_params(&caps)?;
         Ok(caps)
@@ -237,7 +221,7 @@ impl SourceLoop for AlsaSrc {
     /// clock, so this one wins and the pipeline runs on the card's real rate
     /// instead of the monotonic fallback.
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.capture.clock_sync = Some(sync);
     }
 
     fn provide_clock(&self) -> Option<ClockCandidate> {
@@ -264,17 +248,11 @@ impl SourceLoop for AlsaSrc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "device" => self.device = value.as_str().ok_or(PropError::Type)?.to_string(),
-            "format" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.format = audio_format_from_str(s).ok_or(PropError::Value)?;
-            }
-            "samplerate" => self.rate = value.as_uint().ok_or(PropError::Type)? as u32,
-            "channels" => self.channels = value.as_uint().ok_or(PropError::Type)? as u8,
+            "format" => self.capture.set_format(&value)?,
             "buffer-time" => self.buffer_us = value.as_uint().ok_or(PropError::Type)? as u32,
             "latency-time" => self.latency_us = value.as_uint().ok_or(PropError::Type)? as u32,
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.num_buffers, &value)?,
             "provide-clock" => self.provide_clock = value.as_bool().ok_or(PropError::Type)?,
-            _ => return Err(PropError::Unknown),
+            _ => self.capture.set_property(name, &value)?,
         }
         Ok(())
     }
@@ -282,14 +260,13 @@ impl SourceLoop for AlsaSrc {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "device" => Some(PropValue::Str(self.device.clone())),
-            "format" => Some(PropValue::Str(audio_format_to_str(self.format).into())),
-            "samplerate" => Some(PropValue::Uint(u64::from(self.rate))),
-            "channels" => Some(PropValue::Uint(u64::from(self.channels))),
+            "format" => Some(PropValue::Str(
+                audio_format_to_str(self.capture.format).into(),
+            )),
             "buffer-time" => Some(PropValue::Uint(u64::from(self.buffer_us))),
             "latency-time" => Some(PropValue::Uint(u64::from(self.latency_us))),
-            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.num_buffers)),
             "provide-clock" => Some(PropValue::Bool(self.provide_clock)),
-            _ => None,
+            _ => self.capture.get_property(name),
         }
     }
 
@@ -327,12 +304,7 @@ impl SourceLoop for AlsaSrc {
                 stop_device();
                 return Err(G2gError::Hardware(HardwareError::Alsa(code)));
             }
-            let settings = CaptureLoopSettings {
-                log_category: "alsasrc",
-                sample_rate: cfg.rate,
-                clock_sync: self.clock_sync.clone(),
-                buffer_limit: self.num_buffers,
-            };
+            let settings = self.capture.loop_settings("alsasrc");
             run_capture(audio_rx, settings, out, stop_device).await
         })
     }
@@ -356,14 +328,9 @@ static ALSASRC_PROPS: &[PropertySpec] = &[
         "ALSA PCM device (e.g. default, hw:0,0, plughw:1)",
     )
     .with_default("default"),
-    PropertySpec::new(
-        "format",
-        PropKind::Str,
-        "capture sample format: S16LE | F32LE | S24LE | S32LE | U8",
-    )
-    .with_default("S16LE"),
-    PropertySpec::new("samplerate", PropKind::Uint, "samples per second").with_default("48000"),
-    PropertySpec::new("channels", PropKind::Uint, "channel count").with_default("2"),
+    FORMAT_PROPERTY,
+    SAMPLE_RATE_PROPERTY,
+    CHANNELS_PROPERTY,
     PropertySpec::new(
         "buffer-time",
         PropKind::Uint,
@@ -579,10 +546,10 @@ mod tests {
             .with_latency_time(20_000)
             .with_num_buffers(5);
         assert_eq!(src.device, "hw:1,0");
-        assert_eq!(src.format, AudioFormat::PcmF32Le);
-        assert_eq!((src.channels, src.rate), (1, 44_100));
+        assert_eq!(src.capture.format, AudioFormat::PcmF32Le);
+        assert_eq!((src.capture.channels, src.capture.sample_rate), (1, 44_100));
         assert_eq!((src.buffer_us, src.latency_us), (100_000, 20_000));
-        assert_eq!(src.num_buffers, 5);
+        assert_eq!(src.capture.num_buffers, 5);
     }
 
     #[test]

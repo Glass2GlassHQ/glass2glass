@@ -55,7 +55,8 @@ use g2g_core::{
 };
 
 use crate::audiocapture::{
-    capture_queue, run_capture, CaptureLoopSettings, CaptureReceiver, CaptureSender,
+    capture_queue, run_capture, CaptureReceiver, CaptureSender, CaptureSettings, CHANNELS_PROPERTY,
+    SAMPLE_RATE_PROPERTY,
 };
 use crate::audiooutput::{
     DeviceCmd, DevicePlayback, DeviceStep, OutputDevice, PausableDevice, PcmGeometry, PlayEnd,
@@ -455,8 +456,8 @@ static CAPTURE_PROPS: &[PropertySpec] = &[
         PropKind::Str,
         "Core Audio device UID to capture from (empty = system default)",
     ),
-    PropertySpec::new("samplerate", PropKind::Uint, "samples per second").with_default("48000"),
-    PropertySpec::new("channels", PropKind::Uint, "channel count").with_default("2"),
+    SAMPLE_RATE_PROPERTY,
+    CHANNELS_PROPERTY,
     crate::numbuffers::num_buffers_property("buffers to capture then EOS (-1 = forever)"),
 ];
 
@@ -788,13 +789,10 @@ impl core::fmt::Debug for SrcState {
 pub struct CoreAudioSrc {
     /// Core Audio device UID to capture from; empty takes the system default.
     device: String,
-    sample_rate: u32,
-    channels: u8,
-    target_buffers: u64,
+    capture: CaptureSettings,
     state: Option<SrcState>,
     receiver: Option<CaptureReceiver>,
     configured: bool,
-    clock_sync: Option<ClockSync>,
 }
 
 // SAFETY: same single-thread-executor contract as `CoreAudioSink`.
@@ -808,13 +806,15 @@ impl CoreAudioSrc {
     pub fn new(sample_rate: u32, channels: u8, target_buffers: u64) -> Self {
         Self {
             device: String::new(),
-            sample_rate: sample_rate.max(1),
-            channels: channels.max(1),
-            target_buffers,
+            capture: CaptureSettings {
+                sample_rate: sample_rate.max(1),
+                channels: channels.max(1),
+                num_buffers: target_buffers,
+                ..CaptureSettings::default()
+            },
             state: None,
             receiver: None,
             configured: false,
-            clock_sync: None,
         }
     }
 
@@ -825,21 +825,16 @@ impl CoreAudioSrc {
         self
     }
 
-    fn caps(&self) -> Caps {
-        Caps::Audio {
-            format: AudioFormat::PcmS16Le,
-            channels: self.channels,
-            sample_rate: self.sample_rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-        }
-    }
-
     fn open(&mut self) -> Result<(), G2gError> {
         if self.state.is_some() {
             return Ok(());
         }
-        let mut desc =
-            asbd(AudioFormat::PcmS16Le, self.channels, self.sample_rate).ok_or_else(hw)?;
+        let mut desc = asbd(
+            AudioFormat::PcmS16Le,
+            self.capture.channels,
+            self.capture.sample_rate,
+        )
+        .ok_or_else(hw)?;
         let (sender, receiver) = capture_queue(desc.mBytesPerFrame as usize)?;
         let mut sender = Box::new(sender);
         let mut queue: AudioQueueRef = ptr::null_mut();
@@ -900,23 +895,29 @@ impl SourceLoop for CoreAudioSrc {
         Self: 'a;
 
     fn latency(&self) -> LatencyReport {
-        let stream_description = asbd(AudioFormat::PcmS16Le, self.channels, self.sample_rate)
-            .expect("S16 PCM has a stream description");
+        let stream_description = asbd(
+            AudioFormat::PcmS16Le,
+            self.capture.channels,
+            self.capture.sample_rate,
+        )
+        .expect("S16 PCM has a stream description");
         let buffer_frames = u64::from(BUF_BYTES / stream_description.mBytesPerFrame);
         LatencyReport::live(
-            crate::audioconvert::samples_to_ns(buffer_frames, self.sample_rate),
+            crate::audioconvert::samples_to_ns(buffer_frames, self.capture.sample_rate),
             None,
         )
     }
 
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
-        core::future::ready(Ok(self.caps()))
+        core::future::ready(Ok(self.capture.caps()))
     }
 
     fn caps_constraint<'a>(
         &'a mut self,
     ) -> impl Future<Output = Result<CapsConstraint<'a>, G2gError>> + 'a {
-        core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(self.caps()))))
+        core::future::ready(Ok(CapsConstraint::Produces(CapsSet::one(
+            self.capture.caps(),
+        ))))
     }
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
@@ -932,7 +933,7 @@ impl SourceLoop for CoreAudioSrc {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.capture.clock_sync = Some(sync);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -953,24 +954,7 @@ impl SourceLoop for CoreAudioSrc {
             "device" => {
                 self.device = value.as_str().ok_or(PropError::Type)?.to_string();
             }
-            // Zero would divide by zero in the run loop's per-frame timing, so
-            // a degenerate PCM shape is refused instead of applied.
-            "samplerate" => {
-                let rate = value.as_uint().ok_or(PropError::Type)?;
-                if rate == 0 || rate > u32::MAX as u64 {
-                    return Err(PropError::Value);
-                }
-                self.sample_rate = rate as u32;
-            }
-            "channels" => {
-                let channels = value.as_uint().ok_or(PropError::Type)?;
-                if channels == 0 || channels > u8::MAX as u64 {
-                    return Err(PropError::Value);
-                }
-                self.channels = channels as u8;
-            }
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.target_buffers, &value)?,
-            _ => return Err(PropError::Unknown),
+            _ => self.capture.set_property(name, &value)?,
         }
         Ok(())
     }
@@ -978,10 +962,7 @@ impl SourceLoop for CoreAudioSrc {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "device" => Some(PropValue::Str(self.device.clone())),
-            "samplerate" => Some(PropValue::Uint(u64::from(self.sample_rate))),
-            "channels" => Some(PropValue::Uint(u64::from(self.channels))),
-            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.target_buffers)),
-            _ => None,
+            _ => self.capture.get_property(name),
         }
     }
 
@@ -1002,12 +983,7 @@ impl SourceLoop for CoreAudioSrc {
                     AudioQueueStop(queue, true);
                 }
             };
-            let settings = CaptureLoopSettings {
-                log_category: "coreaudiosrc",
-                sample_rate: self.sample_rate,
-                clock_sync: self.clock_sync.clone(),
-                buffer_limit: self.target_buffers,
-            };
+            let settings = self.capture.loop_settings("coreaudiosrc");
             run_capture(receiver, settings, out, stop_device).await
         })
     }

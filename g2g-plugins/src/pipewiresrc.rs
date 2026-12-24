@@ -36,14 +36,12 @@ use pipewire as pw;
 use pw::spa;
 
 use crate::audiocapture::{
-    capture_queue, run_capture, wait_for_device, CaptureLoopSettings, CaptureSender,
+    capture_queue, run_capture, wait_for_device, CaptureSender, CaptureSettings, CHANNELS_PROPERTY,
+    FORMAT_PROPERTY, SAMPLE_RATE_PROPERTY,
 };
 
-use crate::audioconvert::{audio_format_from_str, audio_format_to_str};
+use crate::audioconvert::audio_format_to_str;
 use crate::pwaudio::{format_pod_bytes, frame_bytes, pw_params};
-
-const DEFAULT_RATE: u32 = 48_000;
-const DEFAULT_CHANNELS: u8 = 2;
 
 /// How often the clock-discipline trace prints, out of the once-per-quantum
 /// stream of observations.
@@ -72,13 +70,7 @@ pub struct PipeWireSrc {
     /// Node to capture from (`node.name` or object serial); empty = the default
     /// audio source the session manager picks.
     target: String,
-    format: AudioFormat,
-    channels: u8,
-    rate: u32,
-    /// `u64::MAX` = run until error or downstream shutdown; else stop after this
-    /// many frames (PipeWire buffers) and emit EOS. The bounded-capture / test
-    /// path.
-    frame_limit: u64,
+    capture: CaptureSettings,
     configured: bool,
     /// Capture-disciplined clock. The realtime callback feeds it
     /// `(monotonic_now, graph_ticks_ns)` observations from
@@ -88,9 +80,6 @@ pub struct PipeWireSrc {
     /// Whether to offer [`clock`](Self::clock) to the pipeline's clock election
     /// (the `provide-clock` property, default on).
     provide_clock: bool,
-    /// The elected clock, when one was handed over: capture stamps land on its
-    /// running time instead of this source's own zero.
-    clock_sync: Option<ClockSync>,
 }
 
 /// What the loop thread needs to open the capture stream.
@@ -116,14 +105,10 @@ impl PipeWireSrc {
     pub fn new() -> Self {
         Self {
             target: String::new(),
-            format: AudioFormat::PcmS16Le,
-            channels: DEFAULT_CHANNELS,
-            rate: DEFAULT_RATE,
-            frame_limit: u64::MAX,
+            capture: CaptureSettings::default(),
             configured: false,
             clock: Arc::new(DriftClock::new(Arc::new(MonotonicClock))),
             provide_clock: true,
-            clock_sync: None,
         }
     }
 
@@ -142,19 +127,19 @@ impl PipeWireSrc {
 
     /// Request a PCM sample format (`PcmS16Le` or `PcmF32Le`).
     pub fn with_format(mut self, format: AudioFormat) -> Self {
-        self.format = format;
+        self.capture.format = format;
         self
     }
 
     /// Request a sample rate in Hz.
     pub fn with_rate(mut self, rate: u32) -> Self {
-        self.rate = rate;
+        self.capture.sample_rate = rate;
         self
     }
 
     /// Request a channel count.
     pub fn with_channels(mut self, channels: u8) -> Self {
-        self.channels = channels;
+        self.capture.channels = channels;
         self
     }
 
@@ -162,17 +147,12 @@ impl PipeWireSrc {
     /// the stream). Without this the source runs until an error or until
     /// downstream drops.
     pub fn with_frame_limit(mut self, n: u64) -> Self {
-        self.frame_limit = n;
+        self.capture.num_buffers = n;
         self
     }
 
     fn caps(&self) -> Result<Caps, G2gError> {
-        let caps = Caps::Audio {
-            format: self.format,
-            channels: self.channels,
-            sample_rate: self.rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-        };
+        let caps = self.capture.caps();
         // Reject a non-PCM request up front (the SPA mapping is PCM-only).
         pw_params(&caps)?;
         Ok(caps)
@@ -214,7 +194,7 @@ impl SourceLoop for PipeWireSrc {
     /// Live source: one buffer period is device-driven, so report a small live
     /// latency hint rather than zero.
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.capture.clock_sync = Some(sync);
     }
 
     fn latency(&self) -> LatencyReport {
@@ -252,15 +232,9 @@ impl SourceLoop for PipeWireSrc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "target-object" => self.target = value.as_str().ok_or(PropError::Type)?.to_string(),
-            "format" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.format = audio_format_from_str(s).ok_or(PropError::Value)?;
-            }
-            "samplerate" => self.rate = value.as_uint().ok_or(PropError::Type)? as u32,
-            "channels" => self.channels = value.as_uint().ok_or(PropError::Type)? as u8,
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.frame_limit, &value)?,
+            "format" => self.capture.set_format(&value)?,
             "provide-clock" => self.provide_clock = value.as_bool().ok_or(PropError::Type)?,
-            _ => return Err(PropError::Unknown),
+            _ => self.capture.set_property(name, &value)?,
         }
         Ok(())
     }
@@ -268,12 +242,11 @@ impl SourceLoop for PipeWireSrc {
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
             "target-object" => Some(PropValue::Str(self.target.clone())),
-            "format" => Some(PropValue::Str(audio_format_to_str(self.format).into())),
-            "samplerate" => Some(PropValue::Uint(u64::from(self.rate))),
-            "channels" => Some(PropValue::Uint(u64::from(self.channels))),
-            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.frame_limit)),
+            "format" => Some(PropValue::Str(
+                audio_format_to_str(self.capture.format).into(),
+            )),
             "provide-clock" => Some(PropValue::Bool(self.provide_clock)),
-            _ => None,
+            _ => self.capture.get_property(name),
         }
     }
 
@@ -282,7 +255,7 @@ impl SourceLoop for PipeWireSrc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            if crate::numbuffers::finished_at_zero_limit(self.frame_limit, out).await? {
+            if crate::numbuffers::finished_at_zero_limit(self.capture.num_buffers, out).await? {
                 return Ok(0);
             }
             let (spa_format, channels, rate) =
@@ -318,12 +291,7 @@ impl SourceLoop for PipeWireSrc {
                 stop_device();
                 return Err(G2gError::Hardware(HardwareError::PipeWire(code)));
             }
-            let settings = CaptureLoopSettings {
-                log_category: "pipewiresrc",
-                sample_rate: rate,
-                clock_sync: self.clock_sync.clone(),
-                buffer_limit: self.frame_limit,
-            };
+            let settings = self.capture.loop_settings("pipewiresrc");
             run_capture(audio_rx, settings, out, stop_device).await
         })
     }
@@ -348,14 +316,9 @@ static PIPEWIRESRC_PROPS: &[PropertySpec] = &[
         "node name or object serial to capture from (empty = default)",
     )
     .with_default(""),
-    PropertySpec::new(
-        "format",
-        PropKind::Str,
-        "capture sample format: S16LE | F32LE | S24LE | S32LE | U8",
-    )
-    .with_default("S16LE"),
-    PropertySpec::new("samplerate", PropKind::Uint, "samples per second").with_default("48000"),
-    PropertySpec::new("channels", PropKind::Uint, "channel count").with_default("2"),
+    FORMAT_PROPERTY,
+    SAMPLE_RATE_PROPERTY,
+    CHANNELS_PROPERTY,
     crate::numbuffers::num_buffers_property("buffers to capture then EOS (-1 = forever)"),
     PropertySpec::new(
         "provide-clock",
@@ -550,13 +513,16 @@ mod tests {
             .with_channels(1)
             .with_frame_limit(5);
         assert_eq!(src.target, "g2g-node");
-        assert_eq!(src.format, AudioFormat::PcmF32Le);
-        assert_eq!((src.channels, src.rate), (1, 44_100));
-        assert_eq!(src.frame_limit, 5);
+        assert_eq!(src.capture.format, AudioFormat::PcmF32Le);
+        assert_eq!((src.capture.channels, src.capture.sample_rate), (1, 44_100));
+        assert_eq!(src.capture.num_buffers, 5);
         // The builder spells the limit the way the property does: 0 is a count
         // of zero, not a second way to say "forever".
-        assert_eq!(PipeWireSrc::new().with_frame_limit(0).frame_limit, 0);
-        assert_eq!(PipeWireSrc::new().frame_limit, u64::MAX);
+        assert_eq!(
+            PipeWireSrc::new().with_frame_limit(0).capture.num_buffers,
+            0
+        );
+        assert_eq!(PipeWireSrc::new().capture.num_buffers, u64::MAX);
     }
 
     #[test]
@@ -573,13 +539,13 @@ mod tests {
             assert_eq!(src.get_property(name), Some(value));
         }
         assert_eq!(src.target, "mic0");
-        assert_eq!(src.format, AudioFormat::PcmF32Le);
-        assert_eq!((src.channels, src.rate), (1, 44_100));
-        assert_eq!(src.frame_limit, 20);
+        assert_eq!(src.capture.format, AudioFormat::PcmF32Le);
+        assert_eq!((src.capture.channels, src.capture.sample_rate), (1, 44_100));
+        assert_eq!(src.capture.num_buffers, 20);
         // -1 is no limit, in both directions
         src.set_property("num-buffers", PropValue::Int(-1))
             .expect("known prop");
-        assert_eq!(src.frame_limit, u64::MAX);
+        assert_eq!(src.capture.num_buffers, u64::MAX);
         assert_eq!(src.get_property("num-buffers"), Some(PropValue::Int(-1)));
         // a sample format the element cannot open a stream with is an error
         assert_eq!(

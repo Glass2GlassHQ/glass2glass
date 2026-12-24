@@ -1223,16 +1223,6 @@ mod audiocapture;
     all(target_os = "android", feature = "aaudio")
 ))]
 mod capturequeue;
-// Frame stamps of the camera and screen sources.
-#[cfg(any(
-    all(test, feature = "std"),
-    all(target_os = "linux", any(feature = "v4l2", feature = "libcamera")),
-    all(
-        target_os = "macos",
-        any(feature = "avfoundation", feature = "screencapture")
-    )
-))]
-mod videocapturetimeline;
 #[cfg(any(
     all(
         target_os = "linux",
@@ -1254,6 +1244,16 @@ mod videocapturetimeline;
     ),
     all(target_os = "android", feature = "aaudio")
 ))]
+// Frame stamps of the camera and screen sources.
+#[cfg(any(
+    all(test, feature = "std"),
+    all(target_os = "linux", any(feature = "v4l2", feature = "libcamera")),
+    all(
+        target_os = "macos",
+        any(feature = "avfoundation", feature = "screencapture")
+    )
+))]
+mod videocapturetimeline;
 mod skewaverage;
 // AES-128-CTR over byte ranges, shared by Common Encryption and WebM Encryption.
 #[cfg(any(feature = "hls", feature = "mp4-cenc", feature = "matroska-decrypt"))]

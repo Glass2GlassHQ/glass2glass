@@ -10,6 +10,10 @@ use g2g_core::frame::Frame;
 use g2g_core::log::Target;
 use g2g_core::metrics::monotonic_ns;
 use g2g_core::time::ticks_to_ns;
+#[cfg(not(target_os = "windows"))]
+use g2g_core::{AudioFormat, PropError, PropValue};
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+use g2g_core::{Caps, PropKind, PropertySpec};
 use g2g_core::{CaptureAnchor, ClockSync, FrameTiming, G2gError, OutputSink};
 
 use crate::capturequeue::{device_queue, run_device_queue, QueueReceiver, QueueSender};
@@ -111,6 +115,105 @@ pub(crate) fn wait_for_device(
     ready
         .recv_timeout(DEVICE_OPEN_TIMEOUT)
         .unwrap_or(Err(DEVICE_OPEN_TIMED_OUT_CODE))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+pub(crate) const SAMPLE_RATE_PROPERTY: PropertySpec =
+    PropertySpec::new("samplerate", PropKind::Uint, "samples per second").with_default("48000");
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+pub(crate) const CHANNELS_PROPERTY: PropertySpec =
+    PropertySpec::new("channels", PropKind::Uint, "channel count").with_default("2");
+
+#[cfg(target_os = "linux")]
+pub(crate) const FORMAT_PROPERTY: PropertySpec = PropertySpec::new(
+    "format",
+    PropKind::Str,
+    "capture sample format: S16LE | F32LE | S24LE | S32LE | U8",
+)
+.with_default("S16LE");
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug)]
+pub(crate) struct CaptureSettings {
+    pub(crate) format: AudioFormat,
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u8,
+    // u64::MAX for no limit
+    pub(crate) num_buffers: u64,
+    pub(crate) clock_sync: Option<ClockSync>,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            format: AudioFormat::PcmS16Le,
+            sample_rate: 48_000,
+            channels: 2,
+            num_buffers: u64::MAX,
+            clock_sync: None,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl CaptureSettings {
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn caps(&self) -> Caps {
+        Caps::Audio {
+            format: self.format,
+            channels: self.channels,
+            sample_rate: self.sample_rate,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        }
+    }
+
+    pub(crate) fn loop_settings(&self, log_category: &'static str) -> CaptureLoopSettings {
+        CaptureLoopSettings {
+            log_category,
+            sample_rate: self.sample_rate,
+            clock_sync: self.clock_sync.clone(),
+            buffer_limit: self.num_buffers,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_format(&mut self, value: &PropValue) -> Result<(), PropError> {
+        let name = value.as_str().ok_or(PropError::Type)?;
+        self.format = crate::audioconvert::audio_format_from_str(name).ok_or(PropError::Value)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        // no device captures zero channels or zero samples a second
+        match name {
+            "samplerate" => {
+                self.sample_rate = u32::try_from(value.as_uint().ok_or(PropError::Type)?)
+                    .ok()
+                    .filter(|rate| *rate > 0)
+                    .ok_or(PropError::Value)?;
+            }
+            "channels" => {
+                self.channels = u8::try_from(value.as_uint().ok_or(PropError::Type)?)
+                    .ok()
+                    .filter(|channels| *channels > 0)
+                    .ok_or(PropError::Value)?;
+            }
+            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.num_buffers, value)?,
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "samplerate" => Some(PropValue::Uint(u64::from(self.sample_rate))),
+            "channels" => Some(PropValue::Uint(u64::from(self.channels))),
+            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.num_buffers)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -237,6 +340,26 @@ mod tests {
 
     fn chunk() -> Vec<u8> {
         vec![0u8; FRAMES_PER_CHUNK * MONO_S16_FRAME_BYTES]
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_number_that_does_not_fit_is_refused() {
+        let mut settings = CaptureSettings::default();
+        for (name, value) in [
+            ("samplerate", 0),
+            ("samplerate", (1 << 32) + 1),
+            ("channels", 0),
+            ("channels", 257),
+        ] {
+            let result = settings.set_property(name, &PropValue::Uint(value));
+            assert_eq!(result, Err(PropError::Value), "{name}={value}");
+        }
+        assert_eq!((settings.sample_rate, settings.channels), (48_000, 2));
+        settings
+            .set_property("channels", &PropValue::Uint(6))
+            .unwrap();
+        assert_eq!(settings.get_property("channels"), Some(PropValue::Uint(6)));
     }
 
     #[test]
