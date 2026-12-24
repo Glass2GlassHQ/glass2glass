@@ -763,7 +763,8 @@ counts an unlinked track once its first fragment arrives. Positions use the same
 Every port of a demuxer opens with one segment, which starts at the earliest track. Without
 a live source in the pipeline, `tsdemux`, `flvdemux`, `matroskademux`, `mpegpsdemux` and
 `oggdemux` hold the first units until each linked audio and video track has sent a unit that
-presents after its first one, or the units held span 700 ms of decode time, or the stream ends
+presents after its first one, or the units held span 700 ms of decode time, those of unlinked
+tracks while no linked one has sent any, or the stream ends
 (`OpeningUnits`, `m3303_segment_opens_at_the_earliest_start`). ffmpeg reads ahead the same
 way to find its start time. gst's `tsdemux` opens at the first PCR instead, which plays
 nothing for the time the muxer put between the PCR and the first frame, 0.7 s with ffmpeg's.

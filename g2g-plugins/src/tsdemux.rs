@@ -1546,13 +1546,15 @@ impl TsDemuxN {
             .map(|(pid, _)| u64::from(*pid))
             .collect();
         let place = |u: &EsUnit| {
-            let (_, port) = opening_ports.iter().find(|(pid, _)| *pid == u.pid)?;
-            let tunes_in = self.ports[*port] != TsStream::Mpeg2
-                || self.mpeg2_tuned_in[*port]
-                || mpeg2_can_open_here(&u.data);
+            let port = opening_ports.iter().find(|(pid, _)| *pid == u.pid);
+            let tunes_in = port.is_none_or(|&(_, port)| {
+                self.ports[port] != TsStream::Mpeg2
+                    || self.mpeg2_tuned_in[port]
+                    || mpeg2_can_open_here(&u.data)
+            });
             let pts_ns = ticks_90khz_to_ns(u.pts_90khz.filter(|_| tunes_in)?);
             Some(UnitPlace {
-                track: u64::from(u.pid),
+                track: port.map(|&(pid, _)| u64::from(pid)),
                 pts_ns,
                 dts_ns: u.dts_90khz.map_or(pts_ns, ticks_90khz_to_ns),
             })

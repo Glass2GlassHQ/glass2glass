@@ -1733,7 +1733,7 @@ impl OggDemuxN {
     ) -> Result<(), G2gError> {
         let ports: Vec<u64> = (0..self.ports.len() as u64).collect();
         let place = |unit: &OggUnit| UnitPlace {
-            track: unit.port as u64,
+            track: Some(unit.port as u64),
             pts_ns: unit.timing.pts_ns,
             dts_ns: unit.timing.dts_ns,
         };

@@ -737,7 +737,7 @@ impl MkvDemux {
         let frames = self.demux.take_frames();
         let expected = selected_track.as_slice();
         let place = |f: &crate::matroska::MkvFrame| opening_place(f, expected);
-        let places = frames.iter().filter_map(place).collect();
+        let places = frames.iter().map(place).collect();
         let preroll_ns = decoder_preroll_ns(&Self::output_caps(self.stream));
         self.seek.set_preroll_ns(0, preroll_ns);
         for f in self.opening.pass(frames, expected, places, ended) {
@@ -1409,12 +1409,12 @@ impl SeekUnit for crate::matroska::MkvFrame {
     }
 }
 
-fn opening_place(frame: &crate::matroska::MkvFrame, tracks: &[u64]) -> Option<UnitPlace> {
-    tracks.contains(&frame.track).then(|| UnitPlace {
-        track: frame.track,
+fn opening_place(frame: &crate::matroska::MkvFrame, tracks: &[u64]) -> UnitPlace {
+    UnitPlace {
+        track: Some(frame.track).filter(|track| tracks.contains(track)),
         pts_ns: frame.pts_ns,
         dts_ns: frame.decode_ns(),
-    })
+    }
 }
 
 fn block_timing(frame: &crate::matroska::MkvFrame) -> FrameTiming {
@@ -1964,7 +1964,7 @@ impl MkvDemuxN {
             })
             .collect();
         let place = |f: &crate::matroska::MkvFrame| opening_place(f, &expected);
-        let places = frames.iter().filter_map(place).collect();
+        let places = frames.iter().map(place).collect();
         self.opening.pass(frames, &expected, places, ended)
     }
 

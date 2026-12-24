@@ -1112,14 +1112,14 @@ impl SeekUnit for ConfiguredUnit {
 fn opening_places(units: &[ConfiguredUnit], emitters: &[StreamEmitter]) -> Vec<UnitPlace> {
     let place = |configured: &ConfiguredUnit| {
         let unit = &configured.unit;
-        let track = emitters.iter().position(|emitter| emitter.carries(unit))?;
-        Some(UnitPlace {
-            track: track as u64,
+        let track = emitters.iter().position(|emitter| emitter.carries(unit));
+        UnitPlace {
+            track: track.map(|track| track as u64),
             pts_ns: unit.pts_ns(),
             dts_ns: unit.dts_ns(),
-        })
+        }
     };
-    units.iter().filter_map(place).collect()
+    units.iter().map(place).collect()
 }
 
 /// `FlvDemux`'s settable properties.

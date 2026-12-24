@@ -2200,10 +2200,10 @@ impl PsDemuxN {
                 stream_id: u.stream_id,
                 substream_id: u.substream_id,
             };
-            let port = self.port_for_stream(es).filter(|&port| opens(port))?;
+            let port = self.port_for_stream(es).filter(|&port| opens(port));
             let pts_ns = ns_from_90khz(u.pts_90khz)?;
             Some(UnitPlace {
-                track: port as u64,
+                track: port.map(|port| port as u64),
                 pts_ns,
                 dts_ns: ns_from_90khz(u.dts_90khz).unwrap_or(pts_ns),
             })

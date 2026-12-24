@@ -6,7 +6,8 @@ use alloc::vec::Vec;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UnitPlace {
-    pub(crate) track: u64,
+    // `None` for a unit of no expected track
+    pub(crate) track: Option<u64>,
     pub(crate) pts_ns: u64,
     pub(crate) dts_ns: u64,
 }
@@ -27,6 +28,7 @@ pub(crate) struct OpeningUnits<U> {
     held: Vec<U>,
     tracks: Vec<TrackOpening>,
     first_dts_ns: Option<u64>,
+    first_unexpected_dts_ns: Option<u64>,
     start_ns: Option<u64>,
     is_past_longest_wait: bool,
 }
@@ -38,6 +40,7 @@ impl<U> Default for OpeningUnits<U> {
             held: Vec::new(),
             tracks: Vec::new(),
             first_dts_ns: None,
+            first_unexpected_dts_ns: None,
             start_ns: None,
             is_past_longest_wait: false,
         }
@@ -53,7 +56,7 @@ impl<U> OpeningUnits<U> {
         !self.waits && self.held.is_empty()
     }
 
-    // `places` has the stamped units of the tracks in `expected_tracks`
+    // `places` has the stamped units, and those of `expected_tracks` name their track
     pub(crate) fn pass(
         &mut self,
         units: Vec<U>,
@@ -81,16 +84,26 @@ impl<U> OpeningUnits<U> {
     fn note(&mut self, at: UnitPlace) {
         // ISO/IEC 13818-1 2.7.4 stamps every stream at least each 700 ms, so a track silent for longer starts later
         const LONGEST_WAIT_NS: u64 = 700_000_000;
-        let first_dts_ns = *self.first_dts_ns.get_or_insert(at.dts_ns);
-        self.is_past_longest_wait |= at.dts_ns.saturating_sub(first_dts_ns) > LONGEST_WAIT_NS;
+        let first_dts_ns = match at.track {
+            Some(_) => &mut self.first_dts_ns,
+            None => &mut self.first_unexpected_dts_ns,
+        };
+        let first_dts_ns = *first_dts_ns.get_or_insert(at.dts_ns);
+        let is_past = at.dts_ns.saturating_sub(first_dts_ns) > LONGEST_WAIT_NS;
+        let Some(track) = at.track else {
+            // an expected track can start later, but not have the rest of the file held for it
+            self.is_past_longest_wait |= is_past && self.tracks.is_empty();
+            return;
+        };
+        self.is_past_longest_wait |= is_past;
         self.start_ns = Some(
             self.start_ns
                 .map_or(at.pts_ns, |start| start.min(at.pts_ns)),
         );
-        match self.tracks.iter_mut().find(|t| t.track == at.track) {
+        match self.tracks.iter_mut().find(|t| t.track == track) {
             Some(opening) => opening.start_is_known |= at.pts_ns >= opening.first_pts_ns,
             None => self.tracks.push(TrackOpening {
-                track: at.track,
+                track,
                 first_pts_ns: at.pts_ns,
                 start_is_known: false,
             }),
@@ -120,5 +133,32 @@ impl<U> OpeningUnits<U> {
     pub(crate) fn segment_start_ns(&self, first_unit_ns: u64) -> u64 {
         self.start_ns
             .map_or(first_unit_ns, |start| start.min(first_unit_ns))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_track_without_units_does_not_hold_the_others() {
+        const SOUND: u64 = 1;
+        const FRAME_NS: u64 = 40_000_000;
+        let mut opening = OpeningUnits::default();
+        opening.configure_liveness(false);
+        let mut pass = |unit: u64| {
+            let place = UnitPlace {
+                track: None,
+                pts_ns: unit * FRAME_NS,
+                dts_ns: unit * FRAME_NS,
+            };
+            opening.pass(Vec::from([unit]), &[SOUND], Vec::from([place]), false)
+        };
+        // the unit at 720 ms is the first one more than 700 ms past the start
+        for unit in 0..18 {
+            assert!(pass(unit).is_empty(), "unit {unit}");
+        }
+        assert_eq!(pass(18), (0..=18).collect::<Vec<_>>());
+        assert_eq!(pass(19), [19]);
     }
 }
