@@ -32,7 +32,6 @@ use g2g_core::{
 use crate::aacparse::{adts_frame, sample_rate_index, ADTS_PROFILE_AAC_LC};
 use crate::audioinputspan::AudioInputSpan;
 
-const DEFAULT_BITRATE_BPS: u32 = 128_000;
 // AAC-LC codes 1024 samples per channel in each access unit
 const SAMPLES_PER_ACCESS_UNIT: usize = 1024;
 const MAX_CHANNELS: u8 = 2;
@@ -124,7 +123,10 @@ impl Drop for Converter {
 }
 
 impl Converter {
-    fn new(input: &AudioStreamBasicDescription, bitrate_bps: u32) -> Result<Self, G2gError> {
+    fn new(
+        input: &AudioStreamBasicDescription,
+        bitrate_bps: Option<u32>,
+    ) -> Result<Self, G2gError> {
         let output = AudioStreamBasicDescription {
             mSampleRate: input.mSampleRate,
             mFormatID: kAudioFormatMPEG4AAC,
@@ -146,16 +148,17 @@ impl Converter {
             )
         })?;
         let converter = Self(converter);
-        let mut bitrate = bitrate_bps;
-        // SAFETY: the bitrate property is one UInt32.
-        check(unsafe {
-            AudioConverterSetProperty(
-                converter.0,
-                kAudioConverterEncodeBitRate,
-                core::mem::size_of::<u32>() as u32,
-                NonNull::from(&mut bitrate).cast(),
-            )
-        })?;
+        if let Some(mut bitrate) = bitrate_bps {
+            // SAFETY: the bitrate property is one UInt32.
+            check(unsafe {
+                AudioConverterSetProperty(
+                    converter.0,
+                    kAudioConverterEncodeBitRate,
+                    core::mem::size_of::<u32>() as u32,
+                    NonNull::from(&mut bitrate).cast(),
+                )
+            })?;
+        }
         Ok(converter)
     }
 
@@ -214,7 +217,8 @@ impl Converter {
 }
 
 pub struct AtEnc {
-    bitrate_bps: u32,
+    // AudioToolbox refuses 128 kbit/s for mono up to 32 kHz, `None` leaves its default for the rate
+    bitrate_bps: Option<u32>,
     format: AudioFormat,
     channels: u8,
     sample_rate: u32,
@@ -248,7 +252,7 @@ impl Default for AtEnc {
 impl AtEnc {
     pub fn new() -> Self {
         Self {
-            bitrate_bps: DEFAULT_BITRATE_BPS,
+            bitrate_bps: None,
             format: AudioFormat::PcmS16Le,
             channels: 0,
             sample_rate: 0,
@@ -263,7 +267,7 @@ impl AtEnc {
     }
 
     pub fn with_bitrate_bps(mut self, bitrate_bps: u32) -> Self {
-        self.bitrate_bps = bitrate_bps;
+        self.bitrate_bps = Some(bitrate_bps);
         self
     }
 
@@ -442,11 +446,12 @@ impl AsyncElement for AtEnc {
     }
 
     fn properties(&self) -> &'static [PropertySpec] {
-        const PROPS: &[PropertySpec] =
-            &[
-                PropertySpec::new("bitrate", PropKind::Uint, "target bitrate, bits/second")
-                    .with_default("128000"),
-            ];
+        const PROPS: &[PropertySpec] = &[PropertySpec::new(
+            "bitrate",
+            PropKind::Uint,
+            "target bitrate, bits/second, 0 picks AudioToolbox's default for the sample rate and channels",
+        )
+        .with_default("0")];
         PROPS
     }
 
@@ -454,10 +459,8 @@ impl AsyncElement for AtEnc {
         match name {
             "bitrate" => {
                 let bitrate = value.as_uint().ok_or(PropError::Type)?;
-                self.bitrate_bps = u32::try_from(bitrate)
-                    .ok()
-                    .filter(|&bitrate| bitrate > 0)
-                    .ok_or(PropError::Value)?;
+                let bitrate = u32::try_from(bitrate).map_err(|_| PropError::Value)?;
+                self.bitrate_bps = (bitrate > 0).then_some(bitrate);
                 Ok(())
             }
             _ => Err(PropError::Unknown),
@@ -466,7 +469,7 @@ impl AsyncElement for AtEnc {
 
     fn get_property(&self, name: &str) -> Option<PropValue> {
         match name {
-            "bitrate" => Some(PropValue::Uint(u64::from(self.bitrate_bps))),
+            "bitrate" => Some(PropValue::Uint(u64::from(self.bitrate_bps.unwrap_or(0)))),
             _ => None,
         }
     }
