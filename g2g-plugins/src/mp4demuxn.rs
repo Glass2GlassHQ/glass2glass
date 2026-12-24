@@ -275,7 +275,12 @@ pub fn forwardable_streams(data: &[u8]) -> Vec<Mp4StreamInfo> {
                         | TrackKind::ClosedCaption { .. }
                         | TrackKind::OnvifMetadata => Vec::new(),
                     };
-                    Mp4StreamInfo { track_id: t.track_id, caps, video, config }
+                    Mp4StreamInfo {
+                        track_id: t.track_id,
+                        caps,
+                        video,
+                        config,
+                    }
                 })
                 .collect()
         })
