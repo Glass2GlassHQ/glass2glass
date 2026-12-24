@@ -283,7 +283,7 @@ async fn accept_loop(
     refused: &Cell<u64>,
 ) {
     loop {
-        let sock = accept_client(listener).await;
+        let (sock, _) = accept_client(|| listener.accept()).await;
         // Refusals answer on a detached task: one must not delay the next accept,
         // and a publisher that connected as a pad freed up still gets an answer
         // rather than a silently closed connection.

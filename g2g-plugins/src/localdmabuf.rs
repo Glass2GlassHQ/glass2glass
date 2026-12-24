@@ -74,6 +74,7 @@ const SRC_PROPS: &[PropertySpec] = &[
 ];
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::accept_client;
 use crate::arrivalstamp::SenderTimelineShift;
 use crate::scmfd;
 
@@ -626,7 +627,7 @@ impl DmaBufSrc {
         };
         listener.set_nonblocking(true).map_err(io_err)?;
         let listener = tokio::net::UnixListener::from_std(listener).map_err(io_err)?;
-        let (stream, _) = listener.accept().await.map_err(io_err)?;
+        let (stream, _) = accept_client(|| listener.accept()).await;
         let (rec, fd) = recv_record(&stream).await?.ok_or(G2gError::NotConfigured)?;
         if let Some(fd) = fd {
             close_fd(fd); // a caps record must not carry an fd

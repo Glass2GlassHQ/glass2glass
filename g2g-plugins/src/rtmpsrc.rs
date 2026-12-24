@@ -43,6 +43,7 @@ use g2g_core::{
 use g2g_core::log::Target;
 use g2g_core::NetworkFailure;
 
+use crate::acceptclient::accept_client;
 use crate::filesink::io_err;
 use crate::rtmp::{RtmpPlayer, RtmpRefusal, RtmpSession};
 use crate::rtmpsink::{before_start_timeout, parse_rtmp_url};
@@ -342,7 +343,7 @@ impl SourceLoop for RtmpSrc {
             };
             std_listener.set_nonblocking(true).map_err(io_err)?;
             let listener = tokio::net::TcpListener::from_std(std_listener).map_err(io_err)?;
-            let (mut stream, _addr) = listener.accept().await.map_err(io_err)?;
+            let (mut stream, _) = accept_client(|| listener.accept()).await;
 
             let mut session = RtmpSession::new();
             let mut sequence = 0u64;

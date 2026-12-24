@@ -17,6 +17,8 @@ use tokio::net::{UnixListener, UnixStream};
 use g2g_core::log::io_err;
 use g2g_core::G2gError;
 
+use crate::acceptclient::accept_client;
+
 // the mode bits of the control socket and the area
 pub(crate) type Access = u32;
 /// gst `shmsink`'s `perms` default, 0640.
@@ -232,7 +234,7 @@ impl ControlListener {
             self.listener = Some(UnixListener::from_std(bound).map_err(io_err)?);
         }
         let listener = self.listener.as_ref().ok_or(G2gError::NotConfigured)?;
-        let (stream, _peer) = listener.accept().await.map_err(io_err)?;
+        let (stream, _) = accept_client(|| listener.accept()).await;
         Ok(stream)
     }
 }

@@ -283,7 +283,7 @@ async fn serve_on(
     let mut shutdown = pin!(shutdown);
     loop {
         tokio::select! {
-            stream = accept_client(&listener) => {
+            (stream, _) = accept_client(|| listener.accept()) => {
                 while connections.try_join_next().is_some() {}
                 let observer = observer.clone();
                 let taps = taps.clone();
