@@ -298,8 +298,16 @@ pub unsafe extern "C" fn g2g_bridge_push_buf(
     let Some(bridge) = (unsafe { bridge.as_mut() }) else {
         return 0;
     };
-    // SAFETY: caller guarantees `len` readable bytes at `data`.
-    let bytes = unsafe { slice::from_raw_parts(data, len) };
+    if data.is_null() && len != 0 {
+        return 0;
+    }
+    // gst maps an empty buffer to a null pointer
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: caller guarantees `len` readable bytes at `data`.
+        unsafe { slice::from_raw_parts(data, len) }
+    };
     let meta = bridge.take_frame_meta();
     let mut frame = MemoryDomain::System(SystemSlice::from_boxed(bytes.into()));
     // each retry pushes a refcounted handle instead of copying the bytes again
@@ -590,6 +598,22 @@ mod tests {
         // SAFETY: returns a sizeof, no arguments.
         let c_size = unsafe { g2g_bridge_out_size() };
         assert_eq!(c_size, core::mem::size_of::<G2gOut>());
+    }
+
+    // gst maps an empty buffer to a null pointer
+    #[test]
+    fn an_empty_buffer_with_a_null_pointer_goes_through() {
+        let caps = c"video/x-raw,format=RGBA,width=2,height=2,framerate=30/1";
+        // SAFETY: the strings are NUL-terminated and outlive the call.
+        let bridge = unsafe { g2g_bridge_create(c"identity".as_ptr(), caps.as_ptr(), ptr::null()) };
+        assert!(!bridge.is_null(), "the bridge builds");
+        // SAFETY: `bridge` is live, and a null pointer covers no bytes.
+        assert_eq!(unsafe { g2g_bridge_push_buf(bridge, ptr::null(), 0, 0) }, 1);
+        // SAFETY: as above, the call fails before it reads the 16 bytes.
+        let pushed = unsafe { g2g_bridge_push_buf(bridge, ptr::null(), 16, 0) };
+        assert_eq!(pushed, 0, "16 bytes at a null pointer are refused");
+        // SAFETY: `bridge` came from `g2g_bridge_create` and is destroyed once.
+        unsafe { g2g_bridge_destroy(bridge) };
     }
 
     #[cfg(target_os = "linux")]

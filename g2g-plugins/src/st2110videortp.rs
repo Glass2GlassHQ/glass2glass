@@ -46,7 +46,7 @@ use crate::filesink::io_err;
 use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
 use crate::st2110net::{
     payload_type_property, port_property, PacedRtpOutput, RtpBinding, RtpDestination,
-    HOST_PROPERTY, MAX_PACKET_PROPERTY, PACING_PROPERTY, SSRC_PROPERTY,
+    SamplingInstants, HOST_PROPERTY, MAX_PACKET_PROPERTY, PACING_PROPERTY, SSRC_PROPERTY,
 };
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 #[cfg(unix)]
@@ -110,7 +110,7 @@ pub struct St2110VideoSink {
     height: usize,
     sampling: Option<Sampling>,
     packetizer: Option<St2110VideoPacketizer>,
-    clock_sync: Option<ClockSync>,
+    sampling_instants: SamplingInstants,
 }
 
 impl core::fmt::Debug for St2110VideoSink {
@@ -139,7 +139,7 @@ impl St2110VideoSink {
             height: 0,
             sampling: None,
             packetizer: None,
-            clock_sync: None,
+            sampling_instants: SamplingInstants::default(),
         }
     }
 
@@ -203,7 +203,7 @@ impl AsyncElement for St2110VideoSink {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.sampling_instants.clock_sync = Some(sync);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -243,13 +243,11 @@ impl AsyncElement for St2110VideoSink {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
+                    let tai = self.sampling_instants.tai_ns(frame.timing);
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     let pkt = self.packetizer.as_mut().ok_or(G2gError::NotConfigured)?;
-                    // The frame's sampling instant on the PTP timeline: base + PTS.
-                    let base = self.clock_sync.as_ref().map_or(0, ClockSync::base_time);
-                    let tai = base.saturating_add(frame.timing.pts_ns);
                     let packets = pkt
                         .packetize(slice, self.width, self.height, tai)
                         .ok_or(G2gError::CapsMismatch)?;
@@ -257,6 +255,10 @@ impl AsyncElement for St2110VideoSink {
                 }
                 PipelinePacket::CapsChanged(c) => {
                     video_geometry(&c)?;
+                    Ok(())
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.sampling_instants.note_segment(segment);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -752,6 +754,28 @@ mod tests {
             },
             0,
         ))
+    }
+
+    #[test]
+    fn timestamps_go_on_over_a_loop() {
+        let receiver = crate::testutil::rtp_receiver();
+        let mut sink = St2110VideoSink::new();
+        sink.output.destination.host = String::from("127.0.0.1");
+        sink.output.destination.port = receiver.local_addr().unwrap().port();
+        sink.configure_pipeline(&Caps::RawVideo {
+            format: RawVideoFormat::Gray8,
+            width: Dim::Fixed(8),
+            height: Dim::Fixed(8),
+            framerate: Rate::Fixed(100 << 16),
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+        })
+        .expect("sink configures");
+        for packet in crate::testutil::loop_of(|pts_ns| raw_frame(alloc::vec![0x5a; 64], pts_ns)) {
+            block_on(sink.process(packet, &mut Capture::default())).expect("sink sends");
+        }
+        crate::testutil::assert_looped_rtp_times(&receiver, 90_000);
     }
 
     #[test]

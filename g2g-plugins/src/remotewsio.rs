@@ -29,7 +29,6 @@ use g2g_core::log::Target;
 use g2g_core::wire::{decode_packet, encode_packet};
 use g2g_core::{G2gError, HardwareError, NetworkFailure, PipelinePacket, PropError, PropValue};
 
-use crate::filesink::io_err;
 use crate::remotecertificate::{
     accept_tls, accept_with_passphrase, load_certificate, receive_key_message, server_tls,
 };
@@ -174,7 +173,7 @@ async fn accept_wss(
     tls: &Arc<ServerConfig>,
 ) -> Result<WebSocketStream<RemoteStream>, G2gError> {
     loop {
-        let (tcp, peer) = listener.accept().await.map_err(io_err)?;
+        let (tcp, peer) = remotetcptls::accept_tcp(listener).await?;
         let handshake = async {
             let stream = accept_tls(tcp, tls).await?;
             accept_async(RemoteStream::Tls(Box::new(stream)))

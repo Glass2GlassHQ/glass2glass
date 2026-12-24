@@ -9,7 +9,7 @@
 //! sends the negotiated caps as the stream's leading `CapsChanged`, then forwards
 //! every subsequent `PipelinePacket` ([`g2g_core::wire`]-serialized). Both dedup
 //! the caps against the last sent, and both optionally reconnect: a failed connect
-//! or send is retried with a short backoff (re-sending caps on the new
+//! or send is retried with a short backoff (re-sending caps and segment on the new
 //! connection), tolerating a late-starting or restarting peer. They differ only in
 //! the transport primitive: how the connection is dialed, how one packet is sent,
 //! and the destination knob (a host/port vs a WebSocket URL).
@@ -30,6 +30,7 @@ use g2g_core::clock::{ClockCandidate, ClockSync};
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
     PadTemplate, PadTemplates, PipelinePacket, PropError, PropValue, PropertySpec, Reconfigure,
+    Segment,
 };
 
 use g2g_core::memory::DomainSet;
@@ -59,6 +60,10 @@ pub struct RemoteClient<T: PacketSink> {
     /// (deduped) before the next data frame, so the far side always sees the
     /// current caps as an ordered `CapsChanged`.
     caps: PeerCaps,
+    // the segment in force, and whether this connection's peer has it
+    segment: Option<Segment>,
+    segment_sent: bool,
+    wants_keyframe: bool,
     configured: bool,
     sent: u64,
     /// Reconnect budget: 0 (default) = no reconnect (a failure is a hard error);
@@ -83,6 +88,9 @@ impl<T: PacketSink> RemoteClient<T> {
         Self {
             transport,
             caps: PeerCaps::default(),
+            segment: None,
+            segment_sent: false,
+            wants_keyframe: false,
             configured: false,
             sent: 0,
             reconnect_attempts: 0,
@@ -91,7 +99,7 @@ impl<T: PacketSink> RemoteClient<T> {
 
     /// Tolerate a late-starting or restarting peer: retry the connect and any
     /// failed send up to `attempts` times (with a short backoff), re-sending the
-    /// current caps on each new connection. `0` restores the default (a failure
+    /// current caps and segment on each new connection. `0` restores the default (a failure
     /// ends the pipeline).
     pub fn with_reconnect(mut self, attempts: u32) -> Self {
         self.reconnect_attempts = attempts;
@@ -115,13 +123,16 @@ impl<T: PacketSink> RemoteClient<T> {
             .map_err(G2gError::during_connect)?;
         // A new connection needs the caps re-sent as its first packet.
         self.caps.forget_sent();
+        self.segment_sent = false;
+        // a receiver that missed the frames before a reconnect decodes from the next keyframe
+        self.wants_keyframe = self.sent > 0;
         Ok(())
     }
 
-    /// Ensure the connection is up and the current caps are sent, then send
+    /// Ensure the connection is up and the current caps and segment are sent, then send
     /// `packet` (when `Some`). On any failure, if reconnect is enabled and the
     /// budget is not spent, drop the connection, back off, and retry the whole
-    /// cycle (reconnect + caps + packet); otherwise return the error.
+    /// cycle (reconnect + caps + segment + packet); otherwise return the error.
     async fn deliver(&mut self, packet: Option<&PipelinePacket>) -> Result<(), G2gError> {
         let mut tries = 0u32;
         loop {
@@ -133,6 +144,13 @@ impl<T: PacketSink> RemoteClient<T> {
                     self.transport
                         .send(&PipelinePacket::CapsChanged(caps))
                         .await?;
+                    self.sent += 1;
+                }
+                if let Some(segment) = self.segment.filter(|_| !self.segment_sent) {
+                    self.transport
+                        .send(&PipelinePacket::Segment(segment))
+                        .await?;
+                    self.segment_sent = true;
                     self.sent += 1;
                 }
                 if let Some(p) = packet {
@@ -213,6 +231,11 @@ impl<T: PacketSink> AsyncElement for RemoteClient<T> {
                     self.caps.set_current(caps);
                     self.deliver(None).await?;
                 }
+                PipelinePacket::Segment(segment) => {
+                    self.segment = Some(segment);
+                    self.segment_sent = false;
+                    self.deliver(None).await?;
+                }
                 PipelinePacket::Eos => {
                     self.deliver(Some(&PipelinePacket::Eos)).await?;
                     // Half-close so the far side reads the end after draining Eos.
@@ -225,8 +248,8 @@ impl<T: PacketSink> AsyncElement for RemoteClient<T> {
     }
 
     fn take_reconfigure(&mut self) -> Option<Reconfigure> {
-        self.transport
-            .take_keyframe_request()
+        let requested = self.transport.take_keyframe_request();
+        (core::mem::take(&mut self.wants_keyframe) || requested)
             .then_some(Reconfigure::ForceKeyframe)
     }
 

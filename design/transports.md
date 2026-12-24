@@ -1169,8 +1169,9 @@ so a peer cannot claim a length and fill memory.
 and a `reconnect-attempts` property. The initial connect is deferred and retried
 with a short backoff, and a mid-stream send failure drops the dead socket,
 reconnects, and re-sends the current caps, the far side's required first packet,
-before retrying, so a peer that starts late or restarts is tolerated up to the
-attempt budget.
+and the current `Segment` before retrying, so a peer that starts late or restarts
+is tolerated up to the attempt budget. A reconnect also requests a keyframe from
+upstream.
 
 `RemoteSrc` / `RemoteWsSrc` / `RemoteWtSrc` take `with_reconnect()` and a
 `keep-listening` property. A client that drops without a clean `Eos` is not the
@@ -1178,7 +1179,9 @@ stream's end: the source keeps its listener open and accepts a replacement
 client, which re-sends its leading caps to be forwarded downstream so it
 re-negotiates if changed. A failed connection counts as a drop, and a failed
 replacement accept is retried every second, which in caller mode is a redial
-of a sender that is restarting. Only an explicit `Eos` or a frame limit ends a
+of a sender that is restarting. The TCP and WebSocket listeners send TCP keepalive
+probes, so the connection of a sender whose host or link went away fails after
+10 s and the sender can come back. Only an explicit `Eos` or a frame limit ends a
 keep-listening source. `RemoteWtSrc::open_data_channel_with_greeting` sends its
 greeting first on each connection and drops the messages queued while no
 connection was up. Both directions are validated over loopback, the sink

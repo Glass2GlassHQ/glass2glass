@@ -46,7 +46,8 @@ use crate::filesink::io_err;
 use crate::st2110anc::{AncField, St2110AncDepacketizer, St2110AncPacketizer};
 use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
 use crate::st2110net::{
-    payload_type_property, port_property, RtpBinding, RtpDestination, HOST_PROPERTY, SSRC_PROPERTY,
+    payload_type_property, port_property, RtpBinding, RtpDestination, SamplingInstants,
+    HOST_PROPERTY, SSRC_PROPERTY,
 };
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 use crate::st291::{AncPacket, CAPTION_DID, CEA708_CDP_SDID};
@@ -101,7 +102,7 @@ pub struct St2110AncSink {
     codec: Option<VideoCodec>,
     packetizer: Option<St2110AncPacketizer>,
     socket: Option<UdpSocket>,
-    clock_sync: Option<ClockSync>,
+    sampling_instants: SamplingInstants,
 }
 
 impl core::fmt::Debug for St2110AncSink {
@@ -131,7 +132,7 @@ impl St2110AncSink {
             codec: None,
             packetizer: None,
             socket: None,
-            clock_sync: None,
+            sampling_instants: SamplingInstants::default(),
         }
     }
 
@@ -179,7 +180,7 @@ impl AsyncElement for St2110AncSink {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.sampling_instants.clock_sync = Some(sync);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -232,6 +233,7 @@ impl AsyncElement for St2110AncSink {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
+                    let tai = self.sampling_instants.tai_ns(frame.timing);
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
@@ -247,9 +249,6 @@ impl AsyncElement for St2110AncSink {
                     let cdp = build_cdp(&triples, self.frame_rate_code, self.cdp_seq);
                     self.cdp_seq = self.cdp_seq.wrapping_add(1);
                     let anc = AncPacket::from_bytes(CAPTION_DID, CEA708_CDP_SDID, &cdp);
-                    // The video frame's sampling instant on the PTP timeline.
-                    let base = self.clock_sync.as_ref().map_or(0, ClockSync::base_time);
-                    let tai = base.saturating_add(frame.timing.pts_ns);
                     let rtp = pkt
                         .packetize(&[anc], tai, AncField::Progressive)
                         .expect("build_cdp caps a CDP at 31 triples, under 255 words");
@@ -258,6 +257,10 @@ impl AsyncElement for St2110AncSink {
                 }
                 PipelinePacket::CapsChanged(c) => {
                     video_codec(&c)?;
+                    Ok(())
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.sampling_instants.note_segment(segment);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -533,6 +536,25 @@ mod tests {
             },
             0,
         ))
+    }
+
+    #[test]
+    fn timestamps_go_on_over_a_loop() {
+        let receiver = crate::testutil::rtp_receiver();
+        let mut sink = St2110AncSink::new();
+        sink.destination.host = String::from("127.0.0.1");
+        sink.destination.port = receiver.local_addr().unwrap().port();
+        sink.configure_pipeline(&h264_caps())
+            .expect("sink configures");
+        let caption = CcTriple {
+            cc_type: 0,
+            b0: b'H',
+            b1: b'I',
+        };
+        for packet in crate::testutil::loop_of(|pts_ns| video_frame(h264_au(&[caption]), pts_ns)) {
+            block_on(sink.process(packet, &mut Capture::default())).expect("sink sends");
+        }
+        crate::testutil::assert_looped_rtp_times(&receiver, 90_000);
     }
 
     #[test]

@@ -8,6 +8,8 @@
 //!  B. source keep-listening: a `RemoteSrc::with_reconnect` accepts a replacement
 //!     client when the first drops without a clean `Eos`, so the stream continues
 //!     across a sender restart.
+//!  C. receiver restart: the sink gives the restarted receiver the segment in
+//!     force and asks its upstream for a keyframe.
 #![cfg(feature = "remote")]
 
 use core::future::Future;
@@ -16,10 +18,10 @@ use std::net::TcpListener as StdTcpListener;
 use std::time::Duration;
 
 use g2g_core::frame::Frame;
-use g2g_core::runtime::{run_simple_pipeline, LatencyProfile};
+use g2g_core::runtime::{run_simple_pipeline, LatencyProfile, SourceLoop};
 use g2g_core::{
     AsyncElement, Caps, ConfigureOutcome, Dim, FrameTiming, G2gError, OutputSink, PipelineClock,
-    PipelinePacket, PushOutcome, Rate, RawVideoFormat,
+    PipelinePacket, PushOutcome, Rate, RawVideoFormat, Reconfigure, Segment,
 };
 
 use g2g_plugins::remotesink::RemoteSink;
@@ -241,4 +243,81 @@ async fn source_reaccepts_after_sender_drops() {
         collect.caps
     );
     assert!(collect.eos, "stream ended (frame limit)");
+}
+
+struct FirstPackets(Vec<PipelinePacket>);
+
+impl OutputSink for FirstPackets {
+    fn poll_push(
+        &mut self,
+        _cx: &mut core::task::Context<'_>,
+        packet_slot: &mut Option<PipelinePacket>,
+    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
+        self.0.extend(packet_slot.take());
+        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
+    }
+}
+
+/// C: a receiver that restarts gets the segment its frames are timed by.
+#[tokio::test]
+async fn a_restarted_receiver_gets_the_segment_and_a_keyframe_request() {
+    // the frames each receiver takes before its process ends
+    const RECEIVED: u64 = 2;
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut sink = RemoteSink::new(address).with_reconnect(200);
+    sink.configure_pipeline(&test_caps()).expect("configure");
+    let mut segment = Segment::new();
+    segment.start = 36_000_000_000_000;
+
+    let receiving = async {
+        let mut listener = Some(listener);
+        let mut receivers = Vec::new();
+        for _ in 0..2 {
+            let listener = listener
+                .take()
+                .unwrap_or_else(|| StdTcpListener::bind(address).expect("bind again"));
+            let mut src = RemoteSrc::from_listener(listener)
+                .unwrap()
+                .with_frame_limit(RECEIVED);
+            let caps = src.intercept_caps().await.expect("caps");
+            src.configure_pipeline(&caps).expect("configure");
+            let mut out = FirstPackets(Vec::new());
+            src.run(&mut out).await.expect("run");
+            receivers.push(out.0);
+        }
+        receivers
+    };
+    let sending = async {
+        sink.process(PipelinePacket::Segment(segment), &mut NullOut)
+            .await
+            .expect("segment");
+        // the frame that finds the connection closed is sent again on the next one
+        while sink.take_reconfigure() != Some(Reconfigure::ForceKeyframe) {
+            sink.process(PipelinePacket::DataFrame(frame(0)), &mut NullOut)
+                .await
+                .expect("frame");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for sequence in 1..RECEIVED {
+            sink.process(PipelinePacket::DataFrame(frame(sequence)), &mut NullOut)
+                .await
+                .expect("frame");
+            assert_eq!(sink.take_reconfigure(), None, "one request per reconnect");
+        }
+    };
+    let (receivers, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(receiving, sending)
+    })
+    .await
+    .expect("both receivers finish");
+    for packets in &receivers {
+        let [PipelinePacket::CapsChanged(caps), PipelinePacket::Segment(received), PipelinePacket::DataFrame(_), ..] =
+            packets.as_slice()
+        else {
+            panic!("caps, segment and frames, got {packets:?}");
+        };
+        assert_eq!(caps, &test_caps());
+        assert_eq!(received, &segment);
+    }
 }

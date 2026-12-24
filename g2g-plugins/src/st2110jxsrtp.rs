@@ -43,7 +43,7 @@ use crate::st2110dup::{spawn_rtp_receiver, IDLE_TIMEOUT_PROPERTY};
 use crate::st2110jxs::{St2110JxsDepacketizer, St2110JxsPacketizer};
 use crate::st2110net::{
     payload_type_property, port_property, PacedRtpOutput, RtpBinding, RtpDestination,
-    HOST_PROPERTY, MAX_PACKET_PROPERTY, PACING_PROPERTY, SSRC_PROPERTY,
+    SamplingInstants, HOST_PROPERTY, MAX_PACKET_PROPERTY, PACING_PROPERTY, SSRC_PROPERTY,
 };
 use crate::st2110sdp::{St2110Essence, St2110Sdp};
 use g2g_core::caps_parse::parse_raw_format;
@@ -112,7 +112,7 @@ pub struct St2110JxsSink {
     /// this is informative, not a pixel layout). Defaults to the broadcast norm.
     sampling: Sampling,
     packetizer: Option<St2110JxsPacketizer>,
-    clock_sync: Option<ClockSync>,
+    sampling_instants: SamplingInstants,
 }
 
 impl core::fmt::Debug for St2110JxsSink {
@@ -141,7 +141,7 @@ impl St2110JxsSink {
             height: 0,
             sampling: Sampling::YCbCr422_10,
             packetizer: None,
-            clock_sync: None,
+            sampling_instants: SamplingInstants::default(),
         }
     }
 
@@ -203,7 +203,7 @@ impl AsyncElement for St2110JxsSink {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.sampling_instants.clock_sync = Some(sync);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -256,18 +256,20 @@ impl AsyncElement for St2110JxsSink {
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(frame) => {
+                    let tai = self.sampling_instants.tai_ns(frame.timing);
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     let pkt = self.packetizer.as_mut().ok_or(G2gError::NotConfigured)?;
-                    // The frame's sampling instant on the PTP timeline: base + PTS.
-                    let base = self.clock_sync.as_ref().map_or(0, ClockSync::base_time);
-                    let tai = base.saturating_add(frame.timing.pts_ns);
                     let packets = pkt.packetize(slice, tai);
                     self.output.send(packets).await
                 }
                 PipelinePacket::CapsChanged(c) => {
                     jxs_geometry(&c)?;
+                    Ok(())
+                }
+                PipelinePacket::Segment(segment) => {
+                    self.sampling_instants.note_segment(segment);
                     Ok(())
                 }
                 _ => Ok(()),
@@ -573,6 +575,19 @@ mod tests {
             pixel_aspect: g2g_core::PixelAspect::Any,
             alignment: g2g_core::BitstreamAlignment::Unspecified,
         }
+    }
+
+    #[test]
+    fn timestamps_go_on_over_a_loop() {
+        let receiver = crate::testutil::rtp_receiver();
+        let mut sink = St2110JxsSink::new();
+        sink.output.destination.host = String::from("127.0.0.1");
+        sink.output.destination.port = receiver.local_addr().unwrap().port();
+        sink.configure_pipeline(&caps()).expect("sink configures");
+        for packet in crate::testutil::loop_of(|pts_ns| jxs_frame(alloc::vec![0x33; 200], pts_ns)) {
+            block_on(sink.process(packet, &mut Capture::default())).expect("sink sends");
+        }
+        crate::testutil::assert_looped_rtp_times(&receiver, 90_000);
     }
 
     #[test]

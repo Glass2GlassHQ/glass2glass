@@ -20,6 +20,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::log::Target;
+#[cfg(feature = "srt")]
+use g2g_core::{G2gError, NetworkFailure};
 
 // libsrt's SRTO_PEERIDLETIMEO default
 pub const PEER_IDLE_TIMEOUT_NS: u64 = 5_000_000_000;
@@ -43,7 +45,10 @@ pub const URQ_CONCLUSION: u32 = 0xFFFF_FFFF; // -1
 pub const URQ_AGREEMENT: u32 = 0xFFFF_FFFE; // -2
                                             // a handshake type at or past this rejects the connection, the excess is the reason
 const URQ_FAILURE_TYPES: u32 = 1000;
-// libsrt's SRT_REJ_UNSECURE, a passphrase or key the listener requires is missing or different
+// libsrt's SRT_REJ_BADSECRET, the caller made its key from another passphrase
+#[cfg(feature = "srt")]
+const REJECT_BAD_SECRET: u32 = URQ_FAILURE_TYPES + 10;
+// libsrt's SRT_REJ_UNSECURE, only one side has a passphrase, or the key has another length
 const REJECT_UNSECURE: u32 = URQ_FAILURE_TYPES + 11;
 // libsrt's SRT_REJX_NOTFOUND, the listener does not serve the stream id
 const REJECT_STREAM_NOT_FOUND: u32 = URQ_FAILURE_TYPES + 1404;
@@ -586,6 +591,42 @@ fn rendezvous_role(own_cookie: u32, peer_cookie: u32) -> Option<RendezvousState>
     Some(RendezvousState::Initiator)
 }
 
+// the keys a side accepts from its peer
+#[cfg(feature = "srt")]
+#[derive(Clone)]
+enum KeyRule {
+    Any,
+    Cleartext,
+    Passphrase(String),
+}
+
+#[cfg(feature = "srt")]
+impl core::fmt::Debug for KeyRule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            KeyRule::Any => "Any",
+            KeyRule::Cleartext => "Cleartext",
+            KeyRule::Passphrase(_) => "Passphrase(..)",
+        })
+    }
+}
+
+#[cfg(feature = "srt")]
+impl KeyRule {
+    // the stream key in a peer's KM, or the type of the rejection
+    fn stream_key(&self, km: Option<&[u8]>) -> Result<Option<crate::srtcrypto::SrtCrypto>, u32> {
+        match (self, km) {
+            (KeyRule::Any, _) | (KeyRule::Cleartext, None) => Ok(None),
+            (KeyRule::Passphrase(passphrase), Some(km)) => {
+                crate::srtcrypto::SrtCrypto::from_km(km, passphrase)
+                    .map(Some)
+                    .ok_or(REJECT_BAD_SECRET)
+            }
+            (KeyRule::Cleartext, Some(_)) | (KeyRule::Passphrase(_), None) => Err(REJECT_UNSECURE),
+        }
+    }
+}
+
 /// What the handshake driver wants the I/O layer to do after a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeStep {
@@ -620,6 +661,10 @@ pub struct SrtHandshake {
     // a listener answers a caller with another stream id or key length with a rejection
     required_stream_id: Option<String>,
     required_key_length: Option<usize>,
+    #[cfg(feature = "srt")]
+    key_rule: KeyRule,
+    #[cfg(feature = "srt")]
+    refused_key: bool,
     rejection: Option<u32>,
 }
 
@@ -654,6 +699,10 @@ impl SrtHandshake {
             peer_srt_flags: 0,
             required_stream_id: None,
             required_key_length: None,
+            #[cfg(feature = "srt")]
+            key_rule: KeyRule::Any,
+            #[cfg(feature = "srt")]
+            refused_key: false,
             rejection: None,
         }
     }
@@ -695,6 +744,10 @@ impl SrtHandshake {
             peer_srt_flags: 0,
             required_stream_id: None,
             required_key_length: None,
+            #[cfg(feature = "srt")]
+            key_rule: KeyRule::Any,
+            #[cfg(feature = "srt")]
+            refused_key: false,
             rejection: None,
         }
     }
@@ -708,6 +761,26 @@ impl SrtHandshake {
     pub fn admit_only(&mut self, stream_id: Option<String>, key_length: Option<usize>) {
         self.required_stream_id = stream_id;
         self.required_key_length = key_length;
+    }
+
+    // accepts only a peer whose key was made from `passphrase`, or only a cleartext one without it
+    #[cfg(feature = "srt")]
+    pub fn admit_key_from(&mut self, passphrase: Option<String>) {
+        self.key_rule = passphrase.map_or(KeyRule::Cleartext, KeyRule::Passphrase);
+    }
+
+    // the key of the established connection, `None` for cleartext
+    #[cfg(feature = "srt")]
+    pub fn stream_key(&self) -> Result<Option<crate::srtcrypto::SrtCrypto>, G2gError> {
+        self.key_rule
+            .stream_key(self.peer_km())
+            .map_err(|_| G2gError::Network(NetworkFailure::Connect))
+    }
+
+    // a listener rejected a caller over its key
+    #[cfg(feature = "srt")]
+    pub fn refused_key(&self) -> bool {
+        self.refused_key
     }
 
     // the handshake type of the rejection the peer answered with
@@ -785,7 +858,6 @@ impl SrtHandshake {
         match (self.role, hs.hs_type) {
             // Listener: a caller's induction -> reply induction with our cookie.
             (Role::Listener, t) if t == URQ_INDUCTION => {
-                self.peer_socket_id = hs.srt_socket_id;
                 let mut resp = Handshake::induction(self.socket_id, 0);
                 resp.version = HS_VERSION_5;
                 resp.syn_cookie = self.cookie;
@@ -793,7 +865,7 @@ impl SrtHandshake {
                     reply: Some(build_control(
                         &Control::Handshake(resp),
                         0,
-                        self.peer_socket_id,
+                        hs.srt_socket_id,
                     )),
                     established: false,
                 }
@@ -949,7 +1021,7 @@ impl SrtHandshake {
         }
     }
 
-    fn refusal(&self, conclusion: &Handshake) -> Option<u32> {
+    fn refusal(&mut self, conclusion: &Handshake) -> Option<u32> {
         if self
             .required_stream_id
             .as_ref()
@@ -963,6 +1035,11 @@ impl SrtHandshake {
             .is_some_and(|required| key_length != Some(required))
         {
             return Some(REJECT_UNSECURE);
+        }
+        #[cfg(feature = "srt")]
+        if let Err(reason) = self.key_rule.stream_key(conclusion.km.as_deref()) {
+            self.refused_key = true;
+            return Some(reason);
         }
         None
     }
@@ -1249,6 +1326,8 @@ pub struct SrtReceiver {
     /// seq -> (payload, sender packet timestamp in microseconds).
     pending: alloc::collections::BTreeMap<u32, (Vec<u8>, u32)>,
     max_seen: u32,
+    // the last packet that was too far ahead for the empty receive buffer
+    far_ahead: Option<u32>,
     /// TSBPD target latency in microseconds (the held buffering delay); `None`
     /// delivers in order with no timing gate.
     tsbpd_latency_us: Option<u32>,
@@ -1349,6 +1428,7 @@ impl SrtReceiver {
             have_base: false,
             pending: alloc::collections::BTreeMap::new(),
             max_seen: 0,
+            far_ahead: None,
             tsbpd_latency_us: None,
             tsbpd_anchor: None,
             tsbpd_drift: TsbpdDrift::default(),
@@ -1428,7 +1508,22 @@ impl SrtReceiver {
         }
         // libsrt drops a packet with no room in its receive buffer, a far-ahead sequence would otherwise move delivery past every real packet
         if seq_distance(pkt.seq, self.next_deliver) >= FLOW_WINDOW_PACKETS {
-            return Vec::new();
+            let previous = pkt.seq.wrapping_sub(1) & SEQUENCE_MASK;
+            // libsrt breaks the connection when nothing is buffered, since no packet is ever delivered again
+            let sender_moved_on = self.pending.is_empty() && self.far_ahead == Some(previous);
+            if !sender_moved_on {
+                self.far_ahead = Some(pkt.seq);
+                return Vec::new();
+            }
+            g2g_core::g2g_debug!(
+                Target::category(RECEIVER_LOG_CATEGORY),
+                "lost {} packets, more than the receive buffer, going on at seq {previous}",
+                seq_distance(previous, self.next_deliver)
+            );
+            self.next_deliver = previous;
+            self.max_seen = previous.wrapping_sub(1) & SEQUENCE_MASK;
+            self.held_losses.clear();
+            self.far_ahead = None;
         }
         let tolerance = self.reorder_tolerance;
         let first_gap_seq = (self.max_seen + 1) & SEQUENCE_MASK;
@@ -2767,6 +2862,32 @@ mod tests {
             "the next real packet still follows on"
         );
         assert_eq!(receiver.available_buffer(), FLOW_WINDOW_PACKETS - 2);
+    }
+
+    #[test]
+    fn delivery_goes_on_past_a_loss_larger_than_the_receive_buffer() {
+        const LAST_BEFORE: u32 = SEQUENCE_MASK - 100;
+        const FIRST_AFTER: u32 = FLOW_WINDOW_PACKETS;
+        const LATENCY_US: u32 = 100;
+        let mut receiver = SrtReceiver::new();
+        receiver.set_tsbpd(LATENCY_US);
+        let mut now_us = 0;
+        receiver.on_data(packet(LAST_BEFORE, false));
+        receiver.take_ready_at(now_us);
+        now_us += u64::from(LATENCY_US);
+        assert_eq!(receiver.take_ready_at(now_us).len(), 1);
+        // one packet far ahead may be a stray, the packet after it is not
+        assert!(receiver.on_data(packet(FIRST_AFTER, false)).is_empty());
+        assert!(receiver.missing().is_empty());
+        assert_eq!(
+            receiver.on_data(packet(FIRST_AFTER + 1, false)),
+            [FIRST_AFTER],
+            "the packet that showed the jump is asked for again"
+        );
+        receiver.on_data(packet(FIRST_AFTER, true));
+        now_us += u64::from(LATENCY_US);
+        assert_eq!(receiver.take_ready_at(now_us).len(), 2);
+        assert_eq!(receiver.ack_seq(), Some(FIRST_AFTER + 2));
     }
 
     #[test]

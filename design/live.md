@@ -1281,7 +1281,10 @@ only light ACKs stops sending after one window.
 `SrtReceiver` drops what a live sender has given up on, as libsrt's receiver
 does with TLPKTDROP: once a packet past a gap is due under TSBPD, it is released
 and the missing packets before it are dropped. A DROPREQ that covers the
-delivery cursor moves the cursor past the dropped range. TSBPD times are computed
+delivery cursor moves the cursor past the dropped range. A loss of 8192 packets
+or more, the whole receive buffer, leaves nothing buffered and every later packet
+out of range. libsrt breaks the connection there, and `SrtReceiver` goes on from
+the first two far packets in a row, so one stray packet moves nothing. TSBPD times are computed
 from the 32-bit microsecond sender timestamp relative to the last released
 packet, so the 71-minute wrap does not make every later packet due at once, and
 the local time since that packet picks how many wraps a pause in data crossed.
@@ -1327,13 +1330,25 @@ never a name. A calling or rendezvous `SrtSrc` with `auto-reconnect` calls again
 failed call or a lost connection, as `SrtSink` does. A listening `SrtSrc` with
 `streamid` or `pbkeylen` set answers a caller with another stream id or key
 length with libsrt's rejection codes (`SRT_REJX_NOTFOUND`, `SRT_REJ_UNSECURE`),
-so a libsrt caller fails at once. A caller that receives a rejection stops
+so a libsrt caller fails at once. A listener of either element also rejects a
+caller with another passphrase (`SRT_REJ_BADSECRET`) or with one where the other
+end has none (`SRT_REJ_UNSECURE`). It then waits for the next caller with
+`keep-listening` (`SrtSrc`) or `auto-reconnect` (`SrtSink`), and fails the run
+without it. A caller that receives a rejection stops
 calling instead of waiting out its 8 s handshake deadline.
 
 On a SHUTDOWN `SrtSrc` delivers the packets TSBPD still holds at once, in
 order, skipping gaps no sender will fill. A libsrt sender shuts down right
 after its last packet, and libsrt's receiver and gst's srtsrc drop that last
 latency's worth.
+
+Both ends apply the larger of the two latencies in the handshake. `SrtSrc`
+reports it as its latency once a caller connects.
+
+Each connection has its own random socket id. A conclusion from the address of the
+connected peer with another socket id means that the peer restarted: a listener
+answers it and starts over with the new sequence numbers and key, `SrtSrc` behind
+a `Flush` and only with `keep-listening`. A rendezvous meets again instead.
 
 `SrtSrc` ends a connection after 5 s without a packet from the peer, libsrt's
 `SRTO_PEERIDLETIMEO` default, and fails the run with a network error, where gst's
@@ -1345,11 +1360,17 @@ handshake, and `tsdemux` continues the timeline across the next caller's stream.
 5 s without a packet from the peer and, with `auto-reconnect` (default on, as
 gst's srtsink), connects again on the next frame, dropping frames until a
 handshake completes and waiting 1 s after a failed one. A listening `SrtSink`
-waits for the next caller instead. The caller resends an unanswered
+waits for the next caller instead. Between frames a task of `SrtSink` answers the
+peer's packets, so a loss right before a pause is still resent, and sends a
+KEEPALIVE after 1 s without another packet, as libsrt does. The caller resends an unanswered
 handshake packet every 250 ms, as libsrt does, so a call made during an outage
 completes as soon as the link returns. Packet timestamps count from the first
 frame of each connection, because a listener schedules TSBPD from the start of
-the call and holds packets stamped minutes ahead.
+the call and holds packets stamped minutes ahead. They follow the running time of
+the frames, so they go on over a loop. A frame whose time is not past the last
+timestamp, as every frame of `tcpclientsrc` or `udpsrc` with MPEG-TS, gets the time
+since the first frame was sent: with a constant timestamp the receiver finds each
+packet due on arrival and skips every gap.
 
 On EOS `SrtSink` waits until the peer has acknowledged every packet, then one
 latency plus however far the last timestamp ran ahead of the clock, before it

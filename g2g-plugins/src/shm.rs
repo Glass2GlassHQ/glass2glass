@@ -503,6 +503,10 @@ impl ShmSink {
     }
 
     async fn send_frame(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
+        // the area has no block of 0 bytes to hand out
+        if bytes.is_empty() {
+            return Ok(());
+        }
         {
             let server = self.server.as_mut().ok_or(G2gError::NotConfigured)?;
             server.accept_pending().await?;

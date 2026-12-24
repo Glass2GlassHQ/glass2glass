@@ -159,7 +159,8 @@ mod framed {
         sink.write_all(&body[written - LENGTH_PREFIX_LEN..])
             .await
             .map_err(io_err)?;
-        Ok(())
+        // rustls keeps the tail that a full socket did not take until the next write
+        sink.flush().await.map_err(io_err)
     }
 
     /// Reader for the length framing, holding the partly-read frame across calls.
@@ -331,6 +332,26 @@ mod tests {
         ));
         assert!(framed.recv(&mut reader).await.unwrap().is_none());
         sending.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_frame_a_buffering_stream_holds_back_is_flushed() {
+        const FRAME_LEN: usize = 1000;
+        let (writer, mut reader) = tokio::io::duplex(2 * FRAME_LEN);
+        let mut writer = tokio::io::BufWriter::with_capacity(2 * FRAME_LEN, writer);
+        send_framed(&mut writer, &frame(FRAME_LEN, 0))
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(
+            core::time::Duration::from_secs(5),
+            FramedRead::default().recv(&mut reader),
+        )
+        .await
+        .expect("the frame arrives with no frame behind it");
+        assert!(matches!(
+            received.unwrap(),
+            Some(PipelinePacket::DataFrame(_))
+        ));
     }
 
     #[tokio::test]

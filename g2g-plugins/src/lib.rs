@@ -1568,6 +1568,7 @@ pub use webrtc_util::IceTransportPolicy;
     feature = "webrtc",
     feature = "http-server",
     feature = "webtransport",
+    feature = "srt",
     all(target_os = "linux", feature = "unixfd"),
     all(target_os = "linux", feature = "local-dmabuf")
 ))]

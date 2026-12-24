@@ -937,3 +937,397 @@ async fn srtsink_calls_a_listener_by_host_name() {
     let sink = sink_with_uri(format!("srt://localhost:{port}"));
     assert_eq!(received_from(&mut src, sink).await, payloads_then_eos());
 }
+
+fn passphrase_property(passphrase: &str) -> PropValue {
+    PropValue::Str(passphrase.into())
+}
+
+#[tokio::test]
+async fn keep_listening_refuses_a_caller_with_the_wrong_key_and_takes_the_next() {
+    const WRONG_PASSPHRASE: &str = "another_srt_passphrase";
+    for (listener_passphrase, caller_passphrase) in [
+        (PASSPHRASE, ""),
+        (PASSPHRASE, WRONG_PASSPHRASE),
+        ("", PASSPHRASE),
+    ] {
+        let (mut src, listener_addr) = listening_source(true);
+        src.set_property("passphrase", passphrase_property(listener_passphrase))
+            .unwrap();
+        let mut log = ReceivedLog {
+            events: Vec::new(),
+            flushed: Arc::default(),
+        };
+        let callers = async {
+            let mut refused = sink_with_uri(format!("srt://{listener_addr}"));
+            for (name, value) in [
+                ("passphrase", passphrase_property(caller_passphrase)),
+                ("auto-reconnect", PropValue::Bool(false)),
+            ] {
+                refused.set_property(name, value).unwrap();
+            }
+            assert_eq!(
+                send_tagged(&mut refused, u8::MAX).await,
+                Err(G2gError::Network(NetworkFailure::Connect)),
+                "the listener rejects {caller_passphrase:?}"
+            );
+            let mut admitted = sink_with_uri(format!("srt://{listener_addr}"));
+            admitted
+                .set_property("passphrase", passphrase_property(listener_passphrase))
+                .unwrap();
+            for tag in 0..=u8::MAX {
+                send_tagged(&mut admitted, tag).await.expect("send");
+                tokio::time::sleep(PAYLOAD_SPACING).await;
+            }
+        };
+        let result = tokio::time::timeout(RUN_TIMEOUT, async {
+            tokio::select! {
+                result = src.run(&mut log) => result,
+                () = callers => panic!("the source never took the second caller"),
+            }
+        })
+        .await
+        .expect("streams within the timeout");
+        assert_eq!(result, Ok(2 * u64::from(PER_CALLER)));
+        let expected: Vec<Received> = (0..2 * PER_CALLER)
+            .map(Received::Data)
+            .chain([Received::Eos])
+            .collect();
+        assert_eq!(log.events, expected);
+    }
+}
+
+// calls as a libsrt peer with `socket_id` does, on a socket that outlives the caller
+async fn call_from(
+    socket: &tokio::net::UdpSocket,
+    listener: SocketAddr,
+    socket_id: u32,
+    initial_sequence: u32,
+) -> srt::SrtHandshake {
+    let mut handshake =
+        srt::SrtHandshake::new_caller(socket_id, initial_sequence, LATENCY_MS, None, None);
+    let mut packet = handshake.start().expect("a caller opens the handshake");
+    let mut buf = [0u8; 2048];
+    loop {
+        socket.send_to(&packet, listener).await.unwrap();
+        loop {
+            let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+            // the connection before this one is still answered
+            let Some(srt::Control::Handshake(_)) = srt::parse_control(&buf[..n]) else {
+                continue;
+            };
+            let step = handshake.on_packet(&buf[..n]);
+            if step.established {
+                return handshake;
+            }
+            if let Some(reply) = step.reply {
+                packet = reply;
+                break;
+            }
+        }
+    }
+}
+
+const FIRST_SOCKET_ID: u32 = 77;
+const RESTARTED_SOCKET_ID: u32 = 78;
+
+#[tokio::test]
+async fn srtsrc_takes_a_caller_that_restarts_on_the_same_port() {
+    // far ahead of the restarted caller's, so its packets look late to the first receiver
+    const FIRST_SEQUENCE: u32 = 1_000_000_000;
+    let (mut src, listener_addr) = listening_source(true);
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (socket_id, sequence, tags) in [
+            (FIRST_SOCKET_ID, FIRST_SEQUENCE, 0..PER_CALLER),
+            (RESTARTED_SOCKET_ID, 5, PER_CALLER..2 * PER_CALLER),
+        ] {
+            let handshake = call_from(&socket, listener_addr, socket_id, sequence).await;
+            let mut sender = srt::SrtSender::new(
+                handshake.peer_socket_id(),
+                handshake.init_seq(),
+                usize::from(PER_CALLER),
+            );
+            for tag in tags {
+                let packet = sender.send(&[tag; 100], 0);
+                socket.send_to(&packet, listener_addr).await.unwrap();
+            }
+            tokio::time::sleep(DELIVERY_WAIT).await;
+        }
+    };
+    let (result, ()) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("the restarted caller streams within the timeout");
+    assert_eq!(result, Ok(2 * u64::from(PER_CALLER)));
+    assert_eq!(log.events, both_callers_then_eos());
+}
+
+#[tokio::test]
+async fn a_listening_srtsink_serves_a_receiver_that_restarts_on_the_same_port() {
+    const FIRST_SEQUENCE: u32 = 1_000;
+    const RESTARTED_SEQUENCE: u32 = 5;
+    let port = free_port();
+    let mut sink = sink_with_uri(format!("srt://127.0.0.1:{port}?mode=listener"));
+    let receiving = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 2048];
+        let mut first_packets = Vec::new();
+        for (socket_id, sequence) in [
+            (FIRST_SOCKET_ID, FIRST_SEQUENCE),
+            (RESTARTED_SOCKET_ID, RESTARTED_SEQUENCE),
+        ] {
+            call_from(&socket, ([127, 0, 0, 1], port).into(), socket_id, sequence).await;
+            let first = loop {
+                let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+                if let Some(data) = srt::parse_data_packet(&buf[..n]) {
+                    break data;
+                }
+            };
+            first_packets.push((first.dst_socket_id, first.seq, first.timestamp));
+        }
+        first_packets
+    };
+    let sending = async {
+        for tag in 0..=u8::MAX {
+            send_tagged(&mut sink, tag).await.expect("send");
+            tokio::time::sleep(PAYLOAD_SPACING).await;
+        }
+    };
+    let first_packets = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::select! {
+            first_packets = receiving => first_packets,
+            () = sending => panic!("the restarted receiver never got data"),
+        }
+    })
+    .await
+    .expect("streams within the timeout");
+    assert_eq!(
+        first_packets,
+        [
+            (FIRST_SOCKET_ID, FIRST_SEQUENCE, 0),
+            (RESTARTED_SOCKET_ID, RESTARTED_SEQUENCE, 0)
+        ]
+    );
+}
+
+#[derive(Default)]
+struct FirstDelivery {
+    at: Option<std::time::Instant>,
+    reported_latency_ns: Vec<u64>,
+}
+
+impl OutputSink for FirstDelivery {
+    fn latency_changed(&mut self, latency: g2g_core::query::LatencyReport) {
+        self.reported_latency_ns.push(latency.min_ns);
+    }
+
+    fn poll_push(
+        &mut self,
+        _cx: &mut core::task::Context<'_>,
+        packet_slot: &mut Option<PipelinePacket>,
+    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
+        if let Some(PipelinePacket::DataFrame(_)) = packet_slot.take() {
+            self.at.get_or_insert_with(std::time::Instant::now);
+        }
+        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
+    }
+}
+
+#[tokio::test]
+async fn srtsrc_holds_packets_for_the_larger_latency_of_the_two_ends() {
+    const CALLER_LATENCY_MS: u16 = 8 * LATENCY_MS;
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(1);
+    let mut delivery = FirstDelivery::default();
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{listener_addr}?latency={CALLER_LATENCY_MS}"));
+        let called = std::time::Instant::now();
+        send_tagged(&mut sink, 0).await.expect("send");
+        (called, sink)
+    };
+    let (result, (called, _sink)) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut delivery), caller)
+    })
+    .await
+    .expect("delivers within the timeout");
+    assert_eq!(result, Ok(1));
+    let caller_latency = std::time::Duration::from_millis(CALLER_LATENCY_MS.into());
+    let held = delivery.at.expect("a payload") - called;
+    assert!(held >= caller_latency, "held for {held:?}");
+    let caller_latency_ns = caller_latency.as_nanos() as u64;
+    assert_eq!(delivery.reported_latency_ns, [caller_latency_ns]);
+    assert_eq!(src.latency().min_ns, caller_latency_ns);
+}
+
+#[tokio::test]
+async fn a_pause_longer_than_the_peer_idle_timeout_keeps_the_connection() {
+    let pause = std::time::Duration::from_nanos(srt::PEER_IDLE_TIMEOUT_NS + 1_000_000_000);
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(2);
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{listener_addr}"));
+        send_tagged(&mut sink, 0).await.expect("send");
+        tokio::time::sleep(pause).await;
+        send_tagged(&mut sink, 1).await.expect("send");
+        sink
+    };
+    let (result, _sink) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("streams within the timeout");
+    assert_eq!(result, Ok(2));
+    assert_eq!(
+        log.events,
+        [Received::Data(0), Received::Data(1), Received::Eos]
+    );
+}
+
+#[tokio::test]
+async fn a_loss_right_before_a_pause_is_resent_during_the_pause() {
+    const LATENCY_MS: u16 = 500;
+    const SENT: u8 = 3;
+    // the caller's first sequence is 1
+    const LOST: DroppedSequence = DroppedSequence { seq: 2, copies: 1 };
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(SENT.into());
+    let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    tokio::spawn(lossy_proxy(
+        proxy,
+        listener_addr,
+        Some(LOST),
+        Arc::default(),
+    ));
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{proxy_addr}?latency={LATENCY_MS}"));
+        for tag in 0..SENT {
+            send_tagged(&mut sink, tag).await.expect("send");
+        }
+        sink
+    };
+    let (result, sink) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("the lost payload comes during the pause");
+    assert_eq!(result, Ok(SENT.into()));
+    assert!(sink.retransmits() >= 1);
+    let expected: Vec<Received> = (0..SENT)
+        .map(Received::Data)
+        .chain([Received::Eos])
+        .collect();
+    assert_eq!(log.events, expected);
+}
+
+async fn lose_every_tenth_packet_once(proxy: tokio::net::UdpSocket, listener_addr: SocketAddr) {
+    let mut caller = None;
+    let mut buf = [0u8; 2048];
+    loop {
+        let (n, from) = proxy.recv_from(&mut buf).await.unwrap();
+        if from == listener_addr {
+            if let Some(caller) = caller {
+                proxy.send_to(&buf[..n], caller).await.unwrap();
+            }
+            continue;
+        }
+        caller = Some(from);
+        let lost = srt::parse_data_packet(&buf[..n])
+            .is_some_and(|data| data.seq % 10 == 0 && !data.retransmit);
+        if !lost {
+            proxy.send_to(&buf[..n], listener_addr).await.unwrap();
+        }
+    }
+}
+
+// a tcpclientsrc or a udpsrc carrying MPEG-TS stamps every frame 0
+#[tokio::test]
+async fn losses_in_a_stream_without_times_are_recovered() {
+    const DELIVERED: u8 = 100;
+    const SENT: u8 = DELIVERED + 5;
+    const LATENCY_MS: u16 = 500;
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(DELIVERED.into());
+    let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    tokio::spawn(lose_every_tenth_packet_once(proxy, listener_addr));
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{proxy_addr}?latency={LATENCY_MS}"));
+        for tag in 0..SENT {
+            send_tagged(&mut sink, tag).await.expect("send");
+            tokio::time::sleep(PAYLOAD_SPACING).await;
+        }
+        sink
+    };
+    let (result, _sink) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("streams within the timeout");
+    assert_eq!(result, Ok(DELIVERED.into()));
+    let expected: Vec<Received> = (0..DELIVERED)
+        .map(Received::Data)
+        .chain([Received::Eos])
+        .collect();
+    assert_eq!(log.events, expected);
+}
+
+#[tokio::test]
+async fn srtsink_timestamps_go_on_over_a_loop() {
+    const FRAME_MS: u64 = 1_000;
+    let port = free_port();
+    let mut sink = sink_with_uri(format!("srt://127.0.0.1:{port}?mode=listener"));
+    let receiving = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        call_from(&socket, ([127, 0, 0, 1], port).into(), FIRST_SOCKET_ID, 0).await;
+        let mut buf = [0u8; 2048];
+        let mut timestamps_ms = Vec::new();
+        while timestamps_ms.len() < 4 {
+            let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+            if let Some(data) = srt::parse_data_packet(&buf[..n]) {
+                timestamps_ms.push(u64::from(data.timestamp) / 1000);
+            }
+        }
+        timestamps_ms
+    };
+    let sending = async {
+        let mut second_pass = g2g_core::Segment::new();
+        second_pass.base = 2 * FRAME_MS * 1_000_000;
+        for pass in [None, Some(second_pass)] {
+            if let Some(segment) = pass {
+                sink.process(PipelinePacket::Segment(segment), &mut NullOut)
+                    .await
+                    .expect("segment");
+            }
+            for index in 0..2 {
+                let mut frame = tagged_frame(0);
+                frame.timing.pts_ns = index * FRAME_MS * 1_000_000;
+                sink.process(PipelinePacket::DataFrame(frame), &mut NullOut)
+                    .await
+                    .expect("send");
+            }
+        }
+    };
+    let (timestamps_ms, ()) =
+        tokio::time::timeout(RUN_TIMEOUT, async { tokio::join!(receiving, sending) })
+            .await
+            .expect("streams within the timeout");
+    assert_eq!(timestamps_ms, [0, FRAME_MS, 2 * FRAME_MS, 3 * FRAME_MS]);
+}
