@@ -329,69 +329,18 @@ pub(crate) fn data_pts_ns(packets: &[PipelinePacket]) -> Vec<u64> {
 }
 
 // a clock that reads whatever the test last stored
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(
-            feature = "alsa-sink",
-            feature = "alsa-src",
-            feature = "pulse-sink",
-            feature = "pulse-src",
-            feature = "pipewire"
-        )
-    ),
-    all(
-        target_os = "windows",
-        any(feature = "wasapi-sink", feature = "wasapi-src")
-    ),
-    all(target_os = "macos", feature = "coreaudio"),
-    all(target_os = "android", feature = "aaudio")
-))]
+#[cfg(feature = "std")]
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ManualClock(pub alloc::sync::Arc<core::sync::atomic::AtomicU64>);
 
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(
-            feature = "alsa-sink",
-            feature = "alsa-src",
-            feature = "pulse-sink",
-            feature = "pulse-src",
-            feature = "pipewire"
-        )
-    ),
-    all(
-        target_os = "windows",
-        any(feature = "wasapi-sink", feature = "wasapi-src")
-    ),
-    all(target_os = "macos", feature = "coreaudio"),
-    all(target_os = "android", feature = "aaudio")
-))]
+#[cfg(feature = "std")]
 impl ManualClock {
     pub(crate) fn set(&self, now_ns: u64) {
         self.0.store(now_ns, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
-#[cfg(any(
-    all(
-        target_os = "linux",
-        any(
-            feature = "alsa-sink",
-            feature = "alsa-src",
-            feature = "pulse-sink",
-            feature = "pulse-src",
-            feature = "pipewire"
-        )
-    ),
-    all(
-        target_os = "windows",
-        any(feature = "wasapi-sink", feature = "wasapi-src")
-    ),
-    all(target_os = "macos", feature = "coreaudio"),
-    all(target_os = "android", feature = "aaudio")
-))]
+#[cfg(feature = "std")]
 impl g2g_core::PipelineClock for ManualClock {
     fn now_ns(&self) -> u64 {
         self.0.load(core::sync::atomic::Ordering::Relaxed)

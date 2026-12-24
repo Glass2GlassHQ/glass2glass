@@ -1190,6 +1190,16 @@ mod audioworker;
     all(target_os = "android", feature = "aaudio")
 ))]
 mod audiooutput;
+// Frame stamps of the camera and screen sources.
+#[cfg(any(
+    all(test, feature = "std"),
+    all(target_os = "linux", any(feature = "v4l2", feature = "libcamera")),
+    all(
+        target_os = "macos",
+        any(feature = "avfoundation", feature = "screencapture")
+    )
+))]
+mod videocapturetimeline;
 // Bounded queue and stamping loop shared by the audio capture sources.
 #[cfg(any(
     all(

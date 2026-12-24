@@ -39,14 +39,15 @@ use g2g_core::frame::Frame;
 use g2g_core::memory::{OwnedDmaBuf, SystemSlice};
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    BayerFormat, BayerPattern, BayerSampleFormat, Caps, CapsConstraint, CapsSet, CaptureAnchor,
-    ClockSync, ConfigureOutcome, Dim, ElementMetadata, FrameTiming, G2gError, HardwareError,
-    HostAllocator, LatencyReport, MemoryDomain, MemoryDomainKind, OutputSink, PadTemplate,
-    PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
+    BayerFormat, BayerPattern, BayerSampleFormat, Caps, CapsConstraint, CapsSet, ClockSync,
+    ConfigureOutcome, Dim, ElementMetadata, G2gError, HardwareError, HostAllocator, LatencyReport,
+    MemoryDomain, MemoryDomainKind, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    PropError, PropKind, PropValue, PropertySpec, Rate,
 };
 
 use crate::capturepixelformat::CapturePixelFormat;
 use crate::v4l2ioctl::{export_buffer, v4l2_err, v4l2_ioctl, zeroed_arg};
+use crate::videocapturetimeline::VideoCaptureTimeline;
 
 use std::sync::Arc;
 
@@ -1610,17 +1611,8 @@ impl SourceLoop for V4l2Src {
             });
 
             let pts_step_ns = g2g_core::caps::fps_period_ns(fps);
-            // The driver stamps every buffer with the time of capture, so the
-            // PTS tracks the rate the camera actually held rather than the one
-            // that was asked for. The two differ whenever the camera cannot
-            // hold the request (auto-exposure lengthens the frame duration in
-            // low light), and stamping the request there would compress the
-            // timeline: a recording would play back faster than it was shot.
-            let mut epoch_ns: Option<u64> = None;
-            let mut prev_pts = 0u64;
+            let mut timeline = VideoCaptureTimeline::new(self.clock_sync.clone(), pts_step_ns);
             let mut seq = 0u64;
-            let clock_sync = self.clock_sync.clone();
-            let mut anchor = CaptureAnchor::new();
             while let Some(captured) = rx.recv().await {
                 // Skip a short frame rather than push a malformed buffer
                 // downstream. The dmabuf path checks the driver's byte count on
@@ -1631,42 +1623,13 @@ impl SourceLoop for V4l2Src {
                         continue;
                     }
                 }
-                // Source-side wall-clock stamp for glass-to-glass latency, same
-                // convention as VideoTestSrc / RtspSrc.
-                let arrival_ns = g2g_core::metrics::monotonic_ns();
-                let elapsed = match captured.timestamp_ns {
-                    Some(ts) => ts.saturating_sub(*epoch_ns.get_or_insert(ts)),
-                    None => seq * pts_step_ns,
-                };
-                // The first frame finished exposing one interval before it
-                // arrived, which is the lead the anchor has to walk back.
-                let pts = match &clock_sync {
-                    Some(sync) => anchor.stamp(sync, elapsed, pts_step_ns),
-                    None => elapsed,
-                };
-                // The gap the previous frame occupied. The nominal period
-                // covers the first frame and any repeated timestamp.
-                let duration_ns = match pts.checked_sub(prev_pts) {
-                    Some(d) if seq > 0 && d > 0 => d,
-                    _ => pts_step_ns,
-                };
                 let domain = match captured.payload {
                     CapturedPayload::Bytes(bytes) => MemoryDomain::System(bytes),
                     CapturedPayload::DmaBuf(buffer) => MemoryDomain::DmaBuf(buffer),
                 };
                 let mut frame = Frame {
                     domain,
-                    timing: FrameTiming {
-                        pts_ns: pts,
-                        dts_ns: pts,
-                        duration_ns,
-                        capture_ns: pts,
-                        arrival_ns,
-                        // raw frames and MJPEG's per-frame JPEGs are each
-                        // independently decodable
-                        keyframe: true,
-                        ..FrameTiming::default()
-                    },
+                    timing: timeline.stamp(captured.timestamp_ns, 0),
                     sequence: seq,
                     meta: Default::default(),
                 };
@@ -1681,7 +1644,6 @@ impl SourceLoop for V4l2Src {
                     );
                 }
                 out.push(PipelinePacket::DataFrame(frame)).await?;
-                prev_pts = pts;
                 seq += 1;
                 // The limit counts emitted frames, so a skipped short buffer
                 // is captured again rather than lost from the count.
