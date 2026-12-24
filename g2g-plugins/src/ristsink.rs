@@ -25,6 +25,7 @@ use core::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
@@ -39,6 +40,7 @@ use g2g_core::{
 use crate::bytestream::{mpegts_caps, TS_DATAGRAM_PAYLOAD};
 use crate::filesink::io_err;
 use crate::mux::FirstSegmentTimeline;
+use crate::peeranswers::{AnsweredSockets, AnswersPeers, Datagram};
 use crate::rist::{
     self, LinkAddress, LinkSettings, RetransmissionHistory, RistExtensionSettings, SentOn,
     MP2T_PAYLOAD_TYPE,
@@ -79,8 +81,6 @@ impl BondingMethod {
 #[derive(Debug)]
 struct SenderLink {
     destination: SocketAddr,
-    std_socket: Option<StdUdpSocket>,
-    socket: Option<tokio::net::UdpSocket>,
     /// Sender report counters: media packets and payload octets sent on this
     /// link, wrapping as the RFC 3550 fields do.
     report_packets: u32,
@@ -89,7 +89,10 @@ struct SenderLink {
 }
 
 impl SenderLink {
-    fn open(settings: &LinkSettings, address: &LinkAddress) -> Result<Self, G2gError> {
+    fn open(
+        settings: &LinkSettings,
+        address: &LinkAddress,
+    ) -> Result<(StdUdpSocket, Self), G2gError> {
         let destination = address.resolve().map_err(io_err)?;
         let ip = destination.ip();
         let socket = if ip.is_multicast() {
@@ -102,14 +105,13 @@ impl SenderLink {
             settings.link_socket(address, local, None)
         }
         .map_err(io_err)?;
-        Ok(Self {
+        let link = Self {
             destination,
-            std_socket: Some(socket),
-            socket: None,
             report_packets: 0,
             report_octets: 0,
             last_rtcp_sent_ns: None,
-        })
+        };
+        Ok((socket, link))
     }
 
     fn rtcp_destination(&self) -> SocketAddr {
@@ -117,15 +119,205 @@ impl SenderLink {
         destination.set_port(destination.port() + 1);
         destination
     }
+}
 
-    // the tokio socket needs the runtime, which `configure_pipeline` can run outside of
-    fn socket(&mut self) -> Result<&tokio::net::UdpSocket, G2gError> {
-        if self.socket.is_none() {
-            let std_socket = self.std_socket.take().ok_or(G2gError::NotConfigured)?;
-            self.socket = Some(tokio::net::UdpSocket::from_std(std_socket).map_err(io_err)?);
+// what the frames and the RTCP between them share
+#[derive(Debug)]
+struct RistSender {
+    ssrc: u32,
+    cname: String,
+    rtcp_interval_ns: u64,
+    bonding_method: BondingMethod,
+    extension: RistExtensionSettings,
+    // the low 16 bits go in the RTP header, the high 16 in the RIST header extension
+    next_sequence: u32,
+    links: Vec<SenderLink>,
+    next_round_robin_link: usize,
+    history: RetransmissionHistory,
+    last_rtp_timestamp: u32,
+    last_media_sent_ns: u64,
+    retransmissions_sent: u64,
+}
+
+impl RistSender {
+    fn media_datagrams(
+        &mut self,
+        payload: &[u8],
+        timestamp: u32,
+    ) -> Result<Vec<Datagram>, G2gError> {
+        let header = RtpHeader {
+            payload_type: MP2T_PAYLOAD_TYPE,
+            marker: false,
+            sequence: self.next_sequence as u16,
+            timestamp,
+            ssrc: self.ssrc,
+        };
+        let sequence_high_bits = (self.next_sequence >> u16::BITS) as u16;
+        let packet = rist::build_media_packet(header, sequence_high_bits, payload, self.extension)?;
+        let sent_on = match self.bonding_method {
+            BondingMethod::Broadcast => SentOn::EveryLink,
+            BondingMethod::RoundRobin => {
+                let link = self.next_round_robin_link;
+                self.next_round_robin_link = (link + 1) % self.links.len();
+                SentOn::Link(link)
+            }
+        };
+        let mut datagrams = Vec::new();
+        for (index, link) in self.links.iter_mut().enumerate() {
+            if !sent_on.includes(index) {
+                continue;
+            }
+            datagrams.push(Datagram {
+                socket: index,
+                destination: Some(link.destination),
+                bytes: packet.clone(),
+            });
+            link.report_packets = link.report_packets.wrapping_add(1);
+            link.report_octets = link.report_octets.wrapping_add(payload.len() as u32);
         }
-        self.socket.as_ref().ok_or(G2gError::NotConfigured)
+        let now_ns = g2g_core::metrics::monotonic_ns();
+        self.history
+            .record(header.sequence, packet, sent_on, now_ns);
+        self.next_sequence = self.next_sequence.wrapping_add(1);
+        self.last_rtp_timestamp = timestamp;
+        self.last_media_sent_ns = now_ns;
+        Ok(datagrams)
     }
+
+    /// SR + SDES, the compound every sender RTCP packet starts with, counting
+    /// what went out on `link`.
+    fn report(&self, link: &SenderLink, now_ns: u64) -> Vec<u8> {
+        let elapsed_ns = now_ns.saturating_sub(self.last_media_sent_ns);
+        let rtp_timestamp = self
+            .last_rtp_timestamp
+            .wrapping_add(crate::rtpklv::rtp_timestamp_from_pts(elapsed_ns));
+        let mut compound = rtcp::build_sender_report(
+            self.ssrc,
+            rtcp::ntp_now(),
+            rtp_timestamp,
+            link.report_packets,
+            link.report_octets,
+            &[],
+        );
+        compound.extend(rtcp::build_sdes_cname(self.ssrc, &self.cname));
+        compound
+    }
+
+    fn due_reports(&mut self, now_ns: u64) -> Vec<Datagram> {
+        let mut reports = Vec::new();
+        for index in 0..self.links.len() {
+            let due = self.links[index]
+                .last_rtcp_sent_ns
+                .is_none_or(|last| now_ns.saturating_sub(last) >= self.rtcp_interval_ns);
+            if !due {
+                continue;
+            }
+            reports.push(Datagram {
+                socket: index,
+                destination: Some(self.links[index].rtcp_destination()),
+                bytes: self.report(&self.links[index], now_ns),
+            });
+            self.links[index].last_rtcp_sent_ns = Some(now_ns);
+        }
+        reports
+    }
+
+    /// Answer one RTCP datagram that came in on link `index`: resend what its
+    /// NACKs ask for on that link and echo an RTT request back to where it
+    /// came from.
+    fn answer_rtcp(&mut self, index: usize, datagram: &[u8], from: SocketAddr) -> Vec<Datagram> {
+        let mut requested = Vec::new();
+        let mut echo_responses = Vec::new();
+        for packet in rtcp::parse_compound(datagram) {
+            if let Some(ranges) = rist::requested_ranges(&packet, self.ssrc) {
+                requested.extend(ranges);
+            } else if let Some(response) = rist::rtt_echo_response(&packet) {
+                echo_responses.push(response);
+            }
+        }
+        let retransmissions = self.history.retransmissions(&requested, index);
+        self.retransmissions_sent += retransmissions.len() as u64;
+        let link = &self.links[index];
+        let mut answers: Vec<Datagram> = retransmissions
+            .into_iter()
+            .map(|bytes| Datagram {
+                socket: index,
+                destination: Some(link.destination),
+                bytes,
+            })
+            .collect();
+        let now_ns = g2g_core::metrics::monotonic_ns();
+        answers.extend(echo_responses.into_iter().map(|response| {
+            let mut bytes = self.report(link, now_ns);
+            bytes.extend(response);
+            Datagram {
+                socket: index,
+                destination: Some(from),
+                bytes,
+            }
+        }));
+        answers
+    }
+
+    fn goodbyes(&self) -> Vec<Datagram> {
+        let now_ns = g2g_core::metrics::monotonic_ns();
+        self.links
+            .iter()
+            .enumerate()
+            .map(|(socket, link)| {
+                let mut bytes = self.report(link, now_ns);
+                bytes.extend(rtcp::build_bye(self.ssrc));
+                Datagram {
+                    socket,
+                    destination: Some(link.rtcp_destination()),
+                    bytes,
+                }
+            })
+            .collect()
+    }
+}
+
+impl AnswersPeers for RistSender {
+    fn answer_peers(
+        &mut self,
+        sockets: &[tokio::net::UdpSocket],
+    ) -> Result<Vec<Datagram>, G2gError> {
+        let mut buffer = alloc::vec![0u8; rist::MAX_DATAGRAM];
+        let mut answers = Vec::new();
+        for (index, socket) in sockets.iter().enumerate() {
+            loop {
+                match socket.try_recv_from(&mut buffer) {
+                    Ok((length, from)) => {
+                        answers.extend(self.answer_rtcp(index, &buffer[..length], from));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if rist::is_peer_unreachable(&error) => continue,
+                    Err(error) => return Err(io_err(error)),
+                }
+            }
+        }
+        answers.extend(self.due_reports(g2g_core::metrics::monotonic_ns()));
+        Ok(answers)
+    }
+
+    fn next_answer_in(&self) -> Duration {
+        let now_ns = g2g_core::metrics::monotonic_ns();
+        let next_report_in_ns = self.links.iter().map(|link| {
+            link.last_rtcp_sent_ns.map_or(0, |last| {
+                (last + self.rtcp_interval_ns).saturating_sub(now_ns)
+            })
+        });
+        let next_report_in_ns = next_report_in_ns.min().unwrap_or(self.rtcp_interval_ns);
+        // `min-rtcp-interval` can be 0
+        Duration::from_nanos(next_report_in_ns.max(rist::TIMER_CHECK_MS * NS_PER_MS))
+    }
+}
+
+// tokio sockets need the runtime, which `configure_pipeline` can run outside of
+#[derive(Debug)]
+struct OpenedLinks {
+    sockets: Vec<StdUdpSocket>,
+    sender: RistSender,
 }
 
 /// # Example
@@ -146,16 +338,12 @@ pub struct RistSink {
     sender_buffer_ms: u64,
     sequence_number_offset: Option<u16>,
     ssrc: u32,
-    // the low 16 bits go in the RTP header, the high 16 in the RIST header extension
-    next_sequence: u32,
-    links: Vec<SenderLink>,
-    next_round_robin_link: usize,
-    history: RetransmissionHistory,
+    opened: Option<OpenedLinks>,
+    connection: Option<AnsweredSockets<RistSender>>,
     timeline: FirstSegmentTimeline,
     timestamps: SendTimestamps,
-    last_rtp_timestamp: u32,
-    last_media_sent_ns: u64,
     packets_sent: u64,
+    // of the connection that ended
     retransmissions_sent: u64,
     eos_seen: bool,
 }
@@ -170,14 +358,10 @@ impl Default for RistSink {
             sender_buffer_ms: DEFAULT_SENDER_BUFFER_MS,
             sequence_number_offset: None,
             ssrc,
-            next_sequence: 0,
-            links: Vec::new(),
-            next_round_robin_link: 0,
-            history: RetransmissionHistory::new(DEFAULT_SENDER_BUFFER_MS * NS_PER_MS),
+            opened: None,
+            connection: None,
             timeline: FirstSegmentTimeline::default(),
             timestamps: SendTimestamps::default(),
-            last_rtp_timestamp: 0,
-            last_media_sent_ns: 0,
             packets_sent: 0,
             retransmissions_sent: 0,
             eos_seen: false,
@@ -197,185 +381,65 @@ impl RistSink {
     }
 
     pub fn retransmissions_sent(&self) -> u64 {
+        let current = self.connection.as_ref();
         self.retransmissions_sent
+            + current.map_or(0, |connection| connection.state().retransmissions_sent)
     }
 
     pub fn eos_seen(&self) -> bool {
         self.eos_seen
     }
 
-    async fn send_media(&mut self, payload: &[u8], timestamp: u32) -> Result<(), G2gError> {
-        if self.links.is_empty() {
-            return Err(G2gError::NotConfigured);
-        }
-        let header = RtpHeader {
-            payload_type: MP2T_PAYLOAD_TYPE,
-            marker: false,
-            sequence: self.next_sequence as u16,
-            timestamp,
-            ssrc: self.ssrc,
-        };
-        let sequence_high_bits = (self.next_sequence >> u16::BITS) as u16;
-        let packet = rist::build_media_packet(header, sequence_high_bits, payload, self.extension)?;
-        let sent_on = match self.bonding_method {
-            BondingMethod::Broadcast => SentOn::EveryLink,
-            BondingMethod::RoundRobin => {
-                let link = self.next_round_robin_link;
-                self.next_round_robin_link = (link + 1) % self.links.len();
-                SentOn::Link(link)
-            }
-        };
-        for (index, link) in self.links.iter_mut().enumerate() {
-            if !sent_on.includes(index) {
-                continue;
-            }
-            let destination = link.destination;
-            link.socket()?
-                .send_to(&packet, destination)
-                .await
-                .map_err(io_err)?;
-            link.report_packets = link.report_packets.wrapping_add(1);
-            link.report_octets = link.report_octets.wrapping_add(payload.len() as u32);
-        }
-        let now_ns = g2g_core::metrics::monotonic_ns();
-        self.history
-            .record(header.sequence, packet, sent_on, now_ns);
-        self.next_sequence = self.next_sequence.wrapping_add(1);
-        self.last_rtp_timestamp = timestamp;
-        self.last_media_sent_ns = now_ns;
-        self.packets_sent += 1;
-        Ok(())
+    fn connection(&self) -> Result<&AnsweredSockets<RistSender>, G2gError> {
+        self.connection.as_ref().ok_or(G2gError::NotConfigured)
     }
 
-    /// SR + SDES, the compound every sender RTCP packet starts with, counting
-    /// what went out on `link`.
-    fn report(&self, link: &SenderLink, now_ns: u64) -> Vec<u8> {
-        let elapsed_ns = now_ns.saturating_sub(self.last_media_sent_ns);
-        let rtp_timestamp = self
-            .last_rtp_timestamp
-            .wrapping_add(crate::rtpklv::rtp_timestamp_from_pts(elapsed_ns));
-        let mut compound = rtcp::build_sender_report(
-            self.ssrc,
-            rtcp::ntp_now(),
-            rtp_timestamp,
-            link.report_packets,
-            link.report_octets,
-            &[],
-        );
-        compound.extend(rtcp::build_sdes_cname(self.ssrc, &self.settings.cname));
-        compound
-    }
-
-    async fn send_reports_if_due(&mut self) -> Result<(), G2gError> {
-        let interval_ns = self.settings.rtcp_interval_ns();
-        for index in 0..self.links.len() {
-            let now_ns = g2g_core::metrics::monotonic_ns();
-            let due = self.links[index]
-                .last_rtcp_sent_ns
-                .is_none_or(|last| now_ns.saturating_sub(last) >= interval_ns);
-            if !due {
-                continue;
-            }
-            let report = self.report(&self.links[index], now_ns);
-            let link = &mut self.links[index];
-            let destination = link.rtcp_destination();
-            link.socket()?
-                .send_to(&report, destination)
-                .await
-                .map_err(io_err)?;
-            link.last_rtcp_sent_ns = Some(now_ns);
-        }
-        Ok(())
-    }
-
-    /// Answer one RTCP datagram that came in on link `index`: resend what its
-    /// NACKs ask for on that link and echo an RTT request back to where it
-    /// came from.
-    async fn handle_rtcp(
-        &mut self,
-        index: usize,
-        datagram: &[u8],
-        from: SocketAddr,
-    ) -> Result<(), G2gError> {
-        let mut requested = Vec::new();
-        let mut echo_responses = Vec::new();
-        for packet in rtcp::parse_compound(datagram) {
-            if let Some(ranges) = rist::requested_ranges(&packet, self.ssrc) {
-                requested.extend(ranges);
-            } else if let Some(response) = rist::rtt_echo_response(&packet) {
-                echo_responses.push(response);
-            }
-        }
-        let retransmissions = self.history.retransmissions(&requested, index);
-        let now_ns = g2g_core::metrics::monotonic_ns();
-        let echo_compounds: Vec<Vec<u8>> = echo_responses
+    async fn connect(&mut self) -> Result<(), G2gError> {
+        // librist reads its sockets every 5 ms, so two periods put the report in an earlier pass
+        const FIRST_REPORT_LEAD: Duration = Duration::from_millis(10);
+        let opened = self.opened.take().ok_or(G2gError::NotConfigured)?;
+        let sockets = opened
+            .sockets
             .into_iter()
-            .map(|response| {
-                let mut compound = self.report(&self.links[index], now_ns);
-                compound.extend(response);
-                compound
-            })
-            .collect();
-        let link = &mut self.links[index];
-        let destination = link.destination;
-        for packet in &retransmissions {
-            link.socket()?
-                .send_to(packet, destination)
-                .await
-                .map_err(io_err)?;
-        }
-        for compound in &echo_compounds {
-            link.socket()?
-                .send_to(compound, from)
-                .await
-                .map_err(io_err)?;
-        }
-        self.retransmissions_sent += retransmissions.len() as u64;
+            .map(|socket| tokio::net::UdpSocket::from_std(socket).map_err(io_err))
+            .collect::<Result<_, _>>()?;
+        self.connection = Some(AnsweredSockets::new(sockets, opened.sender));
+        // librist's `ristreceiver` drops media that comes before the first sender report
+        self.connection()?.answer().await?;
+        tokio::time::sleep(FIRST_REPORT_LEAD).await;
         Ok(())
     }
 
-    /// Read every RTCP datagram already queued on any link without waiting.
-    async fn service_rtcp(&mut self) -> Result<(), G2gError> {
-        let mut buffer = alloc::vec![0u8; rist::MAX_DATAGRAM];
-        for index in 0..self.links.len() {
-            loop {
-                let received = self.links[index].socket()?.try_recv_from(&mut buffer);
-                match received {
-                    Ok((length, from)) => self.handle_rtcp(index, &buffer[..length], from).await?,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(error) if rist::is_peer_unreachable(&error) => continue,
-                    Err(error) => return Err(io_err(error)),
-                }
-            }
+    async fn send_frame(&mut self, bytes: &[u8], pts_ns: Option<u64>) -> Result<(), G2gError> {
+        if self.connection.is_none() {
+            self.connect().await?;
         }
-        self.send_reports_if_due().await
+        let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
+        self.timestamps
+            .advance(pts_ns, g2g_core::metrics::monotonic_ns());
+        let timestamp = crate::rtpklv::rtp_timestamp_from_pts(self.timestamps.last_ns());
+        for payload in bytes.chunks(TS_DATAGRAM_PAYLOAD) {
+            let datagrams = connection.state().media_datagrams(payload, timestamp)?;
+            for datagram in &datagrams {
+                connection.send(datagram).await?;
+            }
+            self.packets_sent += 1;
+        }
+        connection.answer().await
     }
 
     /// Keep answering NACKs for as long as the receiver may still ask, then
     /// say goodbye on every link.
     async fn drain_and_close(&mut self) -> Result<(), G2gError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(self.sender_buffer_ms);
-        for link in &mut self.links {
-            link.socket()?;
+        let connection = self.connection()?;
+        tokio::time::sleep(Duration::from_millis(self.sender_buffer_ms)).await;
+        connection.answer().await?;
+        let goodbyes = connection.state().goodbyes();
+        for goodbye in &goodbyes {
+            connection.send(goodbye).await?;
         }
-        while tokio::time::Instant::now() < deadline {
-            let wait = Duration::from_millis(rist::TIMER_CHECK_MS);
-            let sockets = self.links.iter().filter_map(|link| link.socket.as_ref());
-            if let Ok(Err(error)) = tokio::time::timeout(wait, rist::any_readable(sockets)).await {
-                return Err(io_err(error));
-            }
-            self.service_rtcp().await?;
-        }
-        for index in 0..self.links.len() {
-            let mut goodbye = self.report(&self.links[index], g2g_core::metrics::monotonic_ns());
-            goodbye.extend(rtcp::build_bye(self.ssrc));
-            let link = &mut self.links[index];
-            let destination = link.rtcp_destination();
-            link.socket()?
-                .send_to(&goodbye, destination)
-                .await
-                .map_err(io_err)?;
-        }
+        self.retransmissions_sent = self.retransmissions_sent();
+        self.connection = None;
         Ok(())
     }
 }
@@ -400,21 +464,34 @@ impl AsyncElement for RistSink {
 
     fn configure_pipeline(&mut self, _absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
         // receivers drop packets whose sequence number jumps, and a nack can only reach packets in the history
-        if !self.links.is_empty() {
+        if self.opened.is_some() || self.connection.is_some() {
             return Ok(ConfigureOutcome::Accepted);
         }
-        self.links = self
-            .settings
-            .links()
-            .iter()
-            .map(|address| SenderLink::open(&self.settings, address))
-            .collect::<Result<_, _>>()?;
-        self.next_round_robin_link = 0;
+        let mut sockets = Vec::new();
+        let mut links = Vec::new();
+        for address in self.settings.links() {
+            let (socket, link) = SenderLink::open(&self.settings, address)?;
+            sockets.push(socket);
+            links.push(link);
+        }
         let first_sequence = self
             .sequence_number_offset
             .unwrap_or_else(|| rist::random_u32() as u16);
-        self.next_sequence = u32::from(first_sequence);
-        self.history = RetransmissionHistory::new(self.sender_buffer_ms * NS_PER_MS);
+        let sender = RistSender {
+            ssrc: self.ssrc,
+            cname: self.settings.cname.clone(),
+            rtcp_interval_ns: self.settings.rtcp_interval_ns(),
+            bonding_method: self.bonding_method,
+            extension: self.extension,
+            next_sequence: u32::from(first_sequence),
+            links,
+            next_round_robin_link: 0,
+            history: RetransmissionHistory::new(self.sender_buffer_ms * NS_PER_MS),
+            last_rtp_timestamp: 0,
+            last_media_sent_ns: 0,
+            retransmissions_sent: 0,
+        };
+        self.opened = Some(OpenedLinks { sockets, sender });
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -575,8 +652,6 @@ impl AsyncElement for RistSink {
         packet: PipelinePacket,
         _out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
-        // librist reads its sockets every 5 ms, so two periods put the report in an earlier pass
-        const FIRST_REPORT_LEAD: Duration = Duration::from_millis(10);
         Box::pin(async move {
             match packet {
                 PipelinePacket::DataFrame(mut frame) => {
@@ -584,23 +659,11 @@ impl AsyncElement for RistSink {
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    // librist's `ristreceiver` drops media that comes before the first sender report
-                    if self.packets_sent == 0 {
-                        self.send_reports_if_due().await?;
-                        tokio::time::sleep(FIRST_REPORT_LEAD).await;
-                    }
-                    self.timestamps
-                        .advance(frame.timing.pts(), g2g_core::metrics::monotonic_ns());
-                    let timestamp =
-                        crate::rtpklv::rtp_timestamp_from_pts(self.timestamps.last_ns());
-                    for payload in bytes.chunks(TS_DATAGRAM_PAYLOAD) {
-                        self.send_media(payload, timestamp).await?;
-                    }
-                    self.service_rtcp().await?;
+                    self.send_frame(bytes, frame.timing.pts()).await?;
                 }
                 PipelinePacket::Segment(segment) => self.timeline.note_segment(segment),
                 PipelinePacket::Eos => {
-                    if self.packets_sent > 0 {
+                    if self.connection.is_some() {
                         self.drain_and_close().await?;
                     }
                     self.eos_seen = true;

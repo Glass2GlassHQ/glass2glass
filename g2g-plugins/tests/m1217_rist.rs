@@ -952,6 +952,47 @@ async fn rtp_timestamps_go_on_over_a_loop() {
     assert_eq!(steps, [TICKS_PER_FRAME; 5]);
 }
 
+#[tokio::test]
+async fn a_loss_report_and_sender_reports_are_sent_between_frames() {
+    const REPORTS_IN_A_PAUSE: usize = 3;
+    let (media, rtcp_socket) = bound_even_port_pair();
+    let mut sink = ristsink_to(media.local_addr().expect("bound address").port());
+    sink.configure_pipeline(&mpegts_caps()).expect("configure");
+    let frame = Frame::from_system_bytes(synthetic_ts(1), FrameTiming::default(), 0);
+    sink.process(PipelinePacket::DataFrame(frame), &mut DiscardOut)
+        .await
+        .expect("a frame is sent");
+
+    let adopted = |socket: std::net::UdpSocket| {
+        socket.set_nonblocking(true).expect("nonblocking");
+        tokio::net::UdpSocket::from_std(socket).expect("a tokio socket")
+    };
+    let (media, rtcp_socket) = (adopted(media), adopted(rtcp_socket));
+    let paused = async {
+        let mut buffer = [0u8; 2048];
+        let (length, sender) = media.recv_from(&mut buffer).await.expect("the media");
+        let lost = RtpHeader::parse(&buffer[..length]).expect("RTP").header;
+        let nack = rtcp::build_nack(RECEIVER_SSRC, lost.ssrc, &[lost.sequence]);
+        rtcp_socket.send_to(&nack, sender).await.expect("a NACK");
+        let length = media.recv(&mut buffer).await.expect("the media again");
+        let resent = RtpHeader::parse(&buffer[..length]).expect("RTP").header;
+        for _ in 0..REPORTS_IN_A_PAUSE {
+            let length = rtcp_socket.recv(&mut buffer).await.expect("a report");
+            assert!(matches!(
+                rtcp::parse_compound(&buffer[..length])[0],
+                RtcpPacket::SenderReport { .. }
+            ));
+        }
+        (lost, resent)
+    };
+    let (lost, resent) = tokio::time::timeout(LOOPBACK_DEADLINE, paused)
+        .await
+        .expect("the sink answers with no frame behind the first");
+    assert_eq!(resent.sequence, lost.sequence);
+    assert_eq!(resent.ssrc, rist::retransmission_ssrc(lost.ssrc));
+    assert_eq!(sink.retransmissions_sent(), 1);
+}
+
 // tcpclientsrc or a udpsrc carrying MPEG-TS stamps every frame 0
 #[tokio::test]
 async fn frames_without_times_get_the_time_they_are_sent() {

@@ -1571,6 +1571,7 @@ pub use webrtc_util::IceTransportPolicy;
     feature = "http-server",
     feature = "webtransport",
     feature = "srt",
+    feature = "rist",
     all(target_os = "linux", feature = "unixfd"),
     all(target_os = "linux", feature = "local-dmabuf")
 ))]
@@ -1585,6 +1586,8 @@ mod httphead;
 pub(crate) mod httprequest;
 #[cfg(feature = "http-server")]
 pub mod httpserver;
+#[cfg(any(feature = "srt", feature = "rist"))]
+mod peeranswers;
 #[cfg(any(feature = "srt", feature = "rist"))]
 mod sendtimestamps;
 #[cfg(any(

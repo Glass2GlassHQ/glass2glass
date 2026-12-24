@@ -38,6 +38,7 @@ use g2g_core::{
 
 use crate::bytestream::{byte_frame, mpegts_caps};
 use crate::filesink::io_err;
+use crate::peeranswers::any_readable;
 use crate::rist::{
     self, LinkAddress, LinkSettings, NackScheduler, RistExtensionRemover, MP2T_PAYLOAD_TYPE,
 };
@@ -457,8 +458,7 @@ impl SourceLoop for RistSrc {
             let mut emitted = 0u64;
             loop {
                 let media_sockets = links.iter().map(|link| &link.media_socket);
-                let readable =
-                    tokio::time::timeout(timer_check, rist::any_readable(media_sockets)).await;
+                let readable = tokio::time::timeout(timer_check, any_readable(media_sockets)).await;
                 if let Ok(Err(error)) = readable {
                     return Err(io_err(error));
                 }

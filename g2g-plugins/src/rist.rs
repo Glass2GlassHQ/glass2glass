@@ -813,19 +813,3 @@ impl LinkSettings {
         Ok(socket.into())
     }
 }
-
-#[cfg(feature = "rist")]
-pub(crate) async fn any_readable<'a, Sockets>(sockets: Sockets) -> std::io::Result<()>
-where
-    Sockets: Iterator<Item = &'a tokio::net::UdpSocket> + Clone,
-{
-    core::future::poll_fn(|context| {
-        for socket in sockets.clone() {
-            if let core::task::Poll::Ready(result) = socket.poll_recv_ready(context) {
-                return core::task::Poll::Ready(result);
-            }
-        }
-        core::task::Poll::Pending
-    })
-    .await
-}

@@ -22,7 +22,6 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Arc, Mutex};
 
 use g2g_core::log::Target;
 use g2g_core::{
@@ -31,10 +30,10 @@ use g2g_core::{
     PropValue, PropertySpec,
 };
 
-use crate::abortondrop::AbortOnDrop;
 use crate::bytestream::{mpegts_caps, TS_DATAGRAM_PAYLOAD};
 use crate::filesink::io_err;
 use crate::mux::FirstSegmentTimeline;
+use crate::peeranswers::{AnsweredSockets, AnswersPeers, Datagram};
 use crate::sendtimestamps::SendTimestamps;
 use crate::srt::{self, LiveCc, SrtHandshake, SrtSender, CC_DEFAULT_OVERHEAD};
 use crate::srtcrypto::{AesKeySize, SrtCrypto, KM_KK_EVEN};
@@ -88,8 +87,6 @@ struct SrtLink {
     connected_at_ns: u64,
     last_peer_packet_ns: u64,
     last_sent_ns: u64,
-    // what ended the connection while no frame was being sent
-    failure: Option<G2gError>,
 }
 
 impl SrtLink {
@@ -102,42 +99,6 @@ impl SrtLink {
         self.last_sent_ns = g2g_core::metrics::monotonic_ns();
         let timestamp = (self.timestamps.last_ns() / 1000) as u32;
         self.sender.send(payload, timestamp)
-    }
-
-    // drains the control packets the peer sent and returns the packets due to it
-    fn answer_peer(&mut self, socket: &tokio::net::UdpSocket) -> Result<Vec<Vec<u8>>, G2gError> {
-        if let Some(failure) = self.failure.take() {
-            return Err(failure);
-        }
-        let mut answers = Vec::new();
-        let mut buf = [0u8; 2048];
-        loop {
-            match socket.try_recv(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    self.last_peer_packet_ns = g2g_core::metrics::monotonic_ns();
-                    if let Some(control) = srt::parse_control(&buf[..n]) {
-                        answers.extend(self.on_control(control, &buf[..n])?);
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                // the listener's port refused a datagram
-                Err(e) => return Err(io_err(e)),
-            }
-        }
-        let now_ns = g2g_core::metrics::monotonic_ns();
-        answers.extend(self.retransmit_km(now_ns / 1000));
-        if answers.is_empty() && now_ns - self.last_sent_ns >= KEEPALIVE_INTERVAL_NS {
-            answers.push(srt::build_control(
-                &srt::Control::Keepalive,
-                self.control_timestamp(now_ns),
-                self.handshake.peer_socket_id(),
-            ));
-        }
-        if !answers.is_empty() {
-            self.last_sent_ns = now_ns;
-        }
-        Ok(answers)
     }
 
     fn on_control(
@@ -207,8 +168,47 @@ impl SrtLink {
         g2g_core::metrics::monotonic_ns().saturating_sub(self.last_peer_packet_ns)
             >= srt::PEER_IDLE_TIMEOUT_NS
     }
+}
 
-    // how long the peer may stay silent before this side has a packet to send
+impl AnswersPeers for SrtLink {
+    fn answer_peers(
+        &mut self,
+        sockets: &[tokio::net::UdpSocket],
+    ) -> Result<Vec<Datagram>, G2gError> {
+        let mut answers = Vec::new();
+        let mut buf = [0u8; 2048];
+        loop {
+            match sockets[0].try_recv(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.last_peer_packet_ns = g2g_core::metrics::monotonic_ns();
+                    if let Some(control) = srt::parse_control(&buf[..n]) {
+                        answers.extend(self.on_control(control, &buf[..n])?);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // the listener's port refused a datagram
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        let now_ns = g2g_core::metrics::monotonic_ns();
+        answers.extend(self.retransmit_km(now_ns / 1000));
+        if answers.is_empty() && now_ns - self.last_sent_ns >= KEEPALIVE_INTERVAL_NS {
+            answers.push(srt::build_control(
+                &srt::Control::Keepalive,
+                self.control_timestamp(now_ns),
+                self.handshake.peer_socket_id(),
+            ));
+        }
+        if !answers.is_empty() {
+            self.last_sent_ns = now_ns;
+        }
+        Ok(answers
+            .into_iter()
+            .map(Datagram::to_connected_peer)
+            .collect())
+    }
+
     fn next_answer_in(&self) -> core::time::Duration {
         if self.pending_km.is_some() {
             return core::time::Duration::from_micros(KM_RETRANSMIT_US);
@@ -228,57 +228,6 @@ fn new_sender(handshake: &SrtHandshake, crypto: Option<SrtCrypto>) -> SrtSender 
         sender.set_crypto(crypto);
     }
     sender
-}
-
-#[derive(Debug)]
-struct SrtConnection {
-    socket: Arc<tokio::net::UdpSocket>,
-    link: Arc<Mutex<SrtLink>>,
-    _between_frames: AbortOnDrop,
-}
-
-impl SrtConnection {
-    fn new(socket: tokio::net::UdpSocket, link: SrtLink) -> Self {
-        let socket = Arc::new(socket);
-        let link = Arc::new(Mutex::new(link));
-        let between_frames = tokio::spawn(answer_between_frames(socket.clone(), link.clone()));
-        Self {
-            socket,
-            link,
-            _between_frames: AbortOnDrop(between_frames),
-        }
-    }
-
-    fn link(&self) -> std::sync::MutexGuard<'_, SrtLink> {
-        self.link.lock().unwrap()
-    }
-
-    async fn send(&self, packet: &[u8]) -> Result<(), G2gError> {
-        self.socket.send(packet).await.map_err(io_err)?;
-        Ok(())
-    }
-}
-
-async fn send_answers(
-    socket: &tokio::net::UdpSocket,
-    link: &Mutex<SrtLink>,
-) -> Result<(), G2gError> {
-    let answers = link.lock().unwrap().answer_peer(socket)?;
-    for packet in &answers {
-        socket.send(packet).await.map_err(io_err)?;
-    }
-    Ok(())
-}
-
-async fn answer_between_frames(socket: Arc<tokio::net::UdpSocket>, link: Arc<Mutex<SrtLink>>) {
-    loop {
-        let next_answer_in = link.lock().unwrap().next_answer_in();
-        let _ = tokio::time::timeout(next_answer_in, socket.readable()).await;
-        if let Err(failure) = send_answers(&socket, &link).await {
-            link.lock().unwrap().failure = Some(failure);
-            return;
-        }
-    }
 }
 
 /// # Example
@@ -311,7 +260,7 @@ pub struct SrtSink {
     cc: Option<LiveCc>,
     /// Earliest monotonic microsecond time the next packet may go (pacing cursor).
     next_send_us: u64,
-    connection: Option<SrtConnection>,
+    connection: Option<AnsweredSockets<SrtLink>>,
     timeline: FirstSegmentTimeline,
     configured: bool,
     frames_sent: u64,
@@ -402,7 +351,7 @@ impl SrtSink {
     /// Number of KM retransmissions sent while awaiting a KMRSP.
     pub fn km_retransmits(&self) -> u64 {
         let current = self.connection.as_ref();
-        self.km_retransmits + current.map_or(0, |connection| connection.link().km_retransmits)
+        self.km_retransmits + current.map_or(0, |connection| connection.state().km_retransmits)
     }
 
     /// Enable live-mode congestion control (output pacing). A positive
@@ -425,7 +374,7 @@ impl SrtSink {
 
     pub fn retransmits(&self) -> u64 {
         let current = self.connection.as_ref();
-        self.retransmits + current.map_or(0, |connection| connection.link().sender.retransmits())
+        self.retransmits + current.map_or(0, |connection| connection.state().sender.retransmits())
     }
 
     pub fn eos_seen(&self) -> bool {
@@ -570,28 +519,22 @@ impl SrtSink {
             connected_at_ns,
             last_peer_packet_ns: connected_at_ns,
             last_sent_ns: connected_at_ns,
-            failure: None,
         };
-        self.connection = Some(SrtConnection::new(socket, link));
+        self.connection = Some(AnsweredSockets::new(Vec::from([socket]), link));
         Ok(())
     }
 
-    fn connection(&self) -> Result<&SrtConnection, G2gError> {
+    fn connection(&self) -> Result<&AnsweredSockets<SrtLink>, G2gError> {
         self.connection.as_ref().ok_or(G2gError::NotConfigured)
-    }
-
-    async fn service_control(&self) -> Result<(), G2gError> {
-        let connection = self.connection()?;
-        send_answers(&connection.socket, &connection.link).await
     }
 
     async fn send_frame(&mut self, bytes: &[u8], pts_ns: Option<u64>) -> Result<(), G2gError> {
         let now_ns = g2g_core::metrics::monotonic_ns();
-        self.connection()?.link().start_frame(pts_ns, now_ns);
+        self.connection()?.state().start_frame(pts_ns, now_ns);
         // Fragment the TS byte stream into SRT payloads (7 TS packets).
         for payload in bytes.chunks(TS_DATAGRAM_PAYLOAD) {
             let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
-            let pkt = connection.link().send(payload);
+            let pkt = connection.state().send(payload);
             // Congestion control: pace each packet to the target rate
             // so the egress does not burst-flood the path.
             if let Some(cc) = self.cc.as_mut() {
@@ -605,11 +548,12 @@ impl SrtSink {
                 let period = cc.snd_period_us(pkt.len());
                 self.next_send_us = sent_at.max(self.next_send_us).saturating_add(period);
             }
-            connection.send(&pkt).await?;
+            let packet = Datagram::to_connected_peer(pkt);
+            connection.send(&packet).await?;
             self.packets_sent += 1;
         }
         self.frames_sent += 1;
-        self.service_control().await?;
+        self.connection()?.answer().await?;
 
         // Mid-stream rekey when due (encrypted streams only): roll the
         // cipher to a fresh key in the other parity slot, announce it,
@@ -623,8 +567,10 @@ impl SrtSink {
                 if let Some(pass) = self.passphrase.clone() {
                     let new = SrtCrypto::generate(self.key_size);
                     let connection = self.connection()?;
-                    let km_pkt = connection.link().sender.rekey(new, &pass);
-                    connection.send(&km_pkt).await?;
+                    let km_pkt = connection.state().sender.rekey(new, &pass);
+                    connection
+                        .send(&Datagram::to_connected_peer(km_pkt.clone()))
+                        .await?;
                     // Track it for KMRSP-acked retransmission so the
                     // rekey survives KM-packet loss.
                     let km_blob = match srt::parse_control(&km_pkt) {
@@ -632,7 +578,7 @@ impl SrtSink {
                         _ => Vec::new(),
                     };
                     let now_us = g2g_core::metrics::monotonic_ns() / 1000;
-                    connection.link().pending_km = Some(PendingKm {
+                    connection.state().pending_km = Some(PendingKm {
                         pkt: km_pkt,
                         km: km_blob,
                         next_at_us: now_us + KM_RETRANSMIT_US,
@@ -649,17 +595,17 @@ impl SrtSink {
     // a libsrt receiver drops the packets TSBPD still holds when a SHUTDOWN arrives
     async fn deliver_tail(&mut self) -> Result<(), G2gError> {
         let deadline = g2g_core::metrics::monotonic_ns() + srt::PEER_IDLE_TIMEOUT_NS;
-        while !self.connection()?.link().sender.all_acknowledged() {
+        while !self.connection()?.state().sender.all_acknowledged() {
             if g2g_core::metrics::monotonic_ns() >= deadline {
                 return Err(G2gError::Network(NetworkFailure::Stream));
             }
             tokio::time::sleep(core::time::Duration::from_nanos(ACK_POLL_NS)).await;
-            self.service_control().await?;
+            self.connection()?.answer().await?;
         }
         // the receiver releases the last packet one latency after its timestamp comes due
         let held = {
             let connection = self.connection()?;
-            let link = connection.link();
+            let link = connection.state();
             core::time::Duration::from_millis(link.handshake.latency_ms().into())
                 + core::time::Duration::from_nanos(link.ahead_ns)
         };
@@ -929,14 +875,14 @@ impl AsyncElement for SrtSink {
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     if self.connection.is_some() {
                         // acks queued while the pipeline stalled are not silence
-                        if let Err(error) = self.service_control().await {
+                        if let Err(error) = self.connection()?.answer().await {
                             self.connection_failed(error)?;
                         }
                     }
                     let peer_idle = self
                         .connection
                         .as_ref()
-                        .is_some_and(|connection| connection.link().peer_idle());
+                        .is_some_and(|connection| connection.state().peer_idle());
                     if peer_idle {
                         self.connection_failed(G2gError::Network(NetworkFailure::Stream))?;
                     }
@@ -964,9 +910,10 @@ impl AsyncElement for SrtSink {
                     // Signal the peer to close cleanly (RTP-style flows have no
                     // in-band end; SRT has SHUTDOWN).
                     if let Some(connection) = &self.connection {
-                        let peer_socket_id = connection.link().handshake.peer_socket_id();
+                        let peer_socket_id = connection.state().handshake.peer_socket_id();
                         let shutdown =
                             srt::build_control(&srt::Control::Shutdown, 0, peer_socket_id);
+                        let shutdown = Datagram::to_connected_peer(shutdown);
                         let _ = connection.send(&shutdown).await;
                         self.disconnect();
                     }
