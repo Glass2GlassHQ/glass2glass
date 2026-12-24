@@ -4,7 +4,7 @@
 
 //! Shared pixel-format helpers for the packed-RGBA element family.
 
-use g2g_core::RawVideoFormat;
+use g2g_core::{ColorRange, Colorimetry, RawVideoFormat};
 
 /// Byte offsets of the red and blue channels in a packed 4-byte pixel (green is
 /// always index 1, alpha index 3). RGBA is `[R, G, B, A]`, BGRA `[B, G, R, A]`.
@@ -68,6 +68,18 @@ pub(crate) fn carries_yuv(format: RawVideoFormat) -> bool {
             | RawVideoFormat::RgbpF16
             | RawVideoFormat::RgbpF32
     )
+}
+
+// `colorimetry` with the range its samples have when the caps state none: GRAY8 is full range,
+// as in GStreamer and ffmpeg, and every other YUV format stays unknown, which converts as limited
+pub(crate) fn sample_colorimetry(format: RawVideoFormat, colorimetry: Colorimetry) -> Colorimetry {
+    match (format, colorimetry.range) {
+        (RawVideoFormat::Gray8, ColorRange::Unknown) => Colorimetry {
+            range: ColorRange::Full,
+            ..colorimetry
+        },
+        _ => colorimetry,
+    }
 }
 
 /// Whether a format's chroma subsampling forces an even (width, height): a

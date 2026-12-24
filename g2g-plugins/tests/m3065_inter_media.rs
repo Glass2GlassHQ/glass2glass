@@ -332,7 +332,7 @@ async fn two_launch_lines_are_joined_by_their_channel() {
     };
     let (_, _, first_pixels) = tokio::join!(consumer, producer, collected);
     assert_eq!(first_pixels.len(), 30);
-    const BLACK: u8 = 16;
+    const BLACK: u8 = 0;
     assert_eq!(first_pixels[0], BLACK, "black until the sink starts");
     assert_ne!(first_pixels[29], BLACK, "the last picture is repeated");
 }
