@@ -456,7 +456,7 @@ jobs:
       - name: smoke run
         shell: bash
         run: |
-          unzip -l g2g-pyapi/dist/*.whl | grep -q 'licenses/LICENSE-THIRD-PARTY.txt' || { echo "::error::wheel has no third-party licences"; exit 1; }
+          python -m zipfile -l g2g-pyapi/dist/*.whl | grep 'licenses/LICENSE-THIRD-PARTY.txt' || { echo "::error::wheel has no third-party licences"; exit 1; }
           python -m pip install g2g-pyapi/dist/*.whl
           python -c '
           import g2g
