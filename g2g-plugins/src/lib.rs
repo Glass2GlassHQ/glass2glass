@@ -1985,6 +1985,7 @@ pub mod mfencode;
     feature = "opus",
     all(target_os = "windows", feature = "mf-aac"),
     all(
+    all(target_os = "macos", feature = "audiotoolbox-aac"),
         any(target_os = "linux", target_os = "macos", windows),
         any(feature = "ffmpeg", feature = "mp3-encode")
     )

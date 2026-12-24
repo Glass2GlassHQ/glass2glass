@@ -2,7 +2,11 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-#![cfg(any(feature = "ffmpeg", all(target_os = "windows", feature = "mf-aac")))]
+#![cfg(any(
+    feature = "ffmpeg",
+    all(target_os = "windows", feature = "mf-aac"),
+    all(target_os = "macos", feature = "audiotoolbox-aac")
+))]
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
@@ -96,4 +100,10 @@ async fn ffmpeg_aac_keeps_the_timestamps_of_its_input() {
 #[tokio::test]
 async fn media_foundation_aac_keeps_the_timestamps_of_its_input() {
     assert_keeps_input_timestamps(g2g_plugins::mfaacencode::MfAacEncode::new()).await;
+}
+
+#[cfg(all(target_os = "macos", feature = "audiotoolbox-aac"))]
+#[tokio::test]
+async fn audio_toolbox_aac_keeps_the_timestamps_of_its_input() {
+    assert_keeps_input_timestamps(g2g_plugins::atenc::AtEnc::new()).await;
 }

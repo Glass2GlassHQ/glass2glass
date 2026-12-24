@@ -85,7 +85,9 @@ jobs:
           --features vtdecode,vtencode,metal-sink,coreaudio,audiotoolbox-aac,aac-decode,avfoundation,screencapture
           --test m731_videotoolbox --test m733_vt_registry --test m735_vt_zerocopy
           --test m736_metal_sink --test m737_coreaudio --test m738_avf
-          --test m739_screencapture --test m2061_atenc --test m3034_decoder_segments
+          --test m739_screencapture --test m2061_atenc --test m3036_aac_encoder_timeline
+          --test m3127_encoder_input_gap --test m3200_encoders_end_each_stream
+          --test m3034_decoder_segments
           --test m3086_vtdecode_backward_jump --test m3087_videotoolbox_colorimetry
           --test m3088_vtencode_pixel_aspect -- --nocapture
       - name: test g2g-plugins (VideoToolbox metadata)

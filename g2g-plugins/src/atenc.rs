@@ -21,6 +21,8 @@ use objc2_core_audio_types::{
     AudioStreamBasicDescription, AudioStreamPacketDescription,
 };
 
+use g2g_core::element::BoxFuture;
+use g2g_core::time::ticks_to_ns;
 use g2g_core::{
     AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ChannelLayout, ConfigureOutcome,
     ElementMetadata, G2gError, HardwareError, OutputSink, PadTemplate, PadTemplates,
@@ -28,6 +30,7 @@ use g2g_core::{
 };
 
 use crate::aacparse::{adts_frame, sample_rate_index, ADTS_PROFILE_AAC_LC};
+use crate::audioinputspan::AudioInputSpan;
 
 const DEFAULT_BITRATE_BPS: u32 = 128_000;
 // AAC-LC codes 1024 samples per channel in each access unit
@@ -217,6 +220,8 @@ pub struct AtEnc {
     sample_rate: u32,
     converter: Option<Converter>,
     pending: Vec<u8>,
+    // `None` until the converter's first sample
+    input: Option<AudioInputSpan>,
     access_units_out: u64,
     emitted: u64,
     caps_sent: bool,
@@ -249,6 +254,7 @@ impl AtEnc {
             sample_rate: 0,
             converter: None,
             pending: Vec::new(),
+            input: None,
             access_units_out: 0,
             emitted: 0,
             caps_sent: false,
@@ -308,12 +314,13 @@ impl AtEnc {
             end_of_stream,
         };
         let rate_index = sample_rate_index(self.sample_rate).ok_or(G2gError::CapsMismatch)?;
+        let first_pts_ns = self.input.map_or(0, |input| input.first_pts_ns);
         let mut access_units = Vec::new();
         while let Some(payload) = converter.next_access_unit(&mut input)? {
             let access_unit = adts_frame(ADTS_PROFILE_AAC_LC, rate_index, self.channels, &payload)
                 .ok_or(G2gError::Hardware(HardwareError::Other))?;
-            let pts_ns = self.access_units_out * SAMPLES_PER_ACCESS_UNIT as u64 * 1_000_000_000
-                / u64::from(self.sample_rate);
+            let samples_out = self.access_units_out * SAMPLES_PER_ACCESS_UNIT as u64;
+            let pts_ns = first_pts_ns.saturating_add(ticks_to_ns(samples_out, self.sample_rate));
             self.access_units_out += 1;
             access_units.push((access_unit, pts_ns));
         }
@@ -342,8 +349,16 @@ impl AtEnc {
     fn open(&mut self) -> Result<(), G2gError> {
         let input = pcm_description(self.format, self.channels, self.sample_rate)?;
         self.converter = Some(Converter::new(&input, self.bitrate_bps)?);
-        self.pending.clear();
-        self.access_units_out = 0;
+        Ok(())
+    }
+
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.input.is_none() {
+            return Ok(());
+        }
+        let access_units = self.encode_pending(true)?;
+        self.emit(access_units, out).await?;
+        self.reset_timeline();
         Ok(())
     }
 }
@@ -389,12 +404,32 @@ impl AsyncElement for AtEnc {
             return Err(G2gError::CapsMismatch);
         };
         sample_rate_index(*sample_rate).ok_or(G2gError::CapsMismatch)?;
-        self.format = *format;
-        self.channels = *channels;
-        self.sample_rate = *sample_rate;
-        self.caps_sent = false;
-        self.open()?;
+        let same_shape = *channels == self.channels && *sample_rate == self.sample_rate;
+        if self.converter.is_none() || !same_shape || *format != self.format {
+            self.format = *format;
+            self.channels = *channels;
+            self.sample_rate = *sample_rate;
+            self.caps_sent &= same_shape;
+            self.reset_timeline();
+            self.open()?;
+        }
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        // AudioConverter gives no more output once its input has ended
+        self.converter = None;
+        self.pending.clear();
+        self.input = None;
+        self.access_units_out = 0;
+        self.input_arrivals = Default::default();
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -442,30 +477,42 @@ impl AsyncElement for AtEnc {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if self.converter.is_none() {
+            if self.channels == 0 {
                 return Err(G2gError::NotConfigured);
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    self.input_arrivals
-                        .insert(frame.timing.pts_ns, frame.timing.arrival_ns);
                     let pcm = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
                     if !pcm.len().is_multiple_of(self.bytes_per_frame()) {
                         return Err(G2gError::CapsMismatch);
                     }
+                    if self
+                        .input
+                        .is_some_and(|input| input.breaks_at(&frame.timing))
+                    {
+                        self.finish_stream(out).await?;
+                    }
+                    if self.converter.is_none() {
+                        self.open()?;
+                    }
+                    self.input_arrivals
+                        .insert(frame.timing.pts_ns, frame.timing.arrival_ns);
+                    self.input
+                        .get_or_insert(AudioInputSpan::new(
+                            frame.timing.pts().unwrap_or(0),
+                            self.sample_rate,
+                        ))
+                        .samples += (pcm.len() / self.bytes_per_frame()) as u64;
                     self.pending.extend_from_slice(pcm);
                     let access_units = self.encode_pending(false)?;
                     self.emit(access_units, out).await?;
                 }
-                PipelinePacket::Eos => {
-                    let access_units = self.encode_pending(true)?;
-                    self.emit(access_units, out).await?;
-                }
-                PipelinePacket::Flush => {
-                    self.open()?;
-                    out.push(PipelinePacket::Flush).await?;
+                PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
                 other => {

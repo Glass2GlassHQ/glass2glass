@@ -92,6 +92,12 @@ async fn mfaacenc() {
     assert_encodes_each_stream_alone(g2g_plugins::mfaacencode::MfAacEncode::new).await;
 }
 
+#[cfg(all(target_os = "macos", feature = "audiotoolbox-aac"))]
+#[tokio::test]
+async fn atenc() {
+    assert_encodes_each_stream_alone(g2g_plugins::atenc::AtEnc::new).await;
+}
+
 #[cfg(feature = "opus")]
 #[tokio::test]
 async fn opusenc() {

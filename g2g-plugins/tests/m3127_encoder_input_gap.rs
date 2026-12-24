@@ -6,7 +6,8 @@
     feature = "ffmpeg",
     feature = "mp3-encode",
     feature = "opus",
-    all(target_os = "windows", feature = "mf-aac")
+    all(target_os = "windows", feature = "mf-aac"),
+    all(target_os = "macos", feature = "audiotoolbox-aac")
 ))]
 
 #[path = "common/collect_sink.rs"]
@@ -121,6 +122,12 @@ async fn ffmpeg_aac() {
 #[tokio::test]
 async fn media_foundation_aac() {
     assert_keeps_gaps_and_ignores_jitter(g2g_plugins::mfaacencode::MfAacEncode::new).await;
+}
+
+#[cfg(all(target_os = "macos", feature = "audiotoolbox-aac"))]
+#[tokio::test]
+async fn audio_toolbox_aac() {
+    assert_keeps_gaps_and_ignores_jitter(g2g_plugins::atenc::AtEnc::new).await;
 }
 
 #[cfg(feature = "opus")]
