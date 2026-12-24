@@ -6,6 +6,99 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3424: number properties refuse a value that does not fit instead of wrapping it.
+- M3423: `flvdemux` reads the colorimetry of VP9.
+- M3422: `vp8enc` writes VP8, where it wrote VP9.
+- M3421: `webcodecsencode` puts the colour the browser reports on its caps.
+- M3420: a seek before the first buffer of `wavparse`, `aiffparse` and `auparse` starts at the sample of its target.
+- M3419: Matroska and MP4 keep the colorimetry of every video codec, VP8 and raw video included.
+- M3418: `srtsrc` delivers the payloads that arrive behind the sender's shutdown.
+- M3417: `ristsink` resends lost packets and sends its reports between frames.
+- M3416: every listener tries again after a failed accept.
+- M3415: a client that fails before it sends its caps does not end a remote source or a listening remote sink.
+- M3414: `shmsink` no longer crashes a gst `shmsrc` that still holds the last frame at the end of the stream.
+- M3413: `ristsink` times frames without timestamps by their send time, so gst's `ristsrc` recovers their losses.
+- M3412: `icecastsink` over https and TURN over TLS send the end of a write at once.
+- M3411: `valve` and `trim` drop a header patch once bytes ahead of it are missing.
+- M3410: a listening `srtsrc` or `srtsink` waits for the next caller after it rejects one, `keep-listening` or not.
+- M3409: `aiffmux` and `avmux_au` put a sample together that is split between two buffers.
+- M3408: `oggmux` keeps a late start and a gap.
+- M3407: one late picture no longer sets the `avimux` frame rate.
+- M3406: `audiomixer` and `audiointerleave` cut a buffer at the edges of the segment.
+- M3405: overlapping text cues in `mp4mux` leave the later ones at their times.
+- M3404: `mxfmux` takes a size and frame rate that the caps leave open from the first picture.
+- M3403: `mxfmux` lines its inputs up by running time.
+- M3402: the dynamic fan-in runners configure a pad for the caps its input changes to.
+- M3401: an element that joins a running graph gets the segment and tags in force.
+- M3400: a non-flushing seek counts from the end of the last unit, and demuxers no longer hold a file for a linked track without units.
+- M3399: `aiffparse` and `auparse` take seeks.
+- M3398: `avidemux` and `mpegpsdemux` with one output take seeks.
+- M3397: Opus and Vorbis seeks decode 500 ms and 200 ms ahead of the target, and a Matroska segment loop no longer waits for a second seek.
+- M3396: `Mp4Src` takes a seek after a reverse pass, and a reverse segment seek posts segment-done.
+- M3395: a seek before the first Ogg frame counts from the earliest stream.
+- M3394: a seek in an IMA ADPCM WAV file starts at a whole block.
+- M3393: a seek with a stop on `filesrc ! tsdemux` no longer ends in `CapsMismatch`.
+- M3392: HLS and DASH fMP4 seeks and discontinuities keep A/V sync and the position.
+- M3391: `audioresample`, `audioconvert`, `audiorate` and `scaletempo` drop an incomplete last sample frame with a warning.
+- M3390: `videobalance hue` turns the way of gst.
+- M3389: six more audio elements drop the bytes of an incomplete last sample frame with a warning.
+- M3388: `filesrc` offers a file typed by its content as raw bytes too.
+- M3387: a quarter turn in `videoflip` makes `videoconvert` leave 4:2:2.
+- M3386: `compositor` draws YUV inputs at odd sizes in full.
+- M3385: compositors and overlays keep colours on a transparent RGBA picture.
+- M3384: `capssetter` keeps and sets colorimetry, pixel aspect and channel mask.
+- M3383: `tracker` ignores detections with an infinite confidence.
+- M3382: analytics shapes with coordinates far outside the picture draw at once.
+- M3380: `videoconvert` shifts limited range YUV between bit depths.
+- M3379: `ffmpegdec` says limited range for monochrome H.265.
+- M3378: `videoconvert` takes `GRAY8` as full range when the caps name none.
+- M3377: `ffmpegdec` declares RGB output for H.264, H.265 and VP9 streams coded as RGB.
+- M3376: `openh264enc`, `vp8enc`, `vp9enc` and `mediacodecenc` keep the colorimetry, and `openh264enc` and `mediacodecenc` the pixel aspect ratio.
+- M3375: `vp8enc`, `vp9enc` and `mjpegenc` take odd sizes.
+- M3374: `openh264enc` drops the last column and row of an odd size instead of panicking.
+- M3373: one `with_turn_server` for eight WebRTC elements.
+- M3372: `janusvrsink` and `kvswebrtcsink` share their publisher.
+- M3371: `moqtsrc` and `moqtsessionsrc` share their session properties.
+- M3370: the MCP server answers a line that is not JSON with a parse error.
+- M3369: the MoQ subscriber's byte limit for unknown tracks counts every event.
+- M3368: dashboard viewers of one edge share its previews.
+- M3367: the RTSP servers send and receive UDP over IPv6.
+- M3366: an RTMP type 3 chunk that opens a message repeats the last timestamp delta.
+- M3365: WHIP, WHEP, ONVIF and KVS requests time out after 15 s.
+- M3364: `rtmpsink` and `rtmpsrc` give up after 5 s on a server that does not answer.
+- M3363: an RTSP ANNOUNCE with too many tracks costs its publisher and not the run.
+- M3362: a WHIP publisher that never connects gives its `whipserversrc` slot back after 20 s.
+- M3361: the HTTP, WHIP, RTSP and dashboard servers go on after a failed accept, and give a client 10 s to send its request.
+- M3360: `rtspserversink` drops a player that does not read its responses.
+- M3359: the gst bridge takes an empty buffer.
+- M3358: `shmsink` skips an empty frame instead of waiting for ever.
+- M3357: `remotesink`, `remotewssink` and `remotewtsink` resend the segment and request a keyframe after a reconnect.
+- M3356: `remotesrc` and `remotewssrc` detect a sender whose host went away and take its replacement.
+- M3355: `remotesink` with a passphrase sends the end of a frame at once.
+- M3354: `srtsink` and the ST 2110 sinks keep their timestamps going over a loop.
+- M3353: `srtsink` times frames without timestamps by their send time, so their losses are recovered.
+- M3352: a listening `srtsrc` or `srtsink` takes a peer that restarts on the same port.
+- M3351: `srtsink` sends keepalives and answers loss reports between frames.
+- M3350: `srtsrc` applies and reports the larger latency of the two ends.
+- M3349: a listening `srtsrc` or `srtsink` rejects a caller with a wrong, missing or unexpected passphrase.
+- M3348: `srtsrc` delivers again after a loss of 8192 packets or more.
+- M3345: eight audio filters share one frame loop.
+- M3344: `equalizer-3bands` clears its filter state on a flush.
+- M3343: caps sent again no longer reset `audiocheblimit`, `audiochebband`, `audioiirfilter` and `equalizer-3bands`.
+- M3341: removes the `libcamera_dmabuf` probe and the `libcamera-dmabuf` feature.
+- M3340: `alsasrc`, `pulsesrc` and `pipewiresrc` refuse a sample rate or channel count that does not fit.
+- M3339: `patternsrc` paces in a web worker.
+- M3338: `avfvideosrc`, `avfaudiosrc` and `screencapturesrc` stamp on the pipeline clock and queue a bounded number of buffers.
+- M3337: `libcamerasrc` stamps its frames on the pipeline clock.
+- M3336: `webcodecsencode` keeps the input's timestamps and encodes again after a flush.
+- M3335: `atenc` stamps its output from its input's first timestamp, keeps gaps, and ends each stream before a segment or new caps.
+- M3334: demuxers share the config frame and the Opus duration.
+- M3333: one owner for the Vulkan session handles.
+- M3332: one function takes the ID3v1 tail off.
+- M3331: one tensor decode loop for the three ML decoders.
+- M3330: control characters in a safetensors tensor name are escaped.
+- M3329: `opusdec`, `aacdec`, `mpegaudiodec`, `vorbisdec`, `mjpegdec` and `jpegxsdec` skip a damaged unit.
+- M3328: a header patch (`Overwrite`) no longer reaches decoded, wrapped or encrypted output.
 - M3327: `mfaacdec` sends the samples it holds ahead of a gap and a new segment.
 - M3326: the RTP timestamps of the WebRTC senders go on over a loop.
 - M3321: `matroskamux` writes a video track's clean aperture.

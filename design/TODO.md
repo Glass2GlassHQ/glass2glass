@@ -267,6 +267,12 @@ libraries installed.
   still show up, try multishot receive into provided buffer rings on Linux,
   keeping the `recvmmsg` path as the fallback. tokio has no io_uring backend,
   and Android apps and Docker's default seccomp profile block it.
+- `remotewssink listen=true` and `remotewtsink` as a listener: a client that finishes its
+  handshake and leaves at once fails the first send, unless `reconnect-attempts` is set.
+- `ristsink_feeds_gst_ristsrc_through_loss` (ignored) fails in some runs: gst builds the loss
+  reports, and none reaches the relay of the test. Find out which of the two loses them.
+- `rist_common` picks ports from the process id, so two test files that run side by side can
+  take the same ones.
 
 ## Adaptive streaming (HLS / DASH)
 
@@ -398,11 +404,17 @@ libraries installed.
   as separate fields, and Avid's uncompressed RGBA OP-Atom in `mxfdemux`.
 - MJPEG in MP4 as `mp4v` (object type 0x6C) is skipped by the MP4 demuxers. ffmpeg and gst
   play it. A test expects it as unsupported.
+- Vorbis in MP4: the demuxers do not read it.
+- AAC and MP3 from MP4 and Matroska: decode ahead of a seek target, as for Opus and Vorbis.
+  The first 20 to 40 ms after a seek are damaged.
+- Mastering and content light metadata: write and read `mdcv`, `clli` and the Matroska
+  `MasteringMetadata`. Only the SEI carries them.
 - `matroskademux`: read `PixelCrop`, without it a cropped picture is shown whole.
 - `avimux`: write a gap inside the sound.
 
 ## Codecs
 
+- `mfaacdec` and `mfdecode`: check that a damaged unit is skipped, as in the other decoders.
 - **V4L2 mem2mem decode and encode**, the hardware codec path on Raspberry Pi
   and most ARM SoCs: stateful decode and encode (gst `v4l2h264dec`,
   `v4l2h264enc`), and stateless H.265 and VP8 decode.
@@ -486,6 +498,7 @@ libraries installed.
 
 ## Properties / introspection / DSL
 
+- `ElementSlot::swap`: give the new element the caps, segment and tags in force.
 - A GUI / tooling introspection surface beyond the text dump.
 
 ## GStreamer element coverage
