@@ -129,18 +129,22 @@ impl AudioInterleave {
             return Err(G2gError::CapsMismatch);
         }
         let pad = &mut self.pads[input];
-        let start = match frame.timing.pts() {
-            None => pad.timeline.end.max(self.output_position),
+        let sample_rate = self.shape.sample_rate;
+        let (start, played) = match frame.timing.pts() {
+            None => (pad.timeline.end.max(self.output_position), bytes),
             Some(pts_ns) => {
-                // a buffer outside the pad's segment is not played
-                let Some(running_time_ns) = pad.timeline.running_time(pts_ns) else {
+                let clipped = pad
+                    .timeline
+                    .clip(pts_ns, bytes, bytes_per_sample, sample_rate);
+                let Some((running_time_ns, played)) = clipped else {
                     return Ok(());
                 };
-                pad.place(running_time_ns, self.shape.sample_rate, self.alignment)
+                let start = pad.place(running_time_ns, sample_rate, self.alignment);
+                (start, played)
             }
         };
         pad.timeline
-            .queue(start, bytes, bytes_per_sample, self.output_position);
+            .queue(start, played, bytes_per_sample, self.output_position);
         Ok(())
     }
 

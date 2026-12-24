@@ -4,6 +4,7 @@
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 use core::ops::Range;
 
 use g2g_core::{G2gError, Segment};
@@ -24,11 +25,30 @@ pub(crate) struct PadTimeline {
 }
 
 impl PadTimeline {
-    pub(crate) fn running_time(&self, pts_ns: u64) -> Option<u64> {
+    fn running_time(&self, pts_ns: u64) -> Option<u64> {
         match &self.segment {
             Some(segment) => segment.to_running_time(pts_ns),
             None => Some(pts_ns),
         }
+    }
+
+    // the running time and the bytes of the samples inside the segment
+    pub(crate) fn clip<'a>(
+        &self,
+        pts_ns: u64,
+        bytes: &'a [u8],
+        bytes_per_sample: usize,
+        sample_rate: u32,
+    ) -> Option<(u64, &'a [u8])> {
+        let Some(segment) = &self.segment else {
+            return Some((pts_ns, bytes));
+        };
+        let sample_count = bytes.len() / bytes_per_sample;
+        let kept = segment.kept_samples(pts_ns, sample_count, NonZeroU32::new(sample_rate)?)?;
+        let kept_bytes = kept.range.start * bytes_per_sample..kept.range.end * bytes_per_sample;
+        // whole samples can add up to just before the segment start
+        let running_time_ns = segment.to_running_time(kept.pts_ns.max(segment.start))?;
+        Some((running_time_ns, &bytes[kept_bytes]))
     }
 
     pub(crate) fn gap_end(&self, pts_ns: u64, duration_ns: u64) -> Option<u64> {

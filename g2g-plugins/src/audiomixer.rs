@@ -142,14 +142,15 @@ impl AudioMixer {
         let whole_frames = &bytes[..bytes.len() - bytes.len() % bytes_per_frame];
         let output_position = self.output_position();
         let timeline = &mut self.pads[input].timeline;
-        let position = match pts_ns {
-            None => output_position,
+        let (position, played) = match pts_ns {
+            None => (output_position, whole_frames),
             Some(pts_ns) => {
-                // a buffer outside the input's segment is not played
-                let Some(running_time_ns) = timeline.running_time(pts_ns) else {
+                let clipped =
+                    timeline.clip(pts_ns, whole_frames, bytes_per_frame, self.sample_rate);
+                let Some((running_time_ns, played)) = clipped else {
                     return;
                 };
-                ns_to_samples(running_time_ns, self.sample_rate)
+                (ns_to_samples(running_time_ns, self.sample_rate), played)
             }
         };
         // Continuous append when the PTS is at or behind the input's own
@@ -164,7 +165,7 @@ impl AudioMixer {
         let sent_until = self.sent_until.unwrap_or(0);
         // a buffer inside its input's own `Gap` can be behind what is already emitted
         let start = start.max(sent_until);
-        timeline.queue(start, whole_frames, bytes_per_frame, sent_until);
+        timeline.queue(start, played, bytes_per_frame, sent_until);
     }
 
     fn restart(&mut self) {

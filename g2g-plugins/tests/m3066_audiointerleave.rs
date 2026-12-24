@@ -91,6 +91,21 @@ async fn pads_are_aligned_by_the_running_time_of_their_segments() {
 }
 
 #[tokio::test]
+async fn a_buffer_across_the_segment_start_is_cut_there() {
+    let segment = Segment {
+        start: 5_000 * MS,
+        ..Segment::default()
+    };
+    let packets = vec![
+        (1, PipelinePacket::Segment(segment)),
+        (0, samples(0, &[1; 10])),
+        (1, samples(4_997, &[2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3])),
+    ];
+    let (channels, _) = interleaved(element(&[]), packets).await;
+    assert_eq!(channels, [vec![1; 10], vec![3; 10]]);
+}
+
+#[tokio::test]
 async fn a_hole_longer_than_discont_wait_becomes_silence_and_jitter_does_not() {
     let packets = || {
         vec![
