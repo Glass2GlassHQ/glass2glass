@@ -587,7 +587,9 @@ accumulating `Segment`, with no `Flush`, so the source keeps producing on a
 continuous running-time line. The byte-stream demuxers serve one through
 `DemuxSeek` as gst's demuxers do in pull mode: they byte-seek their source without
 forwarding its `Flush`, and the `Segment` at the target carries running time on from
-the last pts out (`demuxseek::segment_after_seek`, which `Mp4Src` shares).
+the end of the last unit out (`demuxseek::segment_after_seek`, which `Mp4Src` shares). A
+unit whose container has no duration lasts as long as the shortest step between two units
+(`m3400_non_flushing_seek_base`).
 A seek's rate goes into the `Segment` at the target. Sinks schedule by it, and audio needs
 a `scaletempo` behind its decoder to keep up (`m3060_demuxer_seek_rate`). A reverse seek
 plays forward at the normal rate with a warning.
@@ -611,9 +613,15 @@ presentation time across the Periods for DASH (a segment's time plus its Period'
 Period holding the target, then the segment. A TS segment's PTS carry the encoder's own start, 1.4 s for ffmpeg. So the
 source sends its post-flush `Segment` with the first media it fetches after the
 seek, once it has read the earliest PTS in it, with the same reader the demuxer uses
-(`tsdemux::earliest_pts_ns`, `fmp4::earliest_fragment_pts_ns`). `start` is the
+(`tsdemux::earliest_pts_ns`, `InitTimestamps::earliest_presentation_ns`). `start` is the
 target moved onto those timestamps and `time` is the target itself, so the sink
-clips the frames before the target and reports positions in playlist time. A
+clips the frames before the target and reports positions in playlist time. For fMP4 the
+earliest time is the one any track presents after its edit list, on the timeline the tracks
+share. `Mp4DemuxN` moves that `Segment` to each port by the media the track's edit list
+skips, as it does with the segment of a seek it serves itself, and keeps its `time` and
+`base`. `fmp4demux` leaves edit lists out of its timestamps and moves the `Segment` back to
+media time (`m3392_adaptive_fmp4_segments`). gst's `hlsdemux2` and `dashdemux2` ignore the
+edit lists. A
 segment with no readable timestamp keeps the `Segment` on playlist time, with a
 warning. At an HLS `#EXT-X-DISCONTINUITY` and a DASH Period boundary the source sends a `Segment` the same way, its
 `base` the playlist time played since the first media out or the last seek, so
@@ -749,7 +757,8 @@ index lookup (Matroska `Cues`, the Ogg guess) waits for it and rescans from the 
 start until then. `tsdemux` holds every PID's units while a seek waits for the stream
 start, until each PMT stream has shown a stamped unit (or EOS, or 5 MB, ffmpeg's
 probesize), and counts from the earliest of those first stamps, so a file whose audio
-starts before its video seeks as ffmpeg does. `Mp4Src` counts from the earliest sample,
+starts before its video seeks as ffmpeg does. `OggDemuxN` holds the units of its ports with
+`OpeningUnits` for the same reason (`m3395_ogg_seek_origin`). `Mp4Src` counts from the earliest sample,
 or from the edit-list start when that is later.
 `Mp4Demux` counts a track from the later of the edit-list start and the first presented sample
 when the edit list starts past the media start, since B frames can present before the
@@ -761,7 +770,8 @@ counts an unlinked track once its first fragment arrives. Positions use the same
 Every port of a demuxer opens with one segment, which starts at the earliest track. Without
 a live source in the pipeline, `tsdemux`, `flvdemux`, `matroskademux`, `mpegpsdemux` and
 `oggdemux` hold the first units until each linked audio and video track has sent a unit that
-presents after its first one, or the units held span 700 ms of decode time, or the stream ends
+presents after its first one, or the units held span 700 ms of decode time, those of unlinked
+tracks while no linked one has sent any, or the stream ends
 (`OpeningUnits`, `m3303_segment_opens_at_the_earliest_start`). ffmpeg reads ahead the same
 way to find its start time. gst's `tsdemux` opens at the first PCR instead, which plays
 nothing for the time the muxer put between the PCR and the first frame, 0.7 s with ffmpeg's.
@@ -856,14 +866,17 @@ from the last keyframe at or before the target and, when the first unit with pts
 or after the target arrives, hands them back with a `Segment` starting at the
 target. The keyframe test follows decode order and the release follows pts, so
 reordered B-frames below the target still go out and the decoder's segment check
-drops them. A run of more than 1024 units without a keyframe releases early under
+drops them. An Opus port keeps 500 ms ahead of the target and a Vorbis port 200 ms
+(`decoder_preroll_ns`), from which their decoders give the samples of an uninterrupted
+decode, and an index lookup aims that much earlier (`m3397_opus_vorbis_preroll`). A run of more than 1024 units without a keyframe releases early under
 the same segment. That is correct
 for any container without an index, being a re-scan, with an index-derived offset a
 later optimization.
 
 Every demuxer carries it, the single-output `fmp4demux`, `mkvdemux`, `flvdemux` and
 `oggdemux` and the multi-output `TsDemuxN`, `MkvDemuxN`, `FlvDemuxN`, `OggDemuxN`,
-`PsDemuxN`, `AviDemuxN` and `Mp4DemuxN`. Each output port keeps its own units
+`PsDemuxN`, `AviDemuxN` and `Mp4DemuxN`. `tsdemux`, `mpegpsdemux`, `avidemux`, `mxfdemux`
+and `qtdemux` with one output are one-port forms of these. Each output port keeps its own units
 from its own last keyframe at or before the target, so an audio port restarts at
 its last packet before the target while the video port restarts at its keyframe,
 and the first port to reach the target releases the seek's `Segment` that every

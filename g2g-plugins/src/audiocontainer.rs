@@ -12,12 +12,16 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
-use g2g_core::time::ticks_to_ns;
+use g2g_core::runtime::{ElementSeekRoute, SeekController};
+use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use g2g_core::{
-    AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome, FrameTiming,
-    G2gError, OutputSink, PipelinePacket, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    AsyncElement, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
+use crate::compressed_audio_passthrough::push_admitted;
+use crate::demuxseek::DemuxSeek;
 use crate::mux::{audio_layout_changed, refused_input_because, AudioTrackParams};
 use crate::pcmendian::{convert_wire_layout, PcmWire, CARRIED};
 
@@ -63,7 +67,7 @@ pub(crate) fn audio_caps(format: AudioFormat, channels: u8, sample_rate: u32) ->
 }
 
 /// Source-pad alternatives a parser advertises before the header is read.
-pub(crate) fn parse_output_alternatives() -> CapsSet {
+fn parse_output_alternatives() -> CapsSet {
     CapsSet::from_alternatives(
         CARRIED
             .map(|format| audio_caps(format, ANY_CHANNELS, ANY_SAMPLE_RATE))
@@ -78,7 +82,7 @@ pub(crate) fn mux_input_alternatives() -> Vec<Caps> {
 
 /// Parser transform constraint: PCM at a fixable default rate first, then the
 /// wildcard, then G.711, matching `wavparse`.
-pub(crate) fn parse_constraint(encoding: ByteStreamEncoding) -> CapsConstraint<'static> {
+fn parse_constraint(encoding: ByteStreamEncoding) -> CapsConstraint<'static> {
     CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
         Caps::ByteStream { encoding: e } if *e == encoding => {
             let pcm = |sample_rate| audio_caps(AudioFormat::PcmS16Le, ANY_CHANNELS, sample_rate);
@@ -105,76 +109,246 @@ pub(crate) fn mux_constraint(container: &'static PcmContainer) -> CapsConstraint
     }))
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PcmData {
+    pub(crate) wire: PcmWire,
+    // bytes, `None` when the header declares no size
+    pub(crate) declared_len: Option<usize>,
+}
+
+pub trait PcmHeader: core::fmt::Debug + Default + Send {
+    const ENCODING: ByteStreamEncoding;
+
+    fn metadata() -> ElementMetadata;
+
+    // Takes the header off the front of `buf` as it arrives, `Some` once the samples come next.
+    fn read(&mut self, buf: &mut Vec<u8>) -> Result<Option<PcmData>, G2gError>;
+}
+
 #[derive(Debug, Default)]
-pub(crate) struct PcmPayload {
-    // bytes left of the declared size, `None` when the header declares none
-    pub(crate) remaining: Option<usize>,
+pub struct PcmParse<H> {
+    configured: bool,
+    pub(crate) buf: Vec<u8>,
+    // the file offset of the end of `buf`
+    received: u64,
+    header: H,
+    data: Option<PcmData>,
+    // the file offset of the first sample
+    data_start: u64,
+    // bytes left of the declared size
+    remaining: Option<usize>,
     // samples of one channel
     samples_sent: u64,
+    emitted: u64,
+    seek: DemuxSeek<Frame>,
+    // the file offset the seek in flight lands on
+    seek_landing: Option<u64>,
 }
 
-impl PcmPayload {
-    pub(crate) fn new(declared_len: Option<usize>) -> Self {
-        Self {
-            remaining: declared_len,
-            samples_sent: 0,
+impl<H: PcmHeader> PcmParse<H> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn restart(&mut self) {
+        *self = Self {
+            configured: self.configured,
+            emitted: self.emitted,
+            seek: core::mem::take(&mut self.seek),
+            ..Self::default()
+        };
+    }
+
+    // samples start at pts 0, so a seek lands at the sample frame at or before its target
+    fn poll_seek(&mut self) {
+        self.seek.note_stream_start(0);
+        let (data, data_start) = (self.data, self.data_start);
+        let mut landing = None;
+        self.seek.poll_request_indexed(|target_ns| {
+            let data = data?;
+            let frame_len = data.wire.frame_len()? as u64;
+            let offset = ns_to_ticks(target_ns, data.wire.sample_rate).checked_mul(frame_len)?;
+            let last_frame_end = data
+                .declared_len
+                .map_or(u64::MAX, |len| len as u64 / frame_len * frame_len);
+            landing = data_start.checked_add(offset.min(last_frame_end));
+            landing
+        });
+        if landing.is_some() {
+            self.seek_landing = landing;
         }
     }
+
+    fn resume_at(&mut self, file_offset: u64) -> Result<(), G2gError> {
+        let data = self.data.ok_or(G2gError::CapsMismatch)?;
+        let frame_len = data.wire.frame_len().ok_or(G2gError::CapsMismatch)?;
+        let offset = file_offset - self.data_start;
+        self.received = file_offset;
+        self.remaining = data.declared_len.map(|len| len - offset as usize);
+        self.samples_sent = offset / frame_len as u64;
+        Ok(())
+    }
+
+    async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        if self.data.is_none() {
+            let Some(data) = self.header.read(&mut self.buf)? else {
+                return Ok(());
+            };
+            self.data = Some(data);
+            self.data_start = self.received - self.buf.len() as u64;
+            self.remaining = data.declared_len;
+            let wire = data.wire;
+            let caps = audio_caps(wire.format, wire.channels, wire.sample_rate);
+            out.push(PipelinePacket::CapsChanged(caps)).await?;
+        }
+        self.poll_seek();
+        if self.seek.dropping_input() {
+            self.buf.clear();
+            return Ok(());
+        }
+        let wire = self.data.ok_or(G2gError::NotConfigured)?.wire;
+        let frame_len = wire.frame_len().ok_or(G2gError::CapsMismatch)?;
+        // bytes past the declared samples are trailing chunks
+        let ended =
+            |remaining: Option<usize>| remaining.is_some_and(|remaining| remaining < frame_len);
+        if ended(self.remaining) {
+            self.buf.clear();
+            return Ok(());
+        }
+        let available = self
+            .remaining
+            .map_or(self.buf.len(), |remaining| remaining.min(self.buf.len()));
+        let whole = available - available % frame_len;
+        if whole == 0 {
+            return Ok(());
+        }
+        let mut samples: Vec<u8> = self.buf.drain(..whole).collect();
+        if let Some(remaining) = &mut self.remaining {
+            *remaining -= whole;
+        }
+        if ended(self.remaining) {
+            self.buf.clear();
+        }
+        convert_wire_layout(&mut samples, wire.format, wire.big_endian);
+        let position_ns = |samples: u64| ticks_to_ns(samples, wire.sample_rate);
+        let pts_ns = position_ns(self.samples_sent);
+        self.samples_sent += (whole / frame_len) as u64;
+        let end_ns = position_ns(self.samples_sent);
+        let timing = FrameTiming {
+            pts_ns,
+            dts_ns: pts_ns,
+            duration_ns: end_ns - pts_ns,
+            ..FrameTiming::default()
+        };
+        let frame = Frame::from_system_bytes(samples, timing, self.emitted);
+        self.emitted += 1;
+        push_admitted(self.seek.admit_samples(pts_ns, end_ns, frame), out).await
+    }
 }
 
-/// Take whole interleaved sample frames off `buf`, convert them off the wire,
-/// and push one data frame. Leaves a trailing partial frame in `buf`.
-pub(crate) async fn emit_pcm(
-    buf: &mut Vec<u8>,
-    payload: &mut PcmPayload,
-    wire: &PcmWire,
-    sequence: &mut u64,
-    out: &mut dyn OutputSink,
-) -> Result<(), G2gError> {
-    let width = wire
-        .format
-        .bytes_per_sample()
-        .ok_or(G2gError::CapsMismatch)?;
-    let frame_bytes = width
-        .checked_mul(wire.channels as usize)
-        .ok_or(G2gError::CapsMismatch)?;
-    if frame_bytes == 0 {
-        return Err(G2gError::CapsMismatch);
+impl<H: PcmHeader> AsyncElement for PcmParse<H> {
+    type ProcessFuture<'a>
+        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
+    where
+        Self: 'a;
+
+    fn metadata(&self) -> ElementMetadata {
+        H::metadata()
     }
-    // bytes past the declared sample payload are trailing chunks
-    let payload_done =
-        |remaining: &Option<usize>| remaining.is_some_and(|bytes| bytes < frame_bytes);
-    let remaining = &mut payload.remaining;
-    if payload_done(remaining) {
-        buf.clear();
-        return Ok(());
+
+    fn input_domains(&self) -> g2g_core::memory::DomainSet {
+        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
     }
-    let available = remaining.map_or(buf.len(), |bytes| bytes.min(buf.len()));
-    let whole = available - (available % frame_bytes);
-    if whole == 0 {
-        return Ok(());
+
+    fn seek_route(&self) -> Option<ElementSeekRoute> {
+        Some(ElementSeekRoute::UpstreamBytes)
     }
-    let mut samples: Vec<u8> = buf.drain(..whole).collect();
-    if let Some(bytes) = remaining {
-        *bytes -= whole;
+
+    fn set_seek(&mut self, app: SeekController, upstream: SeekController) {
+        self.seek.with(app, upstream);
     }
-    if payload_done(remaining) {
-        buf.clear();
+
+    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
+        upstream_caps.intersect(&container_caps(H::ENCODING))
     }
-    convert_wire_layout(&mut samples, wire.format, wire.big_endian);
-    let position_ns = |samples: u64| ticks_to_ns(samples, wire.sample_rate);
-    let pts_ns = position_ns(payload.samples_sent);
-    payload.samples_sent += (whole / frame_bytes) as u64;
-    let timing = FrameTiming {
-        pts_ns,
-        dts_ns: pts_ns,
-        duration_ns: position_ns(payload.samples_sent) - pts_ns,
-        ..FrameTiming::default()
-    };
-    let frame = Frame::from_system_bytes(samples, timing, *sequence);
-    *sequence += 1;
-    out.push(PipelinePacket::DataFrame(frame)).await?;
-    Ok(())
+
+    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
+        parse_constraint(H::ENCODING)
+    }
+
+    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
+        if *absolute_caps != container_caps(H::ENCODING) {
+            return Err(G2gError::CapsMismatch);
+        }
+        self.configured = true;
+        Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn process<'a>(
+        &'a mut self,
+        packet: PipelinePacket,
+        out: &'a mut dyn OutputSink,
+    ) -> Self::ProcessFuture<'a> {
+        Box::pin(async move {
+            if !self.configured {
+                return Err(G2gError::NotConfigured);
+            }
+            self.seek.hold_at_segment_end().await;
+            match packet {
+                PipelinePacket::DataFrame(frame) => {
+                    if self.seek.dropping_input() {
+                        return Ok(());
+                    }
+                    let slice = frame
+                        .domain
+                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
+                    self.buf.extend_from_slice(slice);
+                    self.received += slice.len() as u64;
+                    self.drain(out).await?;
+                }
+                PipelinePacket::Eos => {
+                    if self
+                        .seek
+                        .eos_before_flush(self.seek.dropping_input())
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                    self.drain(out).await?;
+                    self.seek.end_and_wait_for_seek(out).await?;
+                }
+                // a restarted source ends a stream with a gap, and the next one follows
+                PipelinePacket::Gap { .. } => self.drain(out).await?,
+                PipelinePacket::Flush => {
+                    let keeps_state = self.seek.dropping_input() && self.seek.keeps_state();
+                    let landing = self.seek_landing.take().filter(|_| keeps_state);
+                    let forward = self.seek.on_flush();
+                    self.buf.clear();
+                    match landing {
+                        Some(file_offset) => self.resume_at(file_offset)?,
+                        None => self.restart(),
+                    }
+                    if forward {
+                        out.push(PipelinePacket::Flush).await?;
+                    }
+                }
+                PipelinePacket::CapsChanged(_) => {}
+                other => {
+                    out.push(other).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
+impl<H: PcmHeader> PadTemplates for PcmParse<H> {
+    fn pad_templates() -> Vec<PadTemplate> {
+        Vec::from([
+            PadTemplate::sink(CapsSet::one(container_caps(H::ENCODING))),
+            PadTemplate::source(parse_output_alternatives()),
+        ])
+    }
 }
 
 pub(crate) type PcmLayout = (AudioFormat, u8, u32);

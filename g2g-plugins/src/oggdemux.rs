@@ -73,7 +73,9 @@ use g2g_core::{
 };
 
 use crate::audioconvert::samples_to_ns;
-use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{
+    decoder_preroll_ns, Admitted, DemuxSeek, SeekUnit, SharedSegment, TailRead,
+};
 use crate::ogg::{
     last_granules, parse_theora_identification, parse_vp8_stream_info, theora_granule_frame_end,
     theora_keyframe, vp8_granule_frame_end, vp8_shows_frame, OggCodec, OggDemuxer,
@@ -151,6 +153,8 @@ struct GuessedSeek {
     /// Guesses issued for the current app seek, capped at [`MAX_GUESSES`].
     attempts: u8,
     target_ns: u64,
+    // the target less the longest preroll a port's decoder needs
+    decode_start_ns: u64,
     /// Chain the guess was planned in. A landing in another one is a chained
     /// file, which a single global proportion cannot describe.
     chain: u32,
@@ -178,7 +182,7 @@ impl OggSeekGuess {
     /// what a re-scan from the file start would. Without usable anchors (too
     /// little played, a chained file, headers not yet in hand) it re-scans from
     /// offset `0`.
-    fn poll<U>(&mut self, seek: &mut DemuxSeek<U>, chain: u32, resumable: bool) {
+    fn poll<U: SeekUnit>(&mut self, seek: &mut DemuxSeek<U>, chain: u32, resumable: bool) {
         if seek.is_seeking() {
             return;
         }
@@ -188,23 +192,24 @@ impl OggSeekGuess {
             .filter(|_| resumable);
         let stream_len = seek.upstream_len();
         let mut chosen: Option<(u64, u64)> = None;
-        let started = seek.poll_request_indexed(|target_ns| {
+        let started = seek.poll_request_indexed(|decode_start_ns| {
             let (first, last) = anchors?;
-            let offset = guess_offset(first, last, target_ns, stream_len)?;
-            chosen = Some((target_ns, offset));
+            let offset = guess_offset(first, last, decode_start_ns, stream_len)?;
+            chosen = Some((decode_start_ns, offset));
             Some(offset)
         });
         if !started {
             return;
         }
-        self.guess = match chosen {
-            Some((target_ns, offset)) => GuessedSeek {
+        self.guess = match (chosen, seek.target_pts_ns()) {
+            (Some((decode_start_ns, offset)), Some(target_ns)) => GuessedSeek {
                 landing: Some(offset),
                 attempts: 1,
                 target_ns,
+                decode_start_ns,
                 chain,
             },
-            None => GuessedSeek::default(),
+            _ => GuessedSeek::default(),
         };
     }
 
@@ -215,7 +220,7 @@ impl OggSeekGuess {
     /// Note where the parse has reached, as the `(byte offset, stream time)`
     /// pair a later seek guess interpolates through. Only while playing
     /// normally: mid-seek the two are not the same position.
-    fn note_anchor<U>(&mut self, seek: &DemuxSeek<U>, demux: &OggDemuxer, time_ns: u64) {
+    fn note_anchor<U: SeekUnit>(&mut self, seek: &DemuxSeek<U>, demux: &OggDemuxer, time_ns: u64) {
         if seek.is_seeking() || demux.chain() != 0 {
             return;
         }
@@ -232,7 +237,7 @@ impl OggSeekGuess {
     /// Whether a landing that cannot serve the seek has been reached: it left
     /// the physical stream that was resumed (a chained file), or it is scanning
     /// through a region with no parseable page.
-    fn landing_lost<U>(
+    fn landing_lost<U: SeekUnit>(
         &self,
         seek: &DemuxSeek<U>,
         demux: &OggDemuxer,
@@ -250,8 +255,8 @@ impl OggSeekGuess {
         awaiting_anchor && scanned > RESUME_SCAN_LIMIT
     }
 
-    fn landed_past_target(&self, at_ns: u64) -> bool {
-        self.guess.landing.is_some() && at_ns > self.guess.target_ns
+    fn landed_too_late(&self, at_ns: u64) -> bool {
+        self.guess.landing.is_some() && at_ns > self.guess.decode_start_ns
     }
 
     /// Re-seek after a landing that cannot serve the target. `landed` is the
@@ -259,11 +264,12 @@ impl OggSeekGuess {
     /// corrected guess possible (the same interpolation against a true point
     /// this time). Otherwise, and after the correction, re-scan from the file
     /// start, which always works.
-    fn reseek<U>(&mut self, seek: &mut DemuxSeek<U>, landed: Option<u64>) {
+    fn reseek<U: SeekUnit>(&mut self, seek: &mut DemuxSeek<U>, landed: Option<u64>) {
         let target_ns = self.guess.target_ns;
         let corrected = match (self.guess.landing, landed, self.anchor_first) {
             (Some(landing), Some(at), Some(first)) if self.guess.attempts < MAX_GUESSES => {
-                guess_offset(first, (landing, at), target_ns, seek.upstream_len())
+                let decode_start_ns = self.guess.decode_start_ns;
+                guess_offset(first, (landing, at), decode_start_ns, seek.upstream_len())
                     .filter(|off| *off < landing)
             }
             _ => None,
@@ -272,7 +278,7 @@ impl OggSeekGuess {
             Some(offset) => {
                 g2g_debug!(
                     Target::category("oggdemux"),
-                    "seek guess landed past {target_ns} ns, retrying at {offset}"
+                    "seek guess for {target_ns} ns landed too late, retrying at {offset}"
                 );
                 self.guess.landing = Some(offset);
                 self.guess.attempts = self.guess.attempts.saturating_add(1);
@@ -300,6 +306,12 @@ impl OggSeekGuess {
             guess: self.guess,
             ..Self::default()
         };
+    }
+}
+
+impl SeekUnit for (Vec<u8>, FrameTiming) {
+    fn duration_ns(&self) -> u64 {
+        self.1.duration_ns
     }
 }
 
@@ -561,6 +573,10 @@ impl OggDemux {
                 continue;
             }
             let stream_chain = stream.chain();
+            if let Some(codec) = self.stream() {
+                self.seek
+                    .set_preroll_ns(0, decoder_preroll_ns(&Self::output_caps(codec)));
+            }
             let ready = self.emitter.step(stream, packets);
             let first_time_ns = ready.first_time_ns();
             // M862: a landing past the target cannot deliver the packets a
@@ -569,7 +585,7 @@ impl OggDemux {
             // starts over closer to the target.
             if let Some(at) = ready
                 .resumed_at
-                .filter(|&at| self.guess.landed_past_target(at))
+                .filter(|&at| self.guess.landed_too_late(at))
             {
                 self.guess.reseek(&mut self.seek, Some(at));
                 return Ok(());
@@ -1360,7 +1376,7 @@ impl AsyncElement for OggDemux {
                     }
                     // Emit any final packets; the runner's transform arm forwards EOS.
                     self.emit_ready(out).await?;
-                    let last = self.seek.admit_end(0, |(_, timing)| timing.duration_ns);
+                    let last = self.seek.admit_end(0);
                     self.send_admitted(last, out).await?;
                     if self.seek.takes_seeks_after_end() {
                         out.push(PipelinePacket::Eos).await?;
@@ -1543,6 +1559,7 @@ pub struct OggDemuxN {
     // the runner's segment starts at 0, so a stream that does too sends none
     starts_late: Option<bool>,
     opening: OpeningUnits<OggUnit>,
+    held_until_anchored: Vec<OggUnit>,
     seek: DemuxSeek<OggUnit>,
     guess: OggSeekGuess,
     tail: TailRead,
@@ -1563,6 +1580,12 @@ struct OggUnit {
     opens_at_ns: u64,
     // the decoder needs the in-band codec config whatever the seek target
     config: bool,
+}
+
+impl SeekUnit for OggUnit {
+    fn duration_ns(&self) -> u64 {
+        self.timing.duration_ns
+    }
 }
 
 fn video_frames_to_ns(frames: u64, numerator: u32, denominator: u32) -> u64 {
@@ -1663,7 +1686,13 @@ impl OggDemuxN {
         let emitters = (0..ports.len()).map(|_| StreamEmitter::default()).collect();
         let held_page_ns = alloc::vec![None; ports.len()];
         let held_tags = HeldTags::new(ports.len());
-        let seek = DemuxSeek::for_ports(ports.len());
+        let mut seek = DemuxSeek::for_ports(ports.len());
+        for (index, port) in ports.iter().enumerate() {
+            seek.set_preroll_ns(
+                index,
+                decoder_preroll_ns(&OggDemux::output_caps(port.codec)),
+            );
+        }
         let segment = SharedSegment::new(ports.len());
         Self {
             demux: OggDemuxer::new(),
@@ -1679,6 +1708,7 @@ impl OggDemuxN {
             segment,
             starts_late: None,
             opening: OpeningUnits::default(),
+            held_until_anchored: Vec::new(),
             seek,
             tail: TailRead::default(),
             last_granules: Vec::new(),
@@ -1703,13 +1733,19 @@ impl OggDemuxN {
     ) -> Result<(), G2gError> {
         let ports: Vec<u64> = (0..self.ports.len() as u64).collect();
         let place = |unit: &OggUnit| UnitPlace {
-            track: unit.port as u64,
+            track: Some(unit.port as u64),
             pts_ns: unit.timing.pts_ns,
             dts_ns: unit.timing.dts_ns,
         };
         let places = units.iter().filter(|unit| !unit.config).map(place);
         let places = places.collect();
-        for unit in self.opening.pass(units, &ports, places, ended) {
+        let units = self.opening.pass(units, &ports, places, ended);
+        // the streams of one read follow each other, and a seek counts from the earliest
+        for unit in units.iter().filter(|unit| !unit.config) {
+            let slot = self.ports[unit.port].stream;
+            self.seek.note_track_unit(slot as u64, unit.timing.pts_ns);
+        }
+        for unit in units {
             self.send(unit, out).await?;
         }
         if let Some(start_ns) = self.seek.stream_start_ns() {
@@ -1727,8 +1763,6 @@ impl OggDemuxN {
         let admitted = if unit.config {
             Admitted::emit(unit)
         } else {
-            let slot = self.ports[port].stream;
-            self.seek.note_track_unit(slot as u64, unit.timing.pts_ns);
             let resync_point = unit.timing.keyframe || !video;
             self.seek
                 .admit(port, unit.timing.pts_ns, resync_point, unit)
@@ -1975,6 +2009,11 @@ impl MultiOutputElement for OggDemuxN {
                     let ours = self.seek.dropping_input();
                     let forward = self.seek.on_flush();
                     self.opening.flush();
+                    // a seek ahead of the first unit counts from the earliest stream, so each one shows its start first
+                    if self.seek.awaits_stream_start() {
+                        self.opening.configure_liveness(false);
+                    }
+                    self.held_until_anchored.clear();
                     self.guess.on_flush(ours);
                     if ours && self.seek.keeps_state() {
                         self.demux.resume_mid_stream();
@@ -2048,7 +2087,7 @@ impl MultiOutputElement for OggDemuxN {
                 // nothing of this batch goes out, the re-seek sends the codec headers again
                 if let Some(at) = ready
                     .resumed_at
-                    .filter(|&at| self.guess.landed_past_target(at))
+                    .filter(|&at| self.guess.landed_too_late(at))
                 {
                     self.guess.reseek(&mut self.seek, Some(at));
                     return Ok(());
@@ -2079,10 +2118,16 @@ impl MultiOutputElement for OggDemuxN {
                     config,
                 }));
             }
-            self.send_opening(units, ended, out).await?;
+            let awaiting_anchor = self.emitters.iter().any(StreamEmitter::awaiting_anchor);
+            self.held_until_anchored.append(&mut units);
+            // a stream whose first page is still ahead can turn out to have landed too late
+            if ended || !awaiting_anchor {
+                let units = core::mem::take(&mut self.held_until_anchored);
+                self.send_opening(units, ended, out).await?;
+            }
             if ended {
                 for port in 0..self.ports.len() {
-                    let last = self.seek.admit_end(port, |unit| unit.timing.duration_ns);
+                    let last = self.seek.admit_end(port);
                     self.send_admitted(port, last, out).await?;
                 }
                 self.seek
@@ -2091,7 +2136,6 @@ impl MultiOutputElement for OggDemuxN {
                 self.poll_seek();
                 return Ok(());
             }
-            let awaiting_anchor = self.emitters.iter().any(StreamEmitter::awaiting_anchor);
             if self
                 .guess
                 .landing_lost(&self.seek, &self.demux, awaiting_anchor)

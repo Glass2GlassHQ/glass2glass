@@ -12,7 +12,11 @@ use crate::fmp4::{
     edit_list, edit_media_start, parse_trun, tfdt_base_decode_time, tfhd_defaults,
     trun_data_offset, trun_first_sample_is_sync,
 };
+#[cfg(any(feature = "hls", feature = "dash"))]
+use crate::fmp4::{parse_all_tracks, TrackHeader};
 use crate::mp4box::{be32, boxes, boxes_at, find_box, find_path};
+#[cfg(any(feature = "hls", feature = "dash"))]
+use crate::mp4demuxn::{earliest_presentation_ns, plays_together};
 
 pub(crate) fn segment_bits_per_second(length_bytes: usize, duration_ns: u64) -> Option<u64> {
     let bits = length_bytes as u128 * 8 * 1_000_000_000;
@@ -203,16 +207,47 @@ pub(crate) fn first_track_timeline(init: &[u8]) -> Option<TrackTimeline> {
     track_timelines(moov).ok()?.first().copied()
 }
 
-// the earliest sample time of the track in `segment`, still counting the media its edit list skips
+// what an init segment tells about the times in its fragments
 #[cfg(any(feature = "hls", feature = "dash"))]
-pub(crate) fn earliest_media_ns(segment: &[u8], track: &TrackTimeline) -> Option<u64> {
+#[derive(Debug, Default)]
+pub(crate) struct InitTimestamps {
+    // empty when a sample entry names an unknown codec
+    tracks: Vec<TrackHeader>,
+    first_track: Option<TrackTimeline>,
+}
+
+#[cfg(any(feature = "hls", feature = "dash"))]
+impl InitTimestamps {
+    pub(crate) fn of(init: &[u8]) -> Self {
+        Self {
+            tracks: parse_all_tracks(init).unwrap_or_default(),
+            first_track: first_track_timeline(init),
+        }
+    }
+
+    // on the timeline the tracks' edit lists present, which qtdemux moves the segment to each track from
+    pub(crate) fn earliest_presentation_ns(&self, segment: &[u8]) -> Option<u64> {
+        if self.tracks.is_empty() {
+            return first_presented_ns(segment, self.first_track.as_ref()?);
+        }
+        let earliest_of = |track| earliest_presentation_ns(segment, 0, track).ok().flatten();
+        let playing = self.tracks.iter().filter(|track| plays_together(track));
+        playing
+            .filter_map(earliest_of)
+            .min()
+            .or_else(|| self.tracks.iter().filter_map(earliest_of).min())
+    }
+}
+
+#[cfg(any(feature = "hls", feature = "dash"))]
+fn first_presented_ns(segment: &[u8], track: &TrackTimeline) -> Option<u64> {
     boxes(segment)
         .filter(|(kind, _)| *kind == b"moof")
         .filter_map(|(_, moof)| fragment_info(moof, segment.len()).ok())
         .filter(|fragment| fragment.track_id == track.track_id)
         .filter_map(|fragment| Some(fragment.sample_times?.earliest))
         .min()
-        .map(|ticks| ticks_to_ns(ticks, track.timescale))
+        .map(|ticks| ticks_to_ns(track.presentation_time(ticks), track.timescale))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

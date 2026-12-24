@@ -36,9 +36,8 @@ use g2g_core::{
 };
 
 use crate::audiocontainer::{
-    container_caps, emit_pcm, mux_constraint, mux_input_alternatives, parse_constraint,
-    parse_output_alternatives, to_big_endian_wire, PcmContainer, PcmMux, PcmPayload, MAX_CHANNELS,
-    MAX_SAMPLE_RATE, STREAMING_SIZE,
+    container_caps, mux_constraint, mux_input_alternatives, to_big_endian_wire, PcmContainer,
+    PcmData, PcmHeader, PcmMux, PcmParse, MAX_CHANNELS, MAX_SAMPLE_RATE, STREAMING_SIZE,
 };
 use crate::bereader::{be_u16, be_u32};
 use crate::pcmendian::PcmWire;
@@ -262,83 +261,71 @@ fn header(
 ///
 /// let parse = AiffParse::new();
 /// ```
+pub type AiffParse = PcmParse<AiffHeader>;
+
 #[derive(Debug, Default)]
-pub struct AiffParse {
-    configured: bool,
-    buf: Vec<u8>,
+pub struct AiffHeader {
     form_seen: bool,
     aifc: bool,
     format: Option<PcmWire>,
+    // the declared size of the samples, set once the SSND chunk's header is read
+    sound: Option<Option<usize>>,
     ssnd_prefix_pending: bool,
     ssnd_offset_remaining: usize,
     chunk_bytes_to_skip: usize,
-    payload: PcmPayload,
-    in_data: bool,
-    emitted: u64,
 }
 
-impl AiffParse {
-    pub fn new() -> Self {
-        Self::default()
+impl PcmHeader for AiffHeader {
+    const ENCODING: ByteStreamEncoding = ByteStreamEncoding::Aiff;
+
+    fn metadata() -> ElementMetadata {
+        ElementMetadata::new(
+            "AIFF parser",
+            "Codec/Demuxer/Audio",
+            "Reads the PCM stream out of an AIFF / AIFC byte stream",
+            crate::AARON_BOXER,
+        )
     }
 
-    fn restart(&mut self) {
-        *self = Self {
-            configured: self.configured,
-            emitted: self.emitted,
-            ..Self::default()
-        };
-    }
-
-    async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+    fn read(&mut self, buf: &mut Vec<u8>) -> Result<Option<PcmData>, G2gError> {
         if !self.form_seen {
-            if self.buf.len() < FORM_HEADER_LEN {
-                return Ok(());
+            if buf.len() < FORM_HEADER_LEN {
+                return Ok(None);
             }
-            if read_fourcc(&self.buf, 0) != Some(*b"FORM") {
+            if read_fourcc(buf, 0) != Some(*b"FORM") {
                 return Err(G2gError::CapsMismatch);
             }
-            let form = read_fourcc(&self.buf, 8).ok_or(G2gError::CapsMismatch)?;
+            let form = read_fourcc(buf, 8).ok_or(G2gError::CapsMismatch)?;
             self.aifc = match &form {
                 b"AIFF" => false,
                 b"AIFC" => true,
                 _ => return Err(G2gError::CapsMismatch),
             };
-            self.buf.drain(..FORM_HEADER_LEN);
+            buf.drain(..FORM_HEADER_LEN);
             self.form_seen = true;
         }
-        while !self.in_data {
-            let skipped = self.chunk_bytes_to_skip.min(self.buf.len());
-            self.buf.drain(..skipped);
+        while self.sound.is_none() {
+            let skipped = self.chunk_bytes_to_skip.min(buf.len());
+            buf.drain(..skipped);
             self.chunk_bytes_to_skip -= skipped;
-            if self.chunk_bytes_to_skip > 0 || self.buf.len() < CHUNK_HEADER_LEN {
-                return Ok(());
+            if self.chunk_bytes_to_skip > 0 || buf.len() < CHUNK_HEADER_LEN {
+                return Ok(None);
             }
-            let id = read_fourcc(&self.buf, 0).ok_or(G2gError::CapsMismatch)?;
-            let size = be_u32(&self.buf, 4).ok_or(G2gError::CapsMismatch)? as usize;
+            let id = read_fourcc(buf, 0).ok_or(G2gError::CapsMismatch)?;
+            let size = be_u32(buf, 4).ok_or(G2gError::CapsMismatch)? as usize;
             if &id == b"SSND" {
-                let wire = self.format.ok_or(G2gError::CapsMismatch)?;
-                if size < SSND_PREFIX_LEN {
+                if self.format.is_none() || size < SSND_PREFIX_LEN {
                     return Err(G2gError::CapsMismatch);
                 }
-                self.buf.drain(..CHUNK_HEADER_LEN);
+                buf.drain(..CHUNK_HEADER_LEN);
                 self.ssnd_prefix_pending = true;
-                self.payload = PcmPayload::new(
-                    (size != STREAMING_SIZE as usize).then_some(size - SSND_PREFIX_LEN),
-                );
-                out.push(PipelinePacket::CapsChanged(Caps::Audio {
-                    format: wire.format,
-                    channels: wire.channels,
-                    sample_rate: wire.sample_rate,
-                    channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-                }))
-                .await?;
-                self.in_data = true;
+                self.sound =
+                    Some((size != STREAMING_SIZE as usize).then_some(size - SSND_PREFIX_LEN));
                 break;
             }
             let padded = padded_len(size).ok_or(G2gError::CapsMismatch)?;
             if &id != b"COMM" {
-                self.buf.drain(..CHUNK_HEADER_LEN);
+                buf.drain(..CHUNK_HEADER_LEN);
                 self.chunk_bytes_to_skip = padded;
                 continue;
             }
@@ -348,134 +335,41 @@ impl AiffParse {
             let total = padded
                 .checked_add(CHUNK_HEADER_LEN)
                 .ok_or(G2gError::CapsMismatch)?;
-            if self.buf.len() < total {
-                return Ok(());
+            if buf.len() < total {
+                return Ok(None);
             }
             self.format = Some(
-                parse_comm(
-                    &self.buf[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + size],
-                    self.aifc,
-                )
-                .ok_or(G2gError::CapsMismatch)?,
+                parse_comm(&buf[CHUNK_HEADER_LEN..CHUNK_HEADER_LEN + size], self.aifc)
+                    .ok_or(G2gError::CapsMismatch)?,
             );
-            self.buf.drain(..total);
+            buf.drain(..total);
         }
         if self.ssnd_prefix_pending {
-            if self.buf.len() < SSND_PREFIX_LEN {
-                return Ok(());
+            if buf.len() < SSND_PREFIX_LEN {
+                return Ok(None);
             }
-            let offset = be_u32(&self.buf, 0).ok_or(G2gError::CapsMismatch)? as usize;
+            let offset = be_u32(buf, 0).ok_or(G2gError::CapsMismatch)? as usize;
             if offset > MAX_HEADER_CHUNK {
                 return Err(G2gError::CapsMismatch);
             }
-            if let Some(remaining) = self.payload.remaining.as_mut() {
-                *remaining = remaining
+            if let Some(Some(declared_len)) = &mut self.sound {
+                *declared_len = declared_len
                     .checked_sub(offset)
                     .ok_or(G2gError::CapsMismatch)?;
             }
-            self.buf.drain(..SSND_PREFIX_LEN);
+            buf.drain(..SSND_PREFIX_LEN);
             self.ssnd_prefix_pending = false;
             self.ssnd_offset_remaining = offset;
         }
-        if self.ssnd_offset_remaining > 0 {
-            let skipped = self.ssnd_offset_remaining.min(self.buf.len());
-            self.buf.drain(..skipped);
-            self.ssnd_offset_remaining -= skipped;
-            if self.ssnd_offset_remaining > 0 {
-                return Ok(());
-            }
-        }
-        let wire = self.format.ok_or(G2gError::CapsMismatch)?;
-        emit_pcm(
-            &mut self.buf,
-            &mut self.payload,
-            &wire,
-            &mut self.emitted,
-            out,
-        )
-        .await
-    }
-}
-
-impl AsyncElement for AiffParse {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    fn metadata(&self) -> ElementMetadata {
-        ElementMetadata::new(
-            "AIFF parser",
-            "Codec/Demuxer/Audio",
-            "Reads the PCM stream out of an AIFF / AIFC byte stream",
-            crate::AARON_BOXER,
-        )
-    }
-
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        upstream_caps.intersect(&aiff_caps())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        parse_constraint(ByteStreamEncoding::Aiff)
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        if !matches!(
-            absolute_caps,
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::Aiff
-            }
-        ) {
-            return Err(G2gError::CapsMismatch);
-        }
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let slice = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.buf.extend_from_slice(slice);
-                    self.drain(out).await?;
-                }
-                // a restarted source ends a stream with a gap, and the next one follows
-                PipelinePacket::Eos | PipelinePacket::Gap { .. } => self.drain(out).await?,
-                PipelinePacket::Flush => {
-                    self.restart();
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::CapsChanged(_) => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
-impl PadTemplates for AiffParse {
-    fn pad_templates() -> Vec<PadTemplate> {
-        Vec::from([
-            PadTemplate::sink(CapsSet::one(aiff_caps())),
-            PadTemplate::source(parse_output_alternatives()),
-        ])
+        let skipped = self.ssnd_offset_remaining.min(buf.len());
+        buf.drain(..skipped);
+        self.ssnd_offset_remaining -= skipped;
+        let (Some(wire), Some(declared_len), 0) =
+            (self.format, self.sound, self.ssnd_offset_remaining)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(PcmData { wire, declared_len }))
     }
 }
 

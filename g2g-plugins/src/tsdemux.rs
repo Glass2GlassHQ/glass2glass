@@ -42,7 +42,7 @@ use g2g_core::{
     StreamType, SubPictureFormat, Tag, TagList, TagScope, VideoCodec,
 };
 
-use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
+use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SeekUnit, TailRead};
 use crate::demuxstreams::{
     config_frame, confirm_selection, map_ports, post_collection, take_selection,
 };
@@ -407,6 +407,12 @@ pub type TsDemux = OnePortElement<TsDemuxN>;
 impl Default for TsDemux {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl SeekUnit for EsUnit {
+    fn duration_ns(&self) -> u64 {
+        0
     }
 }
 
@@ -1542,13 +1548,15 @@ impl TsDemuxN {
             .map(|(pid, _)| u64::from(*pid))
             .collect();
         let place = |u: &EsUnit| {
-            let (_, port) = opening_ports.iter().find(|(pid, _)| *pid == u.pid)?;
-            let tunes_in = self.ports[*port] != TsStream::Mpeg2
-                || self.mpeg2_tuned_in[*port]
-                || mpeg2_can_open_here(&u.data);
+            let port = opening_ports.iter().find(|(pid, _)| *pid == u.pid);
+            let tunes_in = port.is_none_or(|&(_, port)| {
+                self.ports[port] != TsStream::Mpeg2
+                    || self.mpeg2_tuned_in[port]
+                    || mpeg2_can_open_here(&u.data)
+            });
             let pts_ns = ticks_90khz_to_ns(u.pts_90khz.filter(|_| tunes_in)?);
             Some(UnitPlace {
-                track: u64::from(u.pid),
+                track: port.map(|&(pid, _)| u64::from(pid)),
                 pts_ns,
                 dts_ns: u.dts_90khz.map_or(pts_ns, ticks_90khz_to_ns),
             })
@@ -1705,6 +1713,8 @@ impl TsDemuxN {
             .last_stamp
             .map_or((0, 0), |stamp| (stamp.pts_ns, stamp.dts_ns));
         let keyframe = is_keyframe(stream, &u.data);
+        self.seek
+            .set_preroll_ns(port, decoder_preroll_ns(&output_caps(stream)));
         let admitted = self
             .seek
             .admit_reordered(port, position_ns, decode_ns, keyframe, u);
@@ -2198,15 +2208,17 @@ impl MultiOutputElement for TsDemuxN {
                     let units = self.past_stream_start_probe(units, true);
                     self.route_units(units, true, out).await?;
                     self.emit_splice_sections(out).await?;
+                    // the flush of the seek to the end at a segment stop reset the parser
+                    let ended_at_stop = self.seek.dropping_input();
                     for port in 0..self.ports.len() {
-                        if let (PortPid::Required(pid), None) =
-                            (self.port_pids[port], self.port_pid(port)?)
+                        if let (false, PortPid::Required(pid), None) =
+                            (ended_at_stop, self.port_pids[port], self.port_pid(port)?)
                         {
                             return Err(no_pinned_stream(pid, self.ports[port]));
                         }
                     }
                     for port in 0..self.ports.len() {
-                        let last = self.seek.admit_end(port, |_| 0);
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
                     }
                     self.seek

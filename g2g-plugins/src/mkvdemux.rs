@@ -59,7 +59,7 @@ use crate::outputselector::push_to_every_port;
 use crate::streamtags::{tags_packet, HeldTags};
 
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
-use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment};
+use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SeekUnit, SharedSegment};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
 use crate::openingunits::{OpeningUnits, UnitPlace};
@@ -210,7 +210,9 @@ impl CuePrefetch {
             } => {
                 demux.push_data(slice);
                 if !demux.cues().is_empty() {
-                    let off = demux.cue_seek_offset(target_pts_ns).unwrap_or(0);
+                    let off = demux
+                        .cue_seek_offset(seek.decode_start_ns(target_pts_ns))
+                        .unwrap_or(0);
                     seek.begin_indexed_seek(target_pts_ns, off);
                     *self = CuePrefetch::Idle;
                 }
@@ -735,7 +737,9 @@ impl MkvDemux {
         let frames = self.demux.take_frames();
         let expected = selected_track.as_slice();
         let place = |f: &crate::matroska::MkvFrame| opening_place(f, expected);
-        let places = frames.iter().filter_map(place).collect();
+        let places = frames.iter().map(place).collect();
+        let preroll_ns = decoder_preroll_ns(&Self::output_caps(self.stream));
+        self.seek.set_preroll_ns(0, preroll_ns);
         for f in self.opening.pass(frames, expected, places, ended) {
             self.seek.note_stream_start(f.pts_ns);
             if Some(f.track) != selected_track {
@@ -767,8 +771,11 @@ impl MkvDemux {
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         if let Some(seg) = admitted.segment {
-            out.push(PipelinePacket::Segment(shifted_by(seg, priming_ns)))
-                .await?;
+            out.push(PipelinePacket::Segment(shifted_by(
+                seg,
+                i128::from(priming_ns),
+            )))
+            .await?;
         }
         for f in admitted {
             // Stream start: map the first emitted timestamp to running time 0.
@@ -954,7 +961,7 @@ impl AsyncElement for MkvDemux {
                     // Emit any final frames; the runner's transform arm forwards EOS.
                     self.demux.finish();
                     self.emit_ready(true, out).await?;
-                    let last = self.seek.admit_end(0, |f| f.duration_ns);
+                    let last = self.seek.admit_end(0);
                     let track = Self::selected_track(&self.demux, self.stream, self.track_number);
                     let priming_ns = track.map_or(0, |track| track_priming_ns(&self.demux, track));
                     self.send_admitted(last, priming_ns, out).await?;
@@ -1396,12 +1403,18 @@ fn block_frame(
     Some(frame)
 }
 
-fn opening_place(frame: &crate::matroska::MkvFrame, tracks: &[u64]) -> Option<UnitPlace> {
-    tracks.contains(&frame.track).then(|| UnitPlace {
-        track: frame.track,
+impl SeekUnit for crate::matroska::MkvFrame {
+    fn duration_ns(&self) -> u64 {
+        self.duration_ns
+    }
+}
+
+fn opening_place(frame: &crate::matroska::MkvFrame, tracks: &[u64]) -> UnitPlace {
+    UnitPlace {
+        track: Some(frame.track).filter(|track| tracks.contains(track)),
         pts_ns: frame.pts_ns,
         dts_ns: frame.decode_ns(),
-    })
+    }
 }
 
 fn block_timing(frame: &crate::matroska::MkvFrame) -> FrameTiming {
@@ -1951,7 +1964,7 @@ impl MkvDemuxN {
             })
             .collect();
         let place = |f: &crate::matroska::MkvFrame| opening_place(f, &expected);
-        let places = frames.iter().filter_map(place).collect();
+        let places = frames.iter().map(place).collect();
         self.opening.pass(frames, &expected, places, ended)
     }
 
@@ -1962,6 +1975,10 @@ impl MkvDemuxN {
     ) -> Result<(), G2gError> {
         // gst's matroskademux counts on a cue being stored less than this behind the other tracks
         const TEXT_LAG_NS: u64 = 500_000_000;
+        for (port, &stream) in self.ports.iter().enumerate() {
+            let preroll_ns = decoder_preroll_ns(&MkvDemux::output_caps(stream));
+            self.seek.set_preroll_ns(port, preroll_ns);
+        }
         for f in self.past_opening(ended) {
             self.seek.note_track_unit(f.track, f.pts_ns);
             let pts_ns = f.pts_ns;
@@ -2256,7 +2273,7 @@ impl MultiOutputElement for MkvDemuxN {
                     self.demux.finish();
                     self.route_frames(true, out).await?;
                     for port in 0..self.ports.len() {
-                        let last = self.seek.admit_end(port, |f| f.duration_ns);
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
                     }
                     self.seek

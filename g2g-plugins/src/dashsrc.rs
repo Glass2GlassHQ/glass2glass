@@ -98,7 +98,7 @@ use crate::fetch::{
     FetchRetry, MAX_MANIFEST_BYTES, MAX_SEGMENT_BYTES,
 };
 use crate::fmp4::CmafChunker;
-use crate::fmp4segment::{earliest_media_ns, first_track_timeline, TrackTimeline};
+use crate::fmp4segment::{first_track_timeline, InitTimestamps, TrackTimeline};
 use crate::httperror::http_err;
 use crate::httpsrc::{cookie_jar, validate_cookies, COOKIES_PROPERTY};
 use crate::mpd::{
@@ -974,8 +974,7 @@ impl SourceLoop for DashSrc {
             // Live playback positions itself once per Period, not on every
             // manifest reload (a reload continues from `last_played`).
             let mut positioned = false;
-            // the playing Representation's init, `None` when it has no video track or no init segment
-            let mut init_header: Option<crate::fmp4::Header> = None;
+            let mut init_timestamps = InitTimestamps::default();
             let mut init_timeline: Option<TrackTimeline> = None;
             let mut init_tracks: Vec<crate::fmp4::TrackHeader> = Vec::new();
             // the first playing AdaptationSet's license server, for the keys its samples name
@@ -1140,7 +1139,7 @@ impl SourceLoop for DashSrc {
                     }
 
                     if !init_emitted {
-                        init_header = None;
+                        init_timestamps = InitTimestamps::default();
                         init_timeline = None;
                         init_tracks.clear();
                         licenses = None;
@@ -1168,7 +1167,7 @@ impl SourceLoop for DashSrc {
                                 fetch_segment(&client, &url, *init_range, FetchRetry::BUDGETED)
                                     .await?;
                             fetch_named_keys(&client, &mut licenses, &bytes).await;
-                            init_header = crate::fmp4::parse_header(&bytes).ok();
+                            init_timestamps = InitTimestamps::of(&bytes);
                             init_timeline = first_track_timeline(&bytes);
                             if tiles.is_some() {
                                 init_tracks = crate::fmp4::parse_all_tracks(&bytes)?;
@@ -1297,13 +1296,16 @@ impl SourceLoop for DashSrc {
                                             tiles.fetch(&*self, &client, base, view, retry).await?;
                                         let len = bytes.len();
                                         fetch_named_keys(&client, &mut licenses, &bytes).await;
-                                        let earliest_pts_ns =
-                                            state_absent_tiles(&mut bytes, &init_tracks);
+                                        state_absent_tiles(&mut bytes, &init_tracks);
                                         let segment_ahead = timeline.segment_ahead(
                                             &*self,
                                             presentation_start_ns,
                                             core::mem::take(&mut boundary_pending),
-                                            || earliest_pts_ns.map(past_period_start),
+                                            || {
+                                                init_timestamps
+                                                    .earliest_presentation_ns(&bytes)
+                                                    .map(past_period_start)
+                                            },
                                         );
                                         let media = FetchedMedia {
                                             segment_ahead,
@@ -1313,8 +1315,6 @@ impl SourceLoop for DashSrc {
                                         window.admit(media, duration_ns);
                                         Ok(len)
                                     } else if pushed_in_chunks {
-                                        let skipped_ns =
-                                            init_timeline.map_or(0, |track| track.media_start_ns());
                                         let chunker = if mpeg_ts {
                                             SegmentChunker::MpegTs(TsChunker::default())
                                         } else {
@@ -1334,8 +1334,7 @@ impl SourceLoop for DashSrc {
                                                         )
                                                         .map(past_period_start);
                                                     }
-                                                    // the media time is the Period-relative time past what the edit list skips
-                                                    Some(period_time_ns.saturating_add(skipped_ns))
+                                                    Some(period_time_ns)
                                                 },
                                             ),
                                             cues: cues_ahead_of(chunk),
@@ -1368,12 +1367,14 @@ impl SourceLoop for DashSrc {
                                                         core::mem::take(&mut boundary_pending),
                                                         || {
                                                             let earliest_pts_ns = if mpeg_ts {
-                                                                crate::tsdemux::earliest_pts_ns(&bytes)
+                                                                crate::tsdemux::earliest_pts_ns(
+                                                                    &bytes,
+                                                                )
                                                             } else {
-                                                                match &init_header {
-                                                                    Some(header) => crate::fmp4::earliest_fragment_pts_ns(&bytes, header),
-                                                                    None => earliest_media_ns(&bytes, &init_timeline?),
-                                                                }
+                                                                init_timestamps
+                                                                    .earliest_presentation_ns(
+                                                                        &bytes,
+                                                                    )
                                                             };
                                                             earliest_pts_ns.map(past_period_start)
                                                         },

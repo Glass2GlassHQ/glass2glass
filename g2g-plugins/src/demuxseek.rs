@@ -42,8 +42,8 @@ use core::iter::Chain;
 use g2g_core::log::{ClockTime, Target};
 use g2g_core::runtime::{SeekController, SeekRefusal};
 use g2g_core::{
-    stream_time_ns, G2gError, MultiOutputSink, OutputSink, PipelinePacket, Seek, SeekFlags,
-    SeekType, Segment,
+    stream_time_ns, AudioFormat, Caps, Frame, G2gError, MultiOutputSink, OutputSink,
+    PipelinePacket, Seek, SeekFlags, SeekType, Segment,
 };
 
 use crate::pcmclip::{presentation_after, shifted_by, within_presentation};
@@ -71,7 +71,7 @@ pub(crate) fn segment_from(start_pts_ns: u64, stream_start_ns: u64) -> Segment {
     )
 }
 
-// a non-flushing seek carries running time on from `position_ns`, the last pts out, held at the segment stop
+// a non-flushing seek carries running time on from `position_ns`, the end of what went out, held at the segment stop
 pub(crate) fn segment_after_seek(current: Segment, position_ns: u64, seek: &Seek) -> Segment {
     if seek.is_flush() {
         return Segment::for_flush_seek(seek, None);
@@ -123,7 +123,7 @@ impl SharedSegment {
         if let Some(seek_segment) = self.seek_segment {
             if !self.sent[port] {
                 self.sent[port] = true;
-                let presented = shifted_by(seek_segment, priming_ns);
+                let presented = shifted_by(seek_segment, i128::from(priming_ns));
                 out.push_to(port, PipelinePacket::Segment(presented))
                     .await?;
             }
@@ -248,6 +248,31 @@ enum SeekTarget {
     FromStreamStart(u64),
 }
 
+// how far ahead of a seek target decoding starts for the output to match an uninterrupted decode
+pub(crate) fn decoder_preroll_ns(caps: &Caps) -> u64 {
+    let Caps::Audio { format, .. } = caps else {
+        return 0;
+    };
+    match format {
+        // libopus halves the difference with each 20 ms, RFC 7845 asks for at least 80 ms
+        AudioFormat::Opus => 500_000_000,
+        // each packet overlaps the one before it, libvorbis writes packets of up to 2048 samples
+        AudioFormat::Vorbis => 200_000_000,
+        _ => 0,
+    }
+}
+
+pub(crate) trait SeekUnit {
+    // 0 when the container has none
+    fn duration_ns(&self) -> u64;
+}
+
+impl SeekUnit for Frame {
+    fn duration_ns(&self) -> u64 {
+        self.timing.duration_ns
+    }
+}
+
 #[derive(Debug)]
 struct PortDiscard<U> {
     // empty until the port's first keyframe after the flush, since nothing before it decodes
@@ -258,7 +283,15 @@ struct PortDiscard<U> {
     shortest_step_ns: Option<u64>,
 }
 
-impl<U> PortDiscard<U> {
+impl<U: SeekUnit> PortDiscard<U> {
+    // a unit whose container has no duration lasts as long as the shortest one before it
+    fn lasts_ns(&self, unit: &U) -> u64 {
+        Some(unit.duration_ns())
+            .filter(|&duration_ns| duration_ns > 0)
+            .or(self.shortest_step_ns)
+            .unwrap_or(0)
+    }
+
     fn note_pts(&mut self, pts_ns: u64) {
         if let Some(latest_ns) = self.latest_pts_ns {
             let step_ns = Some(latest_ns.abs_diff(pts_ns)).filter(|step_ns| *step_ns > 0);
@@ -286,6 +319,7 @@ pub(crate) struct DemuxSeek<U> {
     // by output port, each port re-syncs on its own keyframes
     ports: Vec<PortDiscard<U>>,
     port_count: usize,
+    prerolls_ns: Vec<u64>,
     // set once the first port reaches the seek target, the other ports discard up to it until they reach it too
     reached_target_ns: Option<u64>,
     stream_start_ns: Option<u64>,
@@ -298,7 +332,7 @@ pub(crate) struct DemuxSeek<U> {
     seek_rate: f64,
     // whether the last seek taken was a SEGMENT seek, which ends in segment-done instead of Eos
     segment_mode: bool,
-    // the last segment out, the runner's opening one until this sends its own, and the latest pts out under it
+    // the last segment out, the runner's opening one until this sends its own, and the latest end of a unit out under it
     sent_segment: Segment,
     position_ns: Option<u64>,
     duration_ns: Option<u64>,
@@ -315,6 +349,7 @@ impl<U> Default for DemuxSeek<U> {
             keep_state: false,
             ports: Vec::new(),
             port_count: 1,
+            prerolls_ns: Vec::new(),
             reached_target_ns: None,
             stream_start_ns: None,
             started_tracks: Vec::new(),
@@ -331,7 +366,7 @@ impl<U> Default for DemuxSeek<U> {
     }
 }
 
-impl<U> DemuxSeek<U> {
+impl<U: SeekUnit> DemuxSeek<U> {
     pub(crate) fn for_ports(port_count: usize) -> Self {
         Self {
             port_count,
@@ -346,6 +381,19 @@ impl<U> DemuxSeek<U> {
         self.upstream = Some(upstream);
         // a seek queued before the run reaches the source before its first chunk
         self.poll_request();
+    }
+
+    pub(crate) fn set_preroll_ns(&mut self, port: usize, preroll_ns: u64) {
+        if self.prerolls_ns.len() <= port {
+            self.prerolls_ns.resize(port + 1, 0);
+        }
+        self.prerolls_ns[port] = preroll_ns;
+    }
+
+    // where a landing has to be for every port to have its preroll
+    pub(crate) fn decode_start_ns(&self, target_pts_ns: u64) -> u64 {
+        let longest_ns = self.prerolls_ns.iter().copied().max().unwrap_or(0);
+        target_pts_ns.saturating_sub(longest_ns)
     }
 
     pub(crate) fn set_duration(&mut self, duration_ns: Option<u64>) {
@@ -369,7 +417,7 @@ impl<U> DemuxSeek<U> {
         self.poll_request_indexed(|_| None)
     }
 
-    /// Like [`poll_request`](Self::poll_request), but `resolve(target_pts_ns)` may
+    /// Like [`poll_request`](Self::poll_request), but `resolve(decode_start_ns)` may
     /// return an upstream byte offset from an index (e.g. Matroska `Cues`) to seek
     /// directly to the target region. `Some(offset)` seeks there and marks the
     /// seek state-preserving ([`keeps_state`](Self::keeps_state)) since the landing
@@ -391,7 +439,7 @@ impl<U> DemuxSeek<U> {
             return true;
         };
         let target_pts_ns = seek.start.saturating_add(stream_start_ns);
-        match resolve(target_pts_ns) {
+        match resolve(self.decode_start_ns(target_pts_ns)) {
             Some(offset) => self.begin_seek_at(target_pts_ns, offset, true),
             None => self.begin_seek_at(target_pts_ns, 0, false),
         }
@@ -431,6 +479,8 @@ impl<U> DemuxSeek<U> {
             seek.rate
         };
         self.segment_mode = seek.flags.contains(SeekFlags::SEGMENT);
+        // the seek ends the wait at a segment end, also for a caller that repositions first
+        self.phase = Phase::Idle;
         Some(seek)
     }
 
@@ -530,6 +580,19 @@ impl<U> DemuxSeek<U> {
         self.upstream.as_ref().and_then(|c| c.stream_len())
     }
 
+    // `None` outside a seek, and before the stream's first unit fixes the target
+    pub(crate) fn target_pts_ns(&self) -> Option<u64> {
+        match self.phase {
+            Phase::AwaitingFlush {
+                target: SeekTarget::Pts(target_ns),
+            }
+            | Phase::Discarding {
+                target: SeekTarget::Pts(target_ns),
+            } => Some(target_ns),
+            _ => None,
+        }
+    }
+
     /// Whether the in-flight seek landed mid-stream via an index hit (so the
     /// caller keeps its parser's stream state) rather than re-scanning from `0`.
     pub(crate) fn keeps_state(&self) -> bool {
@@ -587,9 +650,12 @@ impl<U> DemuxSeek<U> {
         }
         // a SEGMENT seek whose stop lies past the last unit ends here, gst posts segment-done at the end of the stream
         let segment_end_ns = self.sent_segment.stop.or(self.position_ns);
-        if let (Phase::Idle, true, Some(segment_end_ns)) =
-            (self.phase, self.segment_mode, segment_end_ns)
-        {
+        if let (Phase::Idle, true, false, Some(segment_end_ns)) = (
+            self.phase,
+            self.segment_mode,
+            awaiting_flush,
+            segment_end_ns,
+        ) {
             if self.takes_seeks_after_end() {
                 self.end_segment(segment_end_ns);
             }
@@ -748,10 +814,12 @@ impl<U> DemuxSeek<U> {
         let Some(target_ns) = seek_target_ns.or_else(|| self.port_target_ns(port)) else {
             return self.pass(port, pts_ns, dts_ns, unit);
         };
+        let preroll_ns = self.prerolls_ns.get(port).copied().unwrap_or(0);
+        let decode_start_ns = target_ns.saturating_sub(preroll_ns);
         let discard = self.port_discard(port);
         discard.note_pts(pts_ns);
         let kept = &mut discard.kept;
-        if keyframe && pts_ns <= target_ns {
+        if keyframe && pts_ns <= decode_start_ns {
             kept.clear();
         } else if kept.is_empty() && !keyframe {
             return Admitted::empty();
@@ -775,26 +843,22 @@ impl<U> DemuxSeek<U> {
             return Admitted::empty();
         };
         match self.port_discard(port).kept.pop() {
-            Some(last) => self.reach_target(port, target_ns, target_ns, last),
+            Some(last) => {
+                let admitted = self.reach_target(port, target_ns, target_ns, last);
+                self.position_ns = Some(end_ns);
+                admitted
+            }
             None => Admitted::empty(),
         }
     }
 
     // At the end of the stream, for each port: what it kept plays when the target is ahead of its last unit's end.
-    // `duration_of` is 0 for a unit whose container has none, which then lasts as long as the shortest one before it.
-    pub(crate) fn admit_end(
-        &mut self,
-        port: usize,
-        duration_of: impl Fn(&U) -> u64,
-    ) -> Admitted<U> {
+    pub(crate) fn admit_end(&mut self, port: usize) -> Admitted<U> {
         let discard = self.port_discard(port);
         let (Some(last), Some(latest_pts_ns)) = (discard.kept.last(), discard.latest_pts_ns) else {
             return Admitted::empty();
         };
-        let duration_ns = Some(duration_of(last))
-            .filter(|&duration_ns| duration_ns > 0)
-            .or(discard.shortest_step_ns);
-        let end_ns = latest_pts_ns.saturating_add(duration_ns.unwrap_or(0));
+        let end_ns = latest_pts_ns.saturating_add(discard.lasts_ns(last));
         if matches!(self.phase, Phase::Discarding { .. }) {
             return self.admit_last_unit(port, end_ns);
         }
@@ -841,6 +905,17 @@ impl<U> DemuxSeek<U> {
         Admitted::empty()
     }
 
+    // for a buffer of samples cut anywhere, which holds the target when it ends after it
+    pub(crate) fn admit_samples(&mut self, pts_ns: u64, end_ns: u64, unit: U) -> Admitted<U> {
+        let Some(target_ns) = self.discard_target_ns(pts_ns) else {
+            return self.pass(0, pts_ns, pts_ns, unit);
+        };
+        if end_ns <= target_ns {
+            return Admitted::empty();
+        }
+        self.reach_target(0, target_ns, pts_ns, unit)
+    }
+
     fn discard_target_ns(&mut self, pts_ns: u64) -> Option<u64> {
         let stream_start_ns = *self.stream_start_ns.get_or_insert(pts_ns);
         match self.phase {
@@ -877,10 +952,10 @@ impl<U> DemuxSeek<U> {
             }
             return Admitted::empty();
         }
-        self.position_ns = Some(
-            self.position_ns
-                .map_or(pts_ns, |position| position.max(pts_ns)),
-        );
+        let discard = self.port_discard(port);
+        discard.note_pts(pts_ns);
+        let end_ns = pts_ns.saturating_add(discard.lasts_ns(&unit));
+        self.position_ns = self.position_ns.max(Some(end_ns));
         Admitted::emit(unit)
     }
 
@@ -968,7 +1043,8 @@ impl<U> DemuxSeek<U> {
             StreamSegment::Fixed
         };
         self.sent_segment = segment;
-        self.position_ns = Some(pts_ns);
+        let lasts_ns = self.port_discard(port).lasts_ns(&unit);
+        self.position_ns = Some(pts_ns.saturating_add(lasts_ns));
         self.reached_target_ns = Some(target_ns);
         let discard = self.port_discard(port);
         discard.reached_target = true;
@@ -998,7 +1074,7 @@ pub(crate) enum TailRead {
 
 impl TailRead {
     // true when the bytes belong to the tail read, so the demuxer does not parse them
-    pub(crate) fn takes_bytes<U>(&mut self, seek: &DemuxSeek<U>, bytes: &[u8]) -> bool {
+    pub(crate) fn takes_bytes<U: SeekUnit>(&mut self, seek: &DemuxSeek<U>, bytes: &[u8]) -> bool {
         match self {
             Self::Unstarted => {
                 let Some(stream_len) = seek.upstream_len().filter(|_| seek.takes_seeks_after_end())
@@ -1018,7 +1094,7 @@ impl TailRead {
         }
     }
 
-    pub(crate) fn seek_from<U>(&mut self, seek: &DemuxSeek<U>, offset: u64) {
+    pub(crate) fn seek_from<U: SeekUnit>(&mut self, seek: &DemuxSeek<U>, offset: u64) {
         seek.seek_upstream(offset);
         *self = Self::Seeking;
     }
@@ -1034,7 +1110,7 @@ impl TailRead {
     }
 
     // the tail, at the Eos that ends its read, once the source is asked to seek back to byte 0
-    pub(crate) fn take_tail<U>(&mut self, seek: &DemuxSeek<U>) -> Option<Vec<u8>> {
+    pub(crate) fn take_tail<U: SeekUnit>(&mut self, seek: &DemuxSeek<U>) -> Option<Vec<u8>> {
         let tail = self.finish_read()?;
         seek.seek_upstream(0);
         *self = Self::Returning;
@@ -1063,6 +1139,12 @@ mod tests {
     use g2g_core::runtime::{block_on, SeekController, SeekOutcome};
 
     const TARGET_NS: u64 = 5_000;
+
+    impl SeekUnit for u64 {
+        fn duration_ns(&self) -> u64 {
+            0
+        }
+    }
 
     fn units(admitted: Admitted<u64>) -> (Option<u64>, Vec<u64>) {
         (

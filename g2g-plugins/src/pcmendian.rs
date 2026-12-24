@@ -34,6 +34,14 @@ pub(crate) struct PcmWire {
     pub big_endian: bool,
 }
 
+impl PcmWire {
+    // bytes of one sample of every channel, `None` without a whole one
+    pub(crate) fn frame_len(&self) -> Option<usize> {
+        let frame_len = self.format.bytes_per_sample()? * usize::from(self.channels);
+        (frame_len > 0).then_some(frame_len)
+    }
+}
+
 /// Swap each `width`-byte sample in place. `width` 1 is a no-op. Bytes past the
 /// last whole sample are left untouched.
 pub(crate) fn swap_endian(data: &mut [u8], width: usize) {

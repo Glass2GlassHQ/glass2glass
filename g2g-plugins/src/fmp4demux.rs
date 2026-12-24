@@ -28,7 +28,7 @@ use g2g_core::runtime::{ElementSeekRoute, SeekController};
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
     ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    Rate, VideoCodec,
+    Rate, Segment, VideoCodec,
 };
 #[cfg(any(feature = "hls", feature = "mp4-cenc"))]
 use g2g_core::{PropError, PropValue, PropertySpec};
@@ -42,6 +42,7 @@ use crate::fmp4::{
 };
 use crate::mp4box::{find_box, next_box_len};
 use crate::mp4tileset::{absent_samples, TileSets};
+use crate::pcmclip::shifted_by;
 
 // what its pad template lists, and negotiation picks from
 const OUTPUT_CODECS: [VideoCodec; 2] = [VideoCodec::H264, VideoCodec::H265];
@@ -101,6 +102,8 @@ pub struct Fmp4Demux {
     stream_pos: u64,
     sequence: u64,
     configured: bool,
+    // goes out with the first sample under it, once the init segment is read
+    source_segment: Option<Segment>,
     /// Seek support: app time seeks drive an upstream byte-seek and a
     /// re-sync. Inert unless `with_seek` wired the controllers.
     seek: DemuxSeek<Sample>,
@@ -128,6 +131,7 @@ impl Fmp4Demux {
             stream_pos: 0,
             sequence: 0,
             configured: false,
+            source_segment: None,
             seek: DemuxSeek::default(),
         }
     }
@@ -391,6 +395,11 @@ impl Fmp4Demux {
         if let Some(seg) = admitted.segment {
             out.push(PipelinePacket::Segment(seg)).await?;
         }
+        if let Some(segment) = self.source_segment.take() {
+            // the samples go out with their media times
+            let on_media_time = shifted_by(segment, -header.edit_shift_ns(&self.fragment_starts));
+            out.push(PipelinePacket::Segment(on_media_time)).await?;
+        }
         for s in admitted {
             let opening = self.seek.opening_segment(s.pts_ns);
             if let Some(seg) = self.seek.lowered_segment(s.pts_ns).or(opening) {
@@ -546,11 +555,16 @@ impl AsyncElement for Fmp4Demux {
                         return Ok(());
                     }
                     self.finish_tile_set(out).await?;
-                    let last = self.seek.admit_end(0, |sample| sample.duration_ns);
+                    let last = self.seek.admit_end(0);
                     self.send_admitted(last, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
                 PipelinePacket::CapsChanged(_) => {}
+                // hlssrc and dashsrc place a segment on the presentation timeline, any other source leaves the runner's opening one
+                PipelinePacket::Segment(segment) if segment != Segment::new() => {
+                    self.seek.keep_segment();
+                    self.source_segment = Some(segment);
+                }
                 other => {
                     out.push(other).await?;
                 }

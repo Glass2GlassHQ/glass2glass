@@ -47,7 +47,7 @@ use g2g_core::{
 };
 
 use crate::cenc::FileWindow;
-use crate::demuxseek::{with_stream_time, Admitted, DemuxSeek};
+use crate::demuxseek::{decoder_preroll_ns, with_stream_time, Admitted, DemuxSeek, SeekUnit};
 use crate::demuxstreams::{confirm_selection, map_ports, take_selection};
 #[cfg(feature = "mp4-cenc")]
 use crate::fmp4::SampleDecrypt;
@@ -529,6 +529,12 @@ enum ByteInput {
     Ended,
 }
 
+impl SeekUnit for Sample {
+    fn duration_ns(&self) -> u64 {
+        self.duration_ns
+    }
+}
+
 fn track_by_id(tracks: &[TrackHeader], track_id: u32) -> &TrackHeader {
     tracks
         .iter()
@@ -905,6 +911,7 @@ impl Mp4DemuxN {
             let track_id = track.track_id;
             if self.port_track_ids[port] != Some(track_id) {
                 let caps = nego_caps(&track.kind).0;
+                self.seek.set_preroll_ns(port, decoder_preroll_ns(&caps));
                 self.ports[port] = PortTrack::Track(Mp4Port { track_id, caps });
                 self.port_track_ids[port] = Some(track_id);
                 self.announced[port] = false; // re-emit caps for the new track
@@ -1067,6 +1074,11 @@ impl Mp4DemuxN {
             self.post_stream_collection(tracks);
         }
         self.apply_stream_selection(tracks);
+        for (port, track_id) in self.port_track_ids.iter().enumerate() {
+            let track = tracks.iter().find(|t| Some(t.track_id) == *track_id);
+            let preroll_ns = track.map_or(0, |t| decoder_preroll_ns(&nego_caps(&t.kind).0));
+            self.seek.set_preroll_ns(port, preroll_ns);
+        }
         self.announce_tags(tracks);
         Ok(())
     }
@@ -1409,6 +1421,15 @@ impl Mp4DemuxN {
         }
     }
 
+    // hlssrc and dashsrc place a segment on the presentation timeline the tracks share, any other source leaves the runner's opening one
+    fn source_segment(&self) -> Option<Segment> {
+        Some(self.upstream_segment).filter(|segment| {
+            self.seek_segment.is_none()
+                && self.fragmented != Some(false)
+                && *segment != Segment::new()
+        })
+    }
+
     async fn emit_fragment(
         &mut self,
         forwarded: &[TrackHeader],
@@ -1420,6 +1441,13 @@ impl Mp4DemuxN {
         let samples = edit_track_samples(forwarded, samples);
         self.learn_presentation_start(forwarded, presented_pts(&samples));
         for port in 0..self.announced.len() {
+            // the init segment after a discontinuity can carry another edit list
+            let track = forwarded
+                .iter()
+                .find(|track| Some(track.track_id) == self.port_track_ids[port]);
+            if let Some(track) = track.filter(|_| self.announced[port]) {
+                self.port_edit[port] = track.presentation_segment();
+            }
             let sent = self.segment_sent[port];
             // the first fragment of a track no port forwards can only move the stream time
             let next = Segment {
@@ -1476,11 +1504,16 @@ impl Mp4DemuxN {
     /// presentation, so the priming before it and the frames an edit cuts are
     /// clipped, starting no earlier than the stream start its positions count from.
     fn port_segment(&self, port: usize) -> Segment {
-        let requested = match self.seek_segment {
-            Some(seek_segment) => shifted_by(seek_segment, self.port_edit[port].start),
+        let edit = &self.port_edit[port];
+        let source_segment = self.source_segment();
+        let requested = match self.seek_segment.or(source_segment) {
+            Some(shared) => shifted_by(shared, i128::from(edit.start)),
             None => self.upstream_segment,
         };
-        let presented = within_presentation(requested, &self.port_edit[port]);
+        let presented = within_presentation(requested, edit);
+        if source_segment.is_some() {
+            return presented;
+        }
         let Some(presentation_start_ns) = self.presentation_start_ns else {
             return presented;
         };
@@ -1789,7 +1822,7 @@ impl Mp4DemuxN {
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
         for port in 0..self.ports.len() {
-            let last = self.seek.admit_end(port, |sample| sample.duration_ns);
+            let last = self.seek.admit_end(port);
             self.send_admitted(tracks, framerates_q16, port, last, out)
                 .await?;
         }

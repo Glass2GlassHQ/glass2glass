@@ -300,7 +300,8 @@ Uncompressed audio files sit next to WAVE. `ByteStreamEncoding::Aiff` is EA IFF
 chunk, and `ByteStreamEncoding::Au` is the Sun / NeXT `.snd` header. Both carry
 multi-byte PCM big-endian. `aiffparse` and `auparse` swap to the little-endian
 `AudioFormat` the rest of the graph uses, and `aiffmux` and `avmux_au` swap
-back. The parsers time each buffer by the samples ahead of it in the file. `aiffmux`,
+back. Both parsers are a `PcmParse` over their header reader. It times each buffer by the
+samples ahead of it in the file, and a seek lands on the sample frame of its target. `aiffmux`,
 `avmux_au` and `wavenc` refuse a new format, channel count or rate once they have samples,
 since the file has one header, and `avimux` with one input does the same. `typefind` and `filesrc` type them by magic or extension: `aiff`, `aif`,
 `aifc`, `au`, `snd`.
@@ -1732,7 +1733,8 @@ and the fragments after it, in decode order. An H.264 or H.265 track whose `stss
 lists no sample takes its keyframes from the NAL types of each sample, as
 libavformat does.
 
-`AviDemuxN` (`avidemux` with named pads) reads the `hdrl` and the header of the
+`AviDemuxN` (`avidemux`, whose single-output form is `OnePortElement<AviDemuxN>` with the
+stream picked by `stream` once the head is read) reads the `hdrl` and the header of the
 first `movi` list as they arrive. In a run that parks the source at the end of
 the stream, it seeks the source to the end of `movi` to read the `idx1` there,
 and back to the first chunk, then sends each chunk as its bytes arrive

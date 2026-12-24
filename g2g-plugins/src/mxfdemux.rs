@@ -26,7 +26,7 @@ use g2g_core::{
 
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::capsmismatch::caps_mismatch;
-use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, SeekUnit, TailRead};
 use crate::mkvdemux::{prores_stream_from_str, prores_stream_str};
 use crate::mxf::{
     d10_pcm, header_partition_metadata, index_segment, key_kind, partition_pack, random_index_pack,
@@ -575,6 +575,12 @@ fn landing(
         edit_unit: sample,
         split: Some(in_clip(offset)?),
     })
+}
+
+impl SeekUnit for Unit {
+    fn duration_ns(&self) -> u64 {
+        self.timing.duration_ns
+    }
 }
 
 #[derive(Debug)]
@@ -1543,7 +1549,7 @@ impl MultiOutputElement for MxfDemuxN {
                         }
                     }
                     for port in 0..self.port_caps.len() {
-                        let last = self.seek.admit_end(port, |unit| unit.timing.duration_ns);
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(last, out).await?;
                     }
                     self.seek

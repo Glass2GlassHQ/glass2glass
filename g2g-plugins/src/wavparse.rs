@@ -401,9 +401,11 @@ impl WavParse {
                 return Ok(());
             }
             let format = self.format.ok_or(G2gError::CapsMismatch)?;
-            // Coded payloads have no fixed frame width, a tagged codec decodes whole blocks.
+            // Coded payloads have no fixed frame width, ADPCM and a tagged codec decode whole blocks.
             let frame_len = match format.format {
-                AudioFormat::Tagged(_) => usize::from(format.block_align.max(1)),
+                AudioFormat::ImaAdpcm | AudioFormat::Tagged(_) => {
+                    usize::from(format.block_align.max(1))
+                }
                 _ => sample_frame_len(format.format, format.channels).unwrap_or(1),
             };
             if let Some(remaining) = self
@@ -432,12 +434,8 @@ impl WavParse {
             self.data_offset = start.saturating_add(whole_frames as u64);
             let timing = data_timing(start, self.data_offset, format.byte_rate);
             let frame = self.next_frame(samples, timing);
-            // a buffer of samples holds the seek target when it ends after it
-            let admitted_at_ns = match self.seek.is_seeking() {
-                true => timing.pts_ns.saturating_add(timing.duration_ns),
-                false => timing.pts_ns,
-            };
-            push_admitted(self.seek.admit_with_preroll(admitted_at_ns, 0, frame), out).await?;
+            let end_ns = timing.pts_ns.saturating_add(timing.duration_ns);
+            push_admitted(self.seek.admit_samples(timing.pts_ns, end_ns, frame), out).await?;
         }
     }
 

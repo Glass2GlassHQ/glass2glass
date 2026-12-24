@@ -29,11 +29,11 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::{
-    AsyncElement, AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps, CapsConstraint,
-    CapsSet, ConfigureOutcome, Dim, ElementMetadata, FrameMetaSet, G2gError, MultiOutputElement,
-    MultiOutputSink, OutputSink, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
-    PropertySpec, RawVideoFormat, Stream, StreamCollection, StreamType, TagScope, VideoCodec,
-    ANY_CHANNELS, ANY_SAMPLE_RATE,
+    AudioFormat, BusHandle, BusMessage, ByteStreamEncoding, Caps, CapsConstraint, CapsSet,
+    ConfigureOutcome, Dim, ElementMetadata, FrameMetaSet, G2gError, MultiOutputElement,
+    MultiOutputSink, PadTemplate, PadTemplates, PropError, PropKind, PropValue, PropertySpec,
+    RawVideoFormat, Stream, StreamCollection, StreamType, TagScope, VideoCodec, ANY_CHANNELS,
+    ANY_SAMPLE_RATE,
 };
 
 use crate::outputselector::push_to_every_port;
@@ -52,9 +52,10 @@ use crate::avi::{
 use crate::codectag::{
     audio_from_stream_name, audio_stream_name, video_from_stream_name, video_stream_name,
 };
-use crate::demuxseek::{Admitted, DemuxSeek};
+use crate::demuxseek::{Admitted, DemuxSeek, SeekUnit};
 use crate::displayslots::{DisplaySlots, Placed};
 use crate::mpeg4videoparse::has_vol_header;
+use crate::oneport::OnePortElement;
 use crate::typefind::{container_video_caps, PLACEHOLDER_FRAMERATE};
 use crate::uncompressedvideo::{
     copy_raw_video_frame, raw_video_caps, raw_video_formats, raw_video_placeholder_caps,
@@ -578,6 +579,12 @@ impl ChunkEmitter {
     }
 }
 
+impl SeekUnit for Emitted {
+    fn duration_ns(&self) -> u64 {
+        self.timing.duration_ns
+    }
+}
+
 struct WholeFile {
     data: Vec<u8>,
     file: AviFile,
@@ -646,44 +653,43 @@ fn stream_collection(file: &AviFile) -> Option<StreamCollection> {
 /// // gst-launch equivalent: filesrc location=clip.avi ! avidemux ! decodebin
 /// let demux = AviDemux::new();
 /// ```
-#[derive(Debug, Default)]
-pub struct AviDemux {
-    /// The whole file: the `idx1` keyframe flags sit at the end, so nothing is
-    /// emitted before the last byte arrives.
-    buffer: Vec<u8>,
-    select: AviStreamSelect,
-    configured: bool,
-    file_ended: bool,
-    sequence: u64,
-    bus: Option<BusHandle>,
+pub type AviDemux = OnePortElement<AviDemuxN>;
+
+impl Default for AviDemux {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl AviDemux {
     pub fn new() -> Self {
-        Self::default()
+        Self::wrap(AviDemuxN::selecting(AviStreamSelect::default()), "AviDemux")
     }
 
     /// Forward this stream instead of the default first video one.
-    pub fn with_stream(mut self, select: AviStreamSelect) -> Self {
-        self.select = select;
-        self
+    pub fn with_stream(self, select: AviStreamSelect) -> Self {
+        self.map(|mut demux| {
+            demux.select = Some(select);
+            demux
+        })
     }
 
     /// Attach the pipeline bus so the file's streams post as a
     /// `StreamCollection` and its `LIST INFO` metadata as tags.
-    pub fn with_bus(mut self, bus: BusHandle) -> Self {
-        self.bus = Some(bus);
-        self
+    pub fn with_bus(self, bus: BusHandle) -> Self {
+        self.map(|demux| demux.with_bus(bus))
     }
 
     /// Count of frames forwarded.
     pub fn emitted(&self) -> u64 {
-        self.sequence
+        self.element.emitted()
     }
+}
 
-    /// The caps the current selection negotiates on, before any byte is read.
-    fn nego_alternatives(&self) -> Vec<Caps> {
-        match self.select {
+impl AviStreamSelect {
+    /// The caps the selection negotiates on, before any byte is read.
+    fn nego_alternatives(self) -> Vec<Caps> {
+        match self {
             AviStreamSelect::Video => Vec::from([container_video_caps(VideoCodec::H264)]),
             AviStreamSelect::VideoNamed(codec) => Vec::from([container_video_caps(codec)]),
             AviStreamSelect::RawVideo(format) => Vec::from([raw_video_placeholder_caps(format)]),
@@ -694,9 +700,9 @@ impl AviDemux {
     }
 
     /// The stream number the selection picks in a parsed file.
-    fn selected(&self, file: &AviFile) -> Option<usize> {
+    fn selected(self, file: &AviFile) -> Option<usize> {
         let want_video = matches!(
-            self.select,
+            self,
             AviStreamSelect::Video | AviStreamSelect::VideoNamed(_) | AviStreamSelect::RawVideo(_)
         );
         let of_wanted_kind = |kind: &AviStreamKind| match kind {
@@ -708,7 +714,7 @@ impl AviDemux {
         // so a file with two audio streams of different formats picks the one
         // the caller negotiated against. It falls back to the first stream of
         // the kind, which is what a bare `video` / `audio` selection takes.
-        let named = |kind: &AviStreamKind| match (self.select, kind) {
+        let named = |kind: &AviStreamKind| match (self, kind) {
             (AviStreamSelect::VideoNamed(want), AviStreamKind::Video { codec, .. }) => {
                 *codec == want
             }
@@ -725,159 +731,16 @@ impl AviDemux {
             .position(|s| named(&s.kind))
             .or_else(|| file.streams.iter().position(|s| of_wanted_kind(&s.kind)))
     }
-
-    /// Parse the buffered file and emit the selected stream. Runs once, at
-    /// `Eos`: the concrete caps first, then every chunk in file order.
-    async fn drain(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let follows_another_file = core::mem::replace(&mut self.file_ended, true);
-        let Some(WholeFile { data, file }) =
-            take_ended_file(&mut self.buffer, follows_another_file)?
-        else {
-            return Ok(());
-        };
-        let selected = self.selected(&file).ok_or(G2gError::CapsMismatch)?;
-        if let Some(bus) = &self.bus {
-            if let Some(collection) = stream_collection(&file) {
-                bus.try_post(BusMessage::StreamCollection(collection));
-            }
-        }
-        let caps = real_caps(&file.streams[selected].kind).ok_or(G2gError::CapsMismatch)?;
-        out.push(PipelinePacket::CapsChanged(caps)).await?;
-        if let Some(tags) = announced(file.tags.clone(), TagScope::Global, self.bus.as_ref()) {
-            out.push(tags).await?;
-        }
-        for emitted in emittable(&data, &file, &[selected]) {
-            let frame = emitted.into_frame(self.sequence);
-            self.sequence += 1;
-            out.push(PipelinePacket::DataFrame(frame)).await?;
-        }
-        Ok(())
-    }
 }
 
-/// `AviDemux`'s settable properties. `stream` picks the emitted stream, the
+/// `stream` picks the emitted stream, the
 /// single-output analog of `qtdemux`'s `stream`.
-static AVIDEMUX_PROPS: &[PropertySpec] = &[PropertySpec::new(
+static ONE_PORT_PROPS: &[PropertySpec] = &[PropertySpec::new(
     "stream",
     PropKind::Str,
     "stream to emit: video (the default) | mjpeg | h264 | mpeg4part2 | vp6 (the video stream by codec) | raw-i420 | raw-yuy2 | raw-uyvy | raw-v210 (the uncompressed video stream by layout) | audio | pcm-u8 | pcm-s16le | pcm-s24le | pcm-s32le | mulaw | alaw | mp3 | ac3 | dts | aac (the audio stream by format) | video-riff-<fourcc> | audio-riff-0x<tag> (a codec known only by its tag, with ffmpeg-long-tail)",
 )
 .with_default("video")];
-
-impl AsyncElement for AviDemux {
-    fn set_bus(&mut self, bus: BusHandle) {
-        self.bus = Some(bus);
-    }
-
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    fn metadata(&self) -> ElementMetadata {
-        ElementMetadata::new(
-            "AVI demuxer",
-            "Codec/Demuxer",
-            "Demuxes an AVI byte stream to one of its elementary streams",
-            crate::AARON_BOXER,
-        )
-    }
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        upstream_caps.intersect(&input_caps())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        let nego = self.nego_alternatives();
-        CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| match input {
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::Avi,
-            } => CapsSet::from_alternatives(nego.clone()),
-            _ => CapsSet::from_alternatives(Vec::new()),
-        }))
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        if !matches!(
-            absolute_caps,
-            Caps::ByteStream {
-                encoding: ByteStreamEncoding::Avi
-            }
-        ) {
-            return Err(G2gError::CapsMismatch);
-        }
-        self.configured = true;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn properties(&self) -> &'static [PropertySpec] {
-        AVIDEMUX_PROPS
-    }
-
-    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        match name {
-            "stream" => {
-                self.select = select_from_str(value.as_str().ok_or(PropError::Type)?)
-                    .ok_or(PropError::Value)?;
-                Ok(())
-            }
-            _ => Err(PropError::Unknown),
-        }
-    }
-
-    fn get_property(&self, name: &str) -> Option<PropValue> {
-        match name {
-            "stream" => Some(PropValue::Str(match self.select {
-                AviStreamSelect::Video => String::from("video"),
-                AviStreamSelect::Audio => String::from("audio"),
-                // Both come from the tables the names were parsed from.
-                AviStreamSelect::VideoNamed(codec) => video_stream_str(codec)?,
-                AviStreamSelect::RawVideo(format) => String::from(raw_video_stream_str(format)?),
-                AviStreamSelect::AudioNamed(format) => audio_stream_str(format)?,
-            })),
-            _ => None,
-        }
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let slice = frame
-                        .domain
-                        .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.buffer.extend_from_slice(slice);
-                }
-                // The whole file is in hand: parse and emit, then the runner's
-                // transform arm forwards the EOS.
-                PipelinePacket::Eos | PipelinePacket::Gap { .. } => self.drain(out).await?,
-                // A flushing seek re-reads the file from the start.
-                PipelinePacket::Flush => {
-                    self.buffer.clear();
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::CapsChanged(_) => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
-}
 
 impl PadTemplates for AviDemux {
     fn pad_templates() -> Vec<PadTemplate> {
@@ -914,6 +777,8 @@ pub struct AviDemuxN {
     buf_at: u64,
     /// Port `i` forwards `ports[i]`, an AVI stream number.
     ports: Vec<usize>,
+    // picks port 0's stream once the head is read, `None` with ports probed ahead
+    select: Option<AviStreamSelect>,
     /// Port `i`'s startup caps, from the probe that built the fan-out.
     port_caps: Vec<Caps>,
     bus: Option<BusHandle>,
@@ -951,12 +816,27 @@ impl AviDemuxN {
             !ports.is_empty(),
             "AviDemuxN needs at least one output port"
         );
-        let seek = DemuxSeek::for_ports(ports.len());
+        let port_caps = ports.iter().map(|p| p.caps.clone()).collect();
+        Self::with_ports(ports.iter().map(|p| p.stream).collect(), port_caps, None)
+    }
+
+    // one port, whose stream the head of the file shows
+    fn selecting(select: AviStreamSelect) -> Self {
+        Self::with_ports(Vec::new(), Vec::new(), Some(select))
+    }
+
+    fn with_ports(
+        ports: Vec<usize>,
+        port_caps: Vec<Caps>,
+        select: Option<AviStreamSelect>,
+    ) -> Self {
+        let seek = DemuxSeek::for_ports(ports.len().max(1));
         Self {
             buf: Vec::new(),
             buf_at: 0,
-            port_caps: ports.iter().map(|p| p.caps.clone()).collect(),
-            ports: ports.iter().map(|p| p.stream).collect(),
+            ports,
+            select,
+            port_caps,
             bus: None,
             emitted: 0,
             seek,
@@ -979,7 +859,10 @@ impl AviDemuxN {
     }
 
     pub fn port_count(&self) -> usize {
-        self.ports.len()
+        match self.select {
+            Some(_) => 1,
+            None => self.ports.len(),
+        }
     }
 
     /// Count of frames forwarded across all ports.
@@ -1025,6 +908,9 @@ impl AviDemuxN {
             if let Some(collection) = stream_collection(file) {
                 bus.try_post(BusMessage::StreamCollection(collection));
             }
+        }
+        if let Some(select) = self.select {
+            self.ports = Vec::from([select.selected(file).ok_or(G2gError::CapsMismatch)?]);
         }
         self.duration_ns = file.duration_ns();
         self.seek.set_duration(self.duration_ns);
@@ -1308,11 +1194,67 @@ impl MultiOutputElement for AviDemuxN {
     }
 
     fn caps_constraint_as_input(&self) -> CapsConstraint<'_> {
-        CapsConstraint::Produces(CapsSet::one(input_caps()))
+        CapsConstraint::Accepts(CapsSet::one(input_caps()))
     }
 
     fn port_output_caps(&self, port: usize) -> Option<Caps> {
-        self.port_caps.get(port).cloned()
+        let Some(select) = self.select else {
+            return self.port_caps.get(port).cloned();
+        };
+        select
+            .nego_alternatives()
+            .into_iter()
+            .nth(port)
+            .filter(|_| port == 0)
+    }
+
+    fn port_caps_constraint(&self, port: usize) -> Option<CapsConstraint<'_>> {
+        let caps = self.port_output_caps(port)?;
+        Some(CapsConstraint::Produces(match self.select {
+            Some(select) => CapsSet::from_alternatives(select.nego_alternatives()),
+            None => CapsSet::one(caps),
+        }))
+    }
+
+    fn metadata(&self) -> ElementMetadata {
+        ElementMetadata::new(
+            "AVI demuxer",
+            "Codec/Demuxer",
+            "Demuxes an AVI byte stream to its elementary streams",
+            crate::AARON_BOXER,
+        )
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        match self.select {
+            Some(_) => ONE_PORT_PROPS,
+            None => &[],
+        }
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        match (name, &mut self.select) {
+            ("stream", Some(select)) => {
+                *select = select_from_str(value.as_str().ok_or(PropError::Type)?)
+                    .ok_or(PropError::Value)?;
+                Ok(())
+            }
+            _ => Err(PropError::Unknown),
+        }
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        match (name, self.select?) {
+            ("stream", select) => Some(PropValue::Str(match select {
+                AviStreamSelect::Video => String::from("video"),
+                AviStreamSelect::Audio => String::from("audio"),
+                // Both come from the tables the names were parsed from.
+                AviStreamSelect::VideoNamed(codec) => video_stream_str(codec)?,
+                AviStreamSelect::RawVideo(format) => String::from(raw_video_stream_str(format)?),
+                AviStreamSelect::AudioNamed(format) => audio_stream_str(format)?,
+            })),
+            _ => None,
+        }
     }
 
     fn seek_route(&self) -> Option<ElementSeekRoute> {
@@ -1370,14 +1312,12 @@ impl MultiOutputElement for AviDemuxN {
                             return Ok(());
                         }
                     }
-                    for port in 0..self.ports.len() {
-                        let last = self
-                            .seek
-                            .admit_end(port, |emitted| emitted.timing.duration_ns);
+                    for port in 0..self.port_count() {
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
                     }
                     self.seek
-                        .end_ports_and_wait_for_seek(self.ports.len(), out)
+                        .end_ports_and_wait_for_seek(self.port_count(), out)
                         .await?;
                     self.poll_seek();
                 }
@@ -1399,13 +1339,13 @@ impl MultiOutputElement for AviDemuxN {
                     let forward = self.seek.on_flush();
                     self.restart_read(indexed_landing);
                     if forward {
-                        for port in 0..self.ports.len() {
+                        for port in 0..self.port_count() {
                             out.push_to(port, PipelinePacket::Flush).await?;
                         }
                     }
                 }
                 PipelinePacket::Segment(segment) => {
-                    for port in 0..self.ports.len() {
+                    for port in 0..self.port_count() {
                         out.push_to(port, PipelinePacket::Segment(segment)).await?;
                     }
                 }
@@ -1427,7 +1367,7 @@ mod tests {
     use alloc::vec;
     use core::task::{Context, Poll};
     use g2g_core::runtime::block_on;
-    use g2g_core::PushOutcome;
+    use g2g_core::{AsyncElement, OutputSink, PushOutcome};
 
     /// An AVI holding one MJPEG stream and one 16-bit PCM stream, four chunks
     /// each, written by the muxer's own writer.
@@ -1890,7 +1830,7 @@ mod tests {
     #[test]
     fn the_stream_property_round_trips_every_name() {
         let mut demux = AviDemux::new();
-        for spec in AVIDEMUX_PROPS {
+        for spec in ONE_PORT_PROPS {
             assert_eq!(spec.name, "stream");
         }
         for name in [
