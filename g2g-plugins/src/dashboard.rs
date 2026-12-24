@@ -46,7 +46,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -56,20 +56,58 @@ use g2g_core::{BusMessage, Caps, PipelinePacket};
 use crate::acceptclient::{accept_client, REQUEST_DEADLINE};
 use crate::preview::packet_preview;
 
-/// Per-connection edge subscriptions: edge index -> (the edge's probe slot with
-/// our interceptor installed, the shared latest preview it writes).
-type EdgeSubs = HashMap<u64, (ProbeSlot, Arc<Mutex<Option<Value>>>)>;
+/// The previews one viewer subscribed to, by edge index.
+type ViewedEdges = HashMap<u64, watch::Receiver<Option<Value>>>;
+
+struct TappedEdge {
+    slot: ProbeSlot,
+    previews: watch::Sender<Option<Value>>,
+}
+
+// an edge has one probe slot, so its viewers share one tap
+#[derive(Clone, Default)]
+struct EdgeTaps(Arc<Mutex<HashMap<u64, TappedEdge>>>);
+
+impl EdgeTaps {
+    fn view(&self, edge: u64, observer: &Observer) -> Option<watch::Receiver<Option<Value>>> {
+        let mut taps = self.0.lock().unwrap();
+        if let Some(tapped) = taps.get(&edge) {
+            return Some(tapped.previews.subscribe());
+        }
+        let slot = observer.edge_probe(edge as usize)?;
+        let caps = observer.edge_caps(edge as usize)?;
+        let (previews, viewed) = watch::channel(None);
+        slot.install(Arc::new(PreviewTap {
+            caps,
+            previews: previews.clone(),
+            last_ns: AtomicU64::new(0),
+            interval_ns: PREVIEW_INTERVAL.as_nanos() as u64,
+        }));
+        taps.insert(edge, TappedEdge { slot, previews });
+        Some(viewed)
+    }
+
+    fn remove_unviewed(&self) {
+        self.0.lock().unwrap().retain(|_, tapped| {
+            let viewed = tapped.previews.receiver_count() > 0;
+            if !viewed {
+                tapped.slot.remove();
+            }
+            viewed
+        });
+    }
+}
 
 /// Minimum spacing between preview samples on a tapped edge, so the hot path
 /// pays a preview conversion at most a few times a second.
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 
-/// A [`LinkInterceptor`] that samples an edge's packets into a shared latest
-/// preview, rate-limited. Installed on a subscribe, removed on unsubscribe;
-/// always passes the packet through (never drops).
+/// A [`LinkInterceptor`] that samples an edge's packets into a preview for every
+/// viewer of that edge, rate-limited. Installed for the first viewer, removed
+/// with the last; always passes the packet through (never drops).
 struct PreviewTap {
     caps: Caps,
-    latest: Arc<Mutex<Option<Value>>>,
+    previews: watch::Sender<Option<Value>>,
     last_ns: AtomicU64,
     interval_ns: u64,
 }
@@ -85,9 +123,7 @@ impl LinkInterceptor for PreviewTap {
                 .is_ok()
         {
             if let Some(v) = packet_preview(packet, &self.caps) {
-                if let Ok(mut slot) = self.latest.lock() {
-                    *slot = Some(v);
-                }
+                self.previews.send_replace(Some(v));
             }
         }
         ProbeAction::Pass
@@ -242,6 +278,7 @@ async fn serve_on(
     events: broadcast::Sender<String>,
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
+    let taps = EdgeTaps::default();
     let mut connections = JoinSet::new();
     let mut shutdown = pin!(shutdown);
     loop {
@@ -249,9 +286,10 @@ async fn serve_on(
             stream = accept_client(&listener) => {
                 while connections.try_join_next().is_some() {}
                 let observer = observer.clone();
+                let taps = taps.clone();
                 let ev_rx = events.subscribe();
                 connections.spawn(async move {
-                    let _ = handle_conn(stream, observer, ev_rx).await;
+                    let _ = handle_conn(stream, observer, taps, ev_rx).await;
                 });
             }
             () = &mut shutdown => break,
@@ -265,6 +303,7 @@ async fn serve_on(
 async fn handle_conn(
     mut stream: TcpStream,
     observer: Observer,
+    taps: EdgeTaps,
     ev_rx: broadcast::Receiver<String>,
 ) -> std::io::Result<()> {
     // Peek the request head (non-destructive) to branch HTTP vs WebSocket without
@@ -278,7 +317,7 @@ async fn handle_conn(
         let Ok(Ok(ws)) = tokio::time::timeout(REQUEST_DEADLINE, handshake).await else {
             return Ok(());
         };
-        stream_telemetry(ws, observer, ev_rx).await;
+        stream_telemetry(ws, observer, taps, ev_rx).await;
     } else {
         // Static page. Drain the peeked request bytes, then write and close.
         let mut scratch = vec![0u8; n];
@@ -298,13 +337,12 @@ async fn handle_conn(
 async fn stream_telemetry(
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     observer: Observer,
+    taps: EdgeTaps,
     mut ev_rx: broadcast::Receiver<String>,
 ) {
     let (mut tx, mut rx) = ws.split();
     let mut ticker = tokio::time::interval(TICK);
-    // Per-connection edge subscriptions: edge index -> (slot with our interceptor
-    // installed, shared latest preview).
-    let mut subs: EdgeSubs = HashMap::new();
+    let mut viewed = ViewedEdges::new();
     loop {
         tokio::select! {
             _ = ticker.tick() => {
@@ -314,9 +352,12 @@ async fn stream_telemetry(
                 }
                 // Flush any fresh edge previews sampled since the last tick.
                 let mut failed = false;
-                for (edge, (_slot, latest)) in subs.iter() {
-                    let taken = latest.lock().ok().and_then(|mut l| l.take());
-                    if let Some(preview) = taken {
+                for (edge, previews) in viewed.iter_mut() {
+                    if !previews.has_changed().unwrap_or(false) {
+                        continue;
+                    }
+                    let latest = previews.borrow_and_update().clone();
+                    if let Some(preview) = latest {
                         let msg = json!({ "type": "preview", "edge": edge, "preview": preview });
                         if tx.send(Message::Text(msg.to_string())).await.is_err() {
                             failed = true;
@@ -350,7 +391,7 @@ async fn stream_telemetry(
             // Inbound frames: subscribe / unsubscribe control, plus close.
             inbound = rx.next() => {
                 match inbound {
-                    Some(Ok(Message::Text(t))) => handle_client_msg(&t, &observer, &mut subs),
+                    Some(Ok(Message::Text(t))) => handle_client_msg(&t, &observer, &taps, &mut viewed),
                     Some(Ok(Message::Close(_))) | None => break,
                     _ => {}
                 }
@@ -358,14 +399,13 @@ async fn stream_telemetry(
         }
     }
     // Remove our interceptors so a disconnect leaves no taps sampling the graph.
-    for (_edge, (slot, _)) in subs {
-        slot.remove();
-    }
+    drop(viewed);
+    taps.remove_unviewed();
 }
 
 /// Handle a `{type:"subscribe"|"unsubscribe","edge":N}` control message from the
 /// dashboard, installing or removing an edge preview tap.
-fn handle_client_msg(text: &str, observer: &Observer, subs: &mut EdgeSubs) {
+fn handle_client_msg(text: &str, observer: &Observer, taps: &EdgeTaps, viewed: &mut ViewedEdges) {
     let Ok(msg) = serde_json::from_str::<Value>(text) else {
         return;
     };
@@ -375,29 +415,16 @@ fn handle_client_msg(text: &str, observer: &Observer, subs: &mut EdgeSubs) {
     };
     match msg.get("type").and_then(|t| t.as_str()) {
         Some("subscribe") => {
-            if subs.contains_key(&edge) {
+            if viewed.contains_key(&edge) {
                 return;
             }
-            let (Some(slot), Some(caps)) = (
-                observer.edge_probe(edge as usize),
-                observer.edge_caps(edge as usize),
-            ) else {
-                return;
-            };
-            let latest = Arc::new(Mutex::new(None));
-            let tap = PreviewTap {
-                caps,
-                latest: latest.clone(),
-                last_ns: AtomicU64::new(0),
-                interval_ns: PREVIEW_INTERVAL.as_nanos() as u64,
-            };
-            slot.install(Arc::new(tap));
-            subs.insert(edge, (slot, latest));
+            if let Some(previews) = taps.view(edge, observer) {
+                viewed.insert(edge, previews);
+            }
         }
         Some("unsubscribe") => {
-            if let Some((slot, _)) = subs.remove(&edge) {
-                slot.remove();
-            }
+            viewed.remove(&edge);
+            taps.remove_unviewed();
         }
         _ => {}
     }
@@ -756,6 +783,82 @@ mod tests {
                 assert_eq!(preview["preview"]["kind"], "video");
                 assert!(preview["preview"]["rgba"].as_array().unwrap().len() >= 4);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_viewer_leaves_the_first_ones_previews_running() {
+        use crate::registry::default_registry;
+        use futures_util::StreamExt;
+        use g2g_core::clock::MonotonicClock;
+        use g2g_core::runtime::{parse_launch, run_graph_observed};
+
+        type Viewer =
+            tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
+
+        async fn watch_edge(address: std::net::SocketAddr) -> Viewer {
+            let (mut viewer, _) = tokio_tungstenite::connect_async(format!("ws://{address}/"))
+                .await
+                .unwrap();
+            loop {
+                let message = viewer.next().await.unwrap().unwrap();
+                let telemetry: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                if telemetry["edges"].as_array().is_some_and(|e| !e.is_empty()) {
+                    break;
+                }
+            }
+            viewer
+                .send(Message::Text(r#"{"type":"subscribe","edge":0}"#.into()))
+                .await
+                .unwrap();
+            viewer
+        }
+
+        // telemetry arrives four times a second, a preview twice
+        async fn gets_a_preview(viewer: &mut Viewer) -> bool {
+            const TELEMETRY_WITHOUT_PREVIEW: usize = 12;
+            for _ in 0..TELEMETRY_WITHOUT_PREVIEW {
+                let message = viewer.next().await.unwrap().unwrap();
+                let message: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                if message["type"] == "preview" {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let graph = parse_launch(
+            &default_registry(),
+            "videotestsrc ! videoscale width=32 height=24 ! fakesink",
+        )
+        .expect("parses");
+        let observer = Observer::new();
+        let (events, _) = broadcast::channel::<String>(16);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(serve_on(
+            listener,
+            observer.clone(),
+            events,
+            core::future::pending(),
+        ));
+        let viewers = async {
+            let mut first = watch_edge(address).await;
+            assert!(gets_a_preview(&mut first).await);
+            let mut second = watch_edge(address).await;
+            assert!(gets_a_preview(&mut second).await);
+            // two in a row, the first can predate the second viewer
+            assert!(gets_a_preview(&mut first).await);
+            assert!(gets_a_preview(&mut first).await);
+            second.close(None).await.unwrap();
+            while let Some(Ok(_)) = second.next().await {}
+            assert!(gets_a_preview(&mut first).await);
+            assert!(gets_a_preview(&mut first).await);
+        };
+        let clock = MonotonicClock::default();
+        tokio::select! {
+            _ = run_graph_observed(graph, &clock, 2, &observer, None) => panic!("the run ended"),
+            () = viewers => {}
         }
     }
 
