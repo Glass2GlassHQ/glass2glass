@@ -69,7 +69,12 @@ fn udp_transport(rtp: &UdpSocket) -> String {
 async fn play(server: SocketAddr) {
     let rtp = UdpSocket::bind((server.ip(), 0)).await.unwrap();
     let mut control = TcpStream::connect(server).await.unwrap();
-    ask(&mut control, "DESCRIBE", "", "").await;
+    let description = ask(&mut control, "DESCRIBE", "", "").await;
+    let connection = match server {
+        SocketAddr::V4(_) => "c=IN IP4 0.0.0.0",
+        SocketAddr::V6(_) => "c=IN IP6 ::",
+    };
+    assert!(description.contains(connection), "{description}");
     ask(&mut control, "SETUP", &udp_transport(&rtp), "").await;
     ask(&mut control, "PLAY", "", "").await;
     let mut packet = [0u8; 2048];

@@ -478,7 +478,7 @@ impl RtspServerSink {
         self.ssrc.wrapping_add(track_index as u32)
     }
 
-    fn sdp(&self) -> Result<alloc::string::String, G2gError> {
+    fn sdp(&self, player: IpAddr) -> Result<alloc::string::String, G2gError> {
         let mut sections = Vec::with_capacity(self.tracks.len());
         for (index, track) in self.tracks.iter().enumerate() {
             sections.push(match track.media.ok_or(G2gError::NotConfigured)? {
@@ -491,7 +491,16 @@ impl RtspServerSink {
                 TrackMedia::OnvifMetadata => onvif_metadata_media_section(self.payload_type, index),
             });
         }
-        Ok(session_description(&SessionHeader::UNSPECIFIED, &sections))
+        let header = match player.to_canonical() {
+            IpAddr::V4(_) => SessionHeader::UNSPECIFIED,
+            // gst rtspsrc opens its UDP sockets in the address family of the SDP
+            IpAddr::V6(_) => SessionHeader {
+                origin_address: Ipv6Addr::UNSPECIFIED.into(),
+                connection_address: Ipv6Addr::UNSPECIFIED.into(),
+                ..SessionHeader::UNSPECIFIED
+            },
+        };
+        Ok(session_description(&header, &sections))
     }
 
     /// Cache the parameter sets an access unit carries, so the SDP offered to the
@@ -558,14 +567,14 @@ impl RtspServerSink {
         let ssrcs: Vec<u32> = (0..self.tracks.len())
             .map(|index| self.track_ssrc(index))
             .collect();
-        let sdp = self.sdp()?;
         // A zero timeout polls accept once: take a queued connection or stop.
         while let Ok(Ok((control, peer))) =
             tokio::time::timeout(Duration::from_millis(0), listener.accept()).await
         {
-            let responder = RtspResponder::new(sdp.clone(), server_rtp_ports[0], self.ssrc)
-                .serving_tracks(server_rtp_ports.clone(), ssrcs.clone())
-                .with_session_timeout_secs(self.session_timeout_secs());
+            let responder =
+                RtspResponder::new(self.sdp(peer.ip())?, server_rtp_ports[0], self.ssrc)
+                    .serving_tracks(server_rtp_ports.clone(), ssrcs.clone())
+                    .with_session_timeout_secs(self.session_timeout_secs());
             self.clients.push(Client::new(control, responder, peer));
         }
         Ok(())
