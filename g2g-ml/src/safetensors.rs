@@ -369,6 +369,7 @@ fn json_string(s: &str) -> String {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\0'..='\x1f' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
             _ => out.push(c),
         }
     }
@@ -623,6 +624,16 @@ mod tests {
         let bt = st.get("conv.bias").unwrap();
         assert_eq!(bt.shape, &[2]);
         assert_eq!(bt.to_f32().unwrap(), b);
+    }
+
+    #[test]
+    fn control_characters_in_a_name_are_escaped() {
+        const NAME: &str = "layer\t1\n\u{1}\"\\weight";
+        let blob = serialize(&[(NAME, &[1], &[0.5])]);
+        // RFC 8259 allows no control character inside a JSON string
+        assert!(!blob[8..blob.len() - 4].iter().any(u8::is_ascii_control));
+        let parsed = SafeTensors::parse(&blob).expect("parses");
+        assert_eq!(parsed.names().collect::<Vec<_>>(), vec![NAME]);
     }
 
     #[test]
