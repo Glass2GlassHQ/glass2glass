@@ -8,7 +8,7 @@
 mod collect_sink;
 use collect_sink::CollectSink;
 
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
@@ -38,13 +38,18 @@ fn h264() -> Caps {
     }
 }
 
-// sends requests until neither side can write, and reads no response
-fn ask_without_reading(server: SocketAddr) -> TcpStream {
+// sends requests until the server closes the connection, and reads no response
+fn ask_without_reading(server: SocketAddr) {
     let mut player = TcpStream::connect(server).unwrap();
     player.set_write_timeout(Some(PLAYER_BLOCKED)).unwrap();
     let requests = DESCRIBE.repeat(1000);
-    while player.write(&requests).is_ok() {}
-    player
+    loop {
+        match player.write(&requests) {
+            Ok(_) => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(_) => return,
+        }
+    }
 }
 
 #[tokio::test]
@@ -56,7 +61,6 @@ async fn a_player_that_reads_no_response_is_dropped() {
     let mut out = CollectSink::default();
 
     let player = std::thread::spawn(move || ask_without_reading(address));
-    let mut connected = false;
     let streaming = async {
         for sequence in 0u64.. {
             let pts_ns = sequence * FRAME_INTERVAL.as_nanos() as u64;
@@ -70,8 +74,7 @@ async fn a_player_that_reads_no_response_is_dropped() {
                 .await
                 .unwrap();
             assert!(started.elapsed() < Duration::from_secs(4));
-            connected |= sink.client_count() == 1;
-            if connected && sink.client_count() == 0 {
+            if player.is_finished() {
                 return;
             }
             tokio::time::sleep(FRAME_INTERVAL).await;
@@ -80,5 +83,5 @@ async fn a_player_that_reads_no_response_is_dropped() {
     tokio::time::timeout(Duration::from_secs(20), streaming)
         .await
         .expect("the player blocks the sink");
-    drop(player.join().unwrap());
+    assert_eq!(sink.client_count(), 0);
 }
