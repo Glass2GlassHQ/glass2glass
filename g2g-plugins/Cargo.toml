@@ -1449,7 +1449,8 @@ v4l = { version = "0.14", optional = true }
 # needs libclang). Drives the `libcamera` capture source. Linux-only; libcamera
 # is a Linux camera stack. Known to build against libcamera >= 0.4.
 libcamera = { version = "0.7", optional = true }
-smithay-client-toolkit = { version = "0.21", optional = true }
+# the default xkbcommon feature links libxkbcommon
+smithay-client-toolkit = { version = "0.21", optional = true, default-features = false, features = ["calloop"] }
 x11rb = { version = "0.14", optional = true, features = ["shm", "damage", "xfixes"] }
 # The libwayland-backed client backend, so a display / surface raw pointer can be
 # handed to a native API (Vulkan WSI under `wgpu-present`). The GL sinks get the

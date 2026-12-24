@@ -52,12 +52,11 @@ use smithay_client_toolkit::{
             wl_data_source::WlDataSource, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm,
             wl_surface,
         },
-        Connection, Proxy, QueueHandle,
+        Connection, Proxy, QueueHandle, WEnum,
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{AxisScroll, PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
@@ -642,10 +641,7 @@ impl<R: WindowRenderer> SeatHandler for WindowWorker<R> {
         let log = Target::category(self.reports.log_tag);
         match capability {
             Capability::Keyboard if self.keyboard.is_none() => {
-                match self.seat_state.get_keyboard(qh, &seat, None) {
-                    Ok(keyboard) => self.keyboard = Some(keyboard),
-                    Err(e) => g2g_core::g2g_error!(log, "cannot read the keyboard: {e}"),
-                }
+                self.keyboard = Some(seat.get_keyboard(qh, KeyboardEvents));
                 if let Some(clipboard) = &mut self.clipboard {
                     clipboard.device = Some(clipboard.manager.get_data_device(qh, &seat));
                 }
@@ -688,17 +684,37 @@ impl<R: WindowRenderer> SeatHandler for WindowWorker<R> {
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
 }
 
-impl<R: WindowRenderer> KeyboardHandler for WindowWorker<R> {
-    fn enter(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+// evdev's KEY_ESC, wl_keyboard sends evdev codes
+const ESCAPE_SCANCODE: u32 = 1;
+
+struct KeyboardEvents;
+
+impl<R: WindowRenderer> Dispatch2<wl_keyboard::WlKeyboard, WindowWorker<R>> for KeyboardEvents {
+    fn event(
+        &self,
+        worker: &mut WindowWorker<R>,
         _: &wl_keyboard::WlKeyboard,
-        _: &wl_surface::WlSurface,
-        serial: u32,
-        _: &[u32],
-        _: &[Keysym],
+        event: wl_keyboard::Event,
+        _: &Connection,
+        _: &QueueHandle<WindowWorker<R>>,
     ) {
+        match event {
+            wl_keyboard::Event::Enter { serial, .. } => worker.keyboard_entered(serial),
+            wl_keyboard::Event::Leave { .. } => worker.keyboard_left(),
+            wl_keyboard::Event::Key {
+                serial, key, state, ..
+            } => match state {
+                WEnum::Value(wl_keyboard::KeyState::Pressed) => worker.key_pressed(serial, key),
+                WEnum::Value(wl_keyboard::KeyState::Released) => worker.key_released(key),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+impl<R: WindowRenderer> WindowWorker<R> {
+    fn keyboard_entered(&mut self, serial: u32) {
         self.note_input_serial(serial);
         if let Some(grab) = &mut self.grab {
             grab.take(self.window.wl_surface(), &self.qh);
@@ -706,82 +722,39 @@ impl<R: WindowRenderer> KeyboardHandler for WindowWorker<R> {
         self.send_input(WindowInput::Focus(true));
     }
 
-    fn leave(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: &wl_surface::WlSurface,
-        _: u32,
-    ) {
+    fn keyboard_left(&mut self) {
         if let Some(grab) = &mut self.grab {
             grab.release();
         }
         self.send_input(WindowInput::Focus(false));
     }
 
-    fn press_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        serial: u32,
-        event: KeyEvent,
-    ) {
+    fn key_pressed(&mut self, serial: u32, scancode: u32) {
         self.note_input_serial(serial);
         if let Some(grab) = self.grab.as_mut().filter(|grab| grab.grabbed) {
-            if event.keysym == Keysym::Escape {
+            if scancode == ESCAPE_SCANCODE {
                 grab.release();
                 grab.escape_held = true;
                 return;
             }
         }
         self.send_input(WindowInput::Key {
-            scancode: event.raw_code,
+            scancode,
             down: true,
         });
     }
 
-    fn repeat_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: KeyEvent,
-    ) {
-    }
-
-    fn release_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        event: KeyEvent,
-    ) {
+    fn key_released(&mut self, scancode: u32) {
         if let Some(grab) = self.grab.as_mut().filter(|grab| grab.escape_held) {
-            if event.keysym == Keysym::Escape {
+            if scancode == ESCAPE_SCANCODE {
                 grab.escape_held = false;
                 return;
             }
         }
         self.send_input(WindowInput::Key {
-            scancode: event.raw_code,
+            scancode,
             down: false,
         });
-    }
-
-    fn update_modifiers(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: Modifiers,
-        _: RawModifiers,
-        _: u32,
-    ) {
     }
 }
 

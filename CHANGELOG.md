@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3426: the Wayland video windows no longer link `libxkbcommon`.
 - M3425: `atenc` encodes mono up to 32 kHz and stereo up to 16 kHz at its default bitrate.
 - M3424: number properties refuse a value that does not fit instead of wrapping it.
 - M3423: `flvdemux` reads the colorimetry of VP9.
