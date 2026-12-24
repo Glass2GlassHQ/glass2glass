@@ -1080,6 +1080,45 @@ async fn call_from(
 const FIRST_SOCKET_ID: u32 = 77;
 const RESTARTED_SOCKET_ID: u32 = 78;
 
+// a libsrt sender's SHUTDOWN can leave ahead of its last packets
+#[tokio::test]
+async fn payloads_behind_the_shutdown_are_delivered() {
+    const BEHIND_THE_SHUTDOWN: usize = 2;
+    let (mut src, listener_addr) = listening_source(false);
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let handshake = call_from(&socket, listener_addr, FIRST_SOCKET_ID, 0).await;
+        let mut sender = srt::SrtSender::new(
+            handshake.peer_socket_id(),
+            handshake.init_seq(),
+            usize::from(PER_CALLER),
+        );
+        let mut packets: Vec<Vec<u8>> = (0..PER_CALLER)
+            .map(|tag| sender.send(&[tag; 100], 0))
+            .collect();
+        let shutdown = srt::build_control(&srt::Control::Shutdown, 0, handshake.peer_socket_id());
+        packets.insert(packets.len() - BEHIND_THE_SHUTDOWN, shutdown);
+        for packet in &packets {
+            socket.send_to(packet, listener_addr).await.unwrap();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("the run ends within the timeout");
+    assert_eq!(result, Ok(PER_CALLER.into()));
+    let expected: Vec<Received> = (0..PER_CALLER)
+        .map(Received::Data)
+        .chain([Received::Eos])
+        .collect();
+    assert_eq!(log.events, expected);
+}
+
 #[tokio::test]
 async fn srtsrc_takes_a_caller_that_restarts_on_the_same_port() {
     // far ahead of the restarted caller's, so its packets look late to the first receiver

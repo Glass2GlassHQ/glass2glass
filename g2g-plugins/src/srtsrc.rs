@@ -613,6 +613,8 @@ impl SrtSrc {
         // Full ACK numbers start at 1 (0 marks a light ACK).
         let mut ack_no = 0u32;
         let mut round_trip = srt::AckRoundTrip::new();
+        let latency_ns = u64::from(handshake.latency_ms()) * 1_000_000;
+        let mut shutdown_ns = None;
         loop {
             // A short receive timeout so buffered packets still flush on their
             // TSBPD schedule when no new datagram arrives (a silent gap).
@@ -633,11 +635,8 @@ impl SrtSrc {
                         last_peer_packet_ns = now;
                         if srt::is_control(&buf[..n]) {
                             match srt::parse_control(&buf[..n]) {
-                                // libsrt drops what TSBPD still holds, but its senders shut down right after their last packet
                                 Some(Control::Shutdown) => {
-                                    let remaining = receiver.take_remaining();
-                                    let end = self.deliver(remaining, out, emitted).await?;
-                                    return Ok(end.unwrap_or(CallerEnd::Shutdown));
+                                    shutdown_ns.get_or_insert(now);
                                 }
                                 // Mid-stream rekey (KMREQ): unwrap the new key
                                 // and file it into the slot its parity names,
@@ -695,7 +694,7 @@ impl SrtSrc {
                             }
                         } else if let Some(pkt) = srt::parse_data_packet(&buf[..n]) {
                             let loss = receiver.on_data(pkt);
-                            if !loss.is_empty() {
+                            if !loss.is_empty() && shutdown_ns.is_none() {
                                 let nak =
                                     srt::build_control(&Control::Nak { loss }, 0, peer_socket_id);
                                 socket.send_to(&nak, peer).await.map_err(io_err)?;
@@ -704,14 +703,25 @@ impl SrtSrc {
                     }
                 }
             }
-            if now.saturating_sub(last_peer_packet_ns) >= srt::PEER_IDLE_TIMEOUT_NS {
-                return Ok(CallerEnd::PeerIdle);
-            }
-
             // Deliver packets whose TSBPD delivery time is due, in order.
             let due = receiver.take_ready_at(now_us);
             if let Some(end) = self.deliver(due, out, emitted).await? {
                 return Ok(end);
+            }
+
+            if let Some(shutdown_ns) = shutdown_ns {
+                // libsrt's SHUTDOWN can arrive ahead of its last packets
+                if now - shutdown_ns < latency_ns {
+                    continue;
+                }
+                let end = self
+                    .deliver(receiver.take_remaining(), out, emitted)
+                    .await?;
+                return Ok(end.unwrap_or(CallerEnd::Shutdown));
+            }
+
+            if now.saturating_sub(last_peer_packet_ns) >= srt::PEER_IDLE_TIMEOUT_NS {
+                return Ok(CallerEnd::PeerIdle);
             }
 
             // Re-request every open gap on libsrt's periodic NAK report schedule.
