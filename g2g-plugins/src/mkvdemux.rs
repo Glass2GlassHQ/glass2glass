@@ -68,7 +68,7 @@ use crate::silenttext::SilentTextPorts;
 use crate::typefind::{container_video_caps, framerate_within_placeholder, with_picture_size};
 use crate::uncompressedvideo::{
     raw_video_caps, raw_video_formats, raw_video_frame_bytes, raw_video_placeholder_caps,
-    raw_video_stream_from_str, raw_video_stream_str, warn_short_raw_video_frame,
+    raw_video_stream_from_str, raw_video_stream_str, warn_short_raw_video_frame, with_colorimetry,
 };
 
 const NANOSECONDS_PER_SECOND: u32 = 1_000_000_000;
@@ -489,18 +489,21 @@ impl MkvDemux {
                     width: Dim::Fixed(track.width),
                     height: Dim::Fixed(track.height),
                     framerate: default_duration_framerate(track.default_duration_ns),
-                    colorimetry: g2g_core::Colorimetry::UNKNOWN,
+                    colorimetry: track.colorimetry,
                     pixel_aspect: track.pixel_aspect,
                     alignment: crate::annexb::sample_alignment(codec),
                 })
             }
             Caps::RawVideo { format, .. } if track.width > 0 && track.height > 0 => {
-                Some(raw_video_caps(
-                    format,
-                    Dim::Fixed(track.width),
-                    Dim::Fixed(track.height),
-                    default_duration_framerate(track.default_duration_ns),
-                    track.pixel_aspect,
+                Some(with_colorimetry(
+                    raw_video_caps(
+                        format,
+                        Dim::Fixed(track.width),
+                        Dim::Fixed(track.height),
+                        default_duration_framerate(track.default_duration_ns),
+                        track.pixel_aspect,
+                    ),
+                    track.colorimetry,
                 ))
             }
             Caps::Audio { format, .. } if track.sample_rate > 0 => Some(Caps::Audio {
@@ -587,7 +590,7 @@ impl MkvDemux {
             width: dim(track.width),
             height: dim(track.height),
             framerate: Rate::Any,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry: track.colorimetry,
             pixel_aspect: track.pixel_aspect,
             alignment: crate::annexb::sample_alignment(codec),
         };
@@ -625,12 +628,15 @@ impl MkvDemux {
             }
             MkvCodec::RawVideo(format) => (
                 StreamType::Video,
-                raw_video_caps(
-                    format,
-                    dim(track.width),
-                    dim(track.height),
-                    Rate::Any,
-                    track.pixel_aspect,
+                with_colorimetry(
+                    raw_video_caps(
+                        format,
+                        dim(track.width),
+                        dim(track.height),
+                        Rate::Any,
+                        track.pixel_aspect,
+                    ),
+                    track.colorimetry,
                 ),
             ),
             MkvCodec::TaggedVideo(tag) => (StreamType::Video, video(VideoCodec::Tagged(tag))),

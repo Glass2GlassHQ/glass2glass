@@ -25,7 +25,7 @@ use crate::audioframe::{ac3_header, eac3_access_unit, mpa_header, MpaLayer};
 use crate::capsmismatch::caps_mismatch;
 use crate::dolbyvision::{keyframe_colorimetry, DolbyVisionConfig, SupplementalCodec};
 use crate::filesink::path_io_err;
-use crate::fmp4::{nclx_colorimetry, parse_all_tracks, TrackKind};
+use crate::fmp4::{parse_all_tracks, stated_colorimetry, TrackKind};
 use crate::fmp4segment::{fragment_info, track_timelines, TrackTimeline};
 use crate::h264parse::H264Codec;
 use crate::h264util::h264_codec_string;
@@ -37,8 +37,7 @@ use crate::hlssink::HlsSink;
 #[cfg(feature = "http-server")]
 use crate::hlssink::{basename, PLAYLIST_CONTENT_TYPE};
 use crate::mp4box::{
-    boxes, find_box, find_entry_child, sample_entries, sample_entry_info, SampleEntryInfo,
-    VISUAL_SAMPLE_ENTRY_LEN,
+    boxes, find_box, sample_entries, sample_entry_info, SampleEntryInfo, VISUAL_SAMPLE_ENTRY_LEN,
 };
 use crate::mpegts::{
     video_codec, ElementaryStream, TsDemuxer, TsPacketSplitter, PES_CLOCK_HZ, STREAM_TYPE_AAC,
@@ -134,13 +133,8 @@ fn init_segment_transfer(init: &[u8]) -> Result<TransferCharacteristics, G2gErro
     if let Some(dolby_vision) = DolbyVisionConfig::from_sample_entry_children(children) {
         return Ok(dolby_vision.transfer());
     }
-    if let Some(colorimetry) = find_entry_child(children, b"colr").and_then(nclx_colorimetry) {
+    if let Some(colorimetry) = stated_colorimetry(children) {
         return Ok(colorimetry.transfer);
-    }
-    if let Some(vpcc) = find_entry_child(children, b"vpcC") {
-        const VPCC_TRANSFER_AT: usize = 8;
-        let codepoint = *vpcc.get(VPCC_TRANSFER_AT).ok_or(G2gError::CapsMismatch)?;
-        return Ok(TransferCharacteristics::from_cicp(codepoint));
     }
     let tracks = parse_all_tracks(init)?;
     let Some(TrackKind::Video {

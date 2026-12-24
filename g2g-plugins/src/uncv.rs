@@ -9,6 +9,7 @@ use g2g_core::{
     RawVideoFormat,
 };
 
+use crate::fmp4mux::known_colr;
 use crate::mp4box::{be32, find_entry_child, full_box, mp4_box};
 use crate::uncompressedvideo::{MixedChromaLayout, MixedSamplePacking, RawVideoStorage};
 
@@ -428,25 +429,25 @@ fn fixed_raw_video(caps: &Caps) -> Option<(RawVideoFormat, u32, u32)> {
     }
 }
 
+fn picture_boxes(caps: &Caps) -> Option<Vec<u8>> {
+    let (format, width, height) = fixed_raw_video(caps)?;
+    let frame = frame_boxes(format, width, height)?;
+    Some([frame, known_colr(caps.colorimetry())].concat())
+}
+
 pub(crate) fn sample_entry(caps: &Caps) -> Option<UncvSampleEntry> {
     match caps {
         Caps::LosslesslyCompressed {
             compression,
             original: Some(original),
-        } => {
-            let (format, width, height) = fixed_raw_video(original)?;
-            Some(UncvSampleEntry {
-                fourcc: *b"resv",
-                boxes: [rinf_box(*compression), frame_boxes(format, width, height)?].concat(),
-            })
-        }
-        caps => {
-            let (format, width, height) = fixed_raw_video(caps)?;
-            Some(UncvSampleEntry {
-                fourcc: *b"uncv",
-                boxes: frame_boxes(format, width, height)?,
-            })
-        }
+        } => Some(UncvSampleEntry {
+            fourcc: *b"resv",
+            boxes: [rinf_box(*compression), picture_boxes(original)?].concat(),
+        }),
+        caps => Some(UncvSampleEntry {
+            fourcc: *b"uncv",
+            boxes: picture_boxes(caps)?,
+        }),
     }
 }
 

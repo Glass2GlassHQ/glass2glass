@@ -24,7 +24,7 @@ use crate::annexb::{
 use crate::bereader::{be_u16, be_u24, be_u32, take_be_u16, take_be_u32};
 use crate::capsmismatch::caps_mismatch;
 use crate::fmp4::{
-    clap_rectangle, nclx_colorimetry, pasp_pixel_aspect, Sample, TrackHeader, TrackKind,
+    clap_rectangle, colr_colorimetry, pasp_pixel_aspect, Sample, TrackHeader, TrackKind,
 };
 use crate::fmp4mux::{av1c_record, h26x_sample_config, nclx_colr, pasp, video_sample};
 use crate::mp4box::{boxes, brand_box, find_box, full_box, mp4_box, BOX_HEADER_LEN};
@@ -542,7 +542,7 @@ impl<'a> ImageProperties<'a> {
                     image.size = Some(size.ok_or(G2gError::CapsMismatch)?);
                 }
                 b"colr" => {
-                    if let Some(colorimetry) = nclx_colorimetry(payload) {
+                    if let Some(colorimetry) = colr_colorimetry(payload) {
                         image.colorimetry = colorimetry;
                     }
                 }

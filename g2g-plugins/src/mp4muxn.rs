@@ -86,8 +86,9 @@ use crate::flacparse::{
 use crate::flactag::FLAC_MARKER;
 use crate::fmp4::{MPEG1_AUDIO_OBJECT_TYPE, MPEG4_VISUAL_OBJECT_TYPE, TRUN_COMPOSITION_OFFSET};
 use crate::fmp4mux::{
-    av1c_record, av2_config_boxes, h26x_sample_config, video_sample, visual_sample_entry,
-    vp9_vpcc_record, VideoGeometry, VP8_VPCC_RECORD, VPCC_RECORD_LEN,
+    av1c_record, av2_config_boxes, h26x_sample_config, known_colr, video_sample,
+    visual_sample_entry, vp9_vpcc_record, vpcc_record_in_colour, VideoGeometry, VP8_VPCC_RECORD,
+    VPCC_RECORD_LEN,
 };
 use crate::h265parse::{
     read_h265_slice_segment_start, H265SliceParameterSets, H265TileGrid, H265TileRegion,
@@ -174,6 +175,7 @@ pub(crate) enum TrackInit {
         codec: VideoCodec,
         geometry: VideoGeometry,
         param_sets: Vec<Vec<u8>>,
+        colorimetry: Colorimetry,
         dolby_vision: Option<DolbyVisionConfig>,
     },
     /// The config is the AAC AudioSpecificConfig synthesised from the first
@@ -257,11 +259,13 @@ impl TrackInit {
                 codec,
                 geometry,
                 param_sets,
+                colorimetry,
                 dolby_vision: Some(dolby_vision),
             } => TrackInit::Video {
                 codec: *codec,
                 geometry: *geometry,
                 param_sets: param_sets.clone(),
+                colorimetry: *colorimetry,
                 dolby_vision: Some(dolby_vision.at_level_of(&base.geometry, base.frame_ns)),
             },
             _ => self.clone(),
@@ -1434,6 +1438,7 @@ impl Mp4MuxN {
         match self.kinds[input] {
             Some(PadKind::Video { codec, frame_ns }) => {
                 let geometry = self.geometry[input];
+                let colorimetry = self.colorimetry[input];
                 match codec {
                     // the parameter sets, sequence header or VOS/VO/VOL headers ride the keyframe
                     VideoCodec::H264
@@ -1446,6 +1451,7 @@ impl Mp4MuxN {
                                 codec,
                                 geometry,
                                 param_sets,
+                                colorimetry,
                                 dolby_vision: self
                                     .dolby_vision
                                     .stream_config(codec, au, &geometry, frame_ns),
@@ -1473,11 +1479,12 @@ impl Mp4MuxN {
                     }
                     VideoCodec::Av2 => {
                         if let Some(config) = DecoderConfig::from_keyframe(au) {
-                            let boxes = av2_config_boxes(&config, self.colorimetry[input]);
+                            let boxes = av2_config_boxes(&config, colorimetry);
                             return Ok(Some(TrackInit::Video {
                                 codec,
                                 geometry,
                                 param_sets: alloc::vec![boxes],
+                                colorimetry,
                                 dolby_vision: None,
                             }));
                         }
@@ -1485,21 +1492,34 @@ impl Mp4MuxN {
                     // VP9's vpcC describes the keyframe's colour config, so wait for one
                     VideoCodec::Vp9 => {
                         if let Some(color) = crate::vp9parse::keyframe_color_config(au) {
+                            let record =
+                                vpcc_record_in_colour(vp9_vpcc_record(color)?, colorimetry);
                             return Ok(Some(TrackInit::Video {
                                 codec,
                                 geometry,
-                                param_sets: alloc::vec![vp9_vpcc_record(color)?.to_vec()],
+                                param_sets: alloc::vec![record.to_vec()],
+                                colorimetry,
                                 dolby_vision: None,
                             }));
                         }
                     }
-                    // VP8 carries no out-of-band parameter sets; the track is
-                    // ready at the first frame (the vpcC uses caps geometry).
+                    // VP8 describes no colour in its frames, so its vpcC takes the caps' own
+                    VideoCodec::Vp8 => {
+                        let record = vpcc_record_in_colour(VP8_VPCC_RECORD, colorimetry);
+                        return Ok(Some(TrackInit::Video {
+                            codec,
+                            geometry,
+                            param_sets: alloc::vec![record.to_vec()],
+                            colorimetry,
+                            dolby_vision: None,
+                        }));
+                    }
                     _ => {
                         return Ok(Some(TrackInit::Video {
                             codec,
                             geometry,
                             param_sets: Vec::new(),
+                            colorimetry,
                             dolby_vision: None,
                         }));
                     }
@@ -2913,9 +2933,6 @@ impl MultiInputElement for Mp4MuxN {
             }
             self.sample_entry_changes.await_config(input);
         }
-        if let Caps::CompressedVideo { colorimetry, .. } = absolute_caps {
-            self.colorimetry[input] = *colorimetry;
-        }
         #[cfg(feature = "speke")]
         if let Caps::CompressedVideo { framerate, .. } = absolute_caps {
             self.framerates_q16[input] = match framerate {
@@ -2924,9 +2941,15 @@ impl MultiInputElement for Mp4MuxN {
             };
         }
         if let Some(geometry) = VideoGeometry::from_caps(uncv::original_caps(absolute_caps)) {
-            let resized = self.geometry[input] != geometry;
+            let colorimetry = absolute_caps.colorimetry();
+            let described_anew =
+                (self.geometry[input], self.colorimetry[input]) != (geometry, colorimetry);
             self.geometry[input] = geometry;
-            if resized && matches!(kind, PadKind::Video { .. }) && self.inits[input].is_some() {
+            self.colorimetry[input] = colorimetry;
+            if described_anew
+                && matches!(kind, PadKind::Video { .. })
+                && self.inits[input].is_some()
+            {
                 self.sample_entry_changes.await_config(input);
             }
         }
@@ -3798,18 +3821,22 @@ fn trak_media(
             codec,
             geometry,
             param_sets,
+            colorimetry,
             dolby_vision,
         } => {
             let (fourcc, mut config): (&'static [u8; 4], Vec<u8>) = match codec {
-                VideoCodec::Vp8 => (b"vp08", full_box(b"vpcC", 1, 0, &VP8_VPCC_RECORD)),
-                VideoCodec::Vp9 => {
+                VideoCodec::Vp8 | VideoCodec::Vp9 => {
                     let record = param_sets
                         .first()
                         .and_then(|record| {
                             <[u8; VPCC_RECORD_LEN]>::try_from(record.as_slice()).ok()
                         })
-                        .expect("capture_init stores the keyframe's vpcC record");
-                    (b"vp09", full_box(b"vpcC", 1, 0, &record))
+                        .expect("capture_init stores the vpcC record");
+                    let fourcc = match codec {
+                        VideoCodec::Vp8 => b"vp08",
+                        _ => b"vp09",
+                    };
+                    (fourcc, full_box(b"vpcC", 1, 0, &record))
                 }
                 VideoCodec::Av1 => {
                     // The captured init is the sequence-header OBU (see
@@ -3845,6 +3872,10 @@ fn trak_media(
                 }
                 None => fourcc,
             };
+            // av2_config_boxes writes the colr an AV2 entry has to have
+            if *codec != VideoCodec::Av2 {
+                config.extend_from_slice(&known_colr(*colorimetry));
+            }
             config.extend_from_slice(spherical_video);
             TrakMedia {
                 handler: b"vide",
@@ -4883,6 +4914,7 @@ mod tests {
                     alloc::vec![0x67, 0x42, 0x00, 0x1e],
                     alloc::vec![0x68, 0xce]
                 ],
+                colorimetry: Colorimetry::UNKNOWN,
                 dolby_vision: None,
             }),
             Some(TrackInit::Audio(AudioTrackInit {
@@ -4920,6 +4952,7 @@ mod tests {
                     alloc::vec![0x67, 0x42, 0x00, 0x1e],
                     alloc::vec![0x68, 0xce]
                 ],
+                colorimetry: Colorimetry::UNKNOWN,
                 dolby_vision: None,
             }),
             Some(TrackInit::Audio(AudioTrackInit {
@@ -5070,6 +5103,7 @@ mod tests {
                 pixel_aspect: PixelAspect::Any,
             },
             param_sets: alloc::vec![VP8_VPCC_RECORD.to_vec()],
+            colorimetry: Colorimetry::UNKNOWN,
             dolby_vision: None,
         })];
         let moov = av_moov(&tracks, None, &MoovMetadata::default(), &[]);

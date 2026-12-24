@@ -66,7 +66,9 @@ use crate::pcmclip::{shifted_by, within_presentation};
 use crate::silenttext::SilentTextPorts;
 use crate::streamtags::{announced, tags_packet, HeldTags};
 use crate::typefind::framerate_within_placeholder;
-use crate::uncompressedvideo::{raw_video_frame_bytes, warn_short_raw_video_frame};
+use crate::uncompressedvideo::{
+    raw_video_caps, raw_video_frame_bytes, warn_short_raw_video_frame, with_colorimetry,
+};
 
 /// The id a track carries in the `StreamCollection` and on its `StreamTag`s.
 pub(crate) fn stream_id(track_id: u32) -> alloc::string::String {
@@ -167,15 +169,19 @@ fn nego_caps(kind: &TrackKind) -> (Caps, bool) {
             width,
             height,
             pixel_aspect,
+            colorimetry,
             compression,
             ..
         } => {
-            let raw = crate::uncompressedvideo::raw_video_caps(
-                *format,
-                Dim::Fixed(*width),
-                Dim::Fixed(*height),
-                crate::typefind::PLACEHOLDER_FRAMERATE,
-                *pixel_aspect,
+            let raw = with_colorimetry(
+                raw_video_caps(
+                    *format,
+                    Dim::Fixed(*width),
+                    Dim::Fixed(*height),
+                    crate::typefind::PLACEHOLDER_FRAMERATE,
+                    *pixel_aspect,
+                ),
+                *colorimetry,
             );
             let caps = match compression {
                 Some(compression) => Caps::LosslesslyCompressed {

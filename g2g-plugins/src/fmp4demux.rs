@@ -233,13 +233,14 @@ impl Fmp4Demux {
         height: Dim,
         framerate: Rate,
         pixel_aspect: g2g_core::PixelAspect,
+        colorimetry: g2g_core::Colorimetry,
     ) -> Caps {
         Caps::CompressedVideo {
             codec,
             width,
             height,
             framerate,
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            colorimetry,
             pixel_aspect,
             alignment: crate::annexb::sample_alignment(codec),
         }
@@ -266,6 +267,7 @@ impl Fmp4Demux {
             Dim::Fixed(header.height),
             framerate_q16.map_or(Rate::Any, Rate::Fixed),
             header.pixel_aspect,
+            header.colorimetry,
         );
         self.out_codec = header.codec;
         out.push(PipelinePacket::CapsChanged(caps)).await?;
@@ -583,6 +585,7 @@ impl PadTemplates for Fmp4Demux {
                 Dim::Any,
                 Rate::Any,
                 g2g_core::PixelAspect::Any,
+                g2g_core::Colorimetry::UNKNOWN,
             )
         };
         Vec::from([

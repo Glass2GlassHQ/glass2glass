@@ -247,13 +247,6 @@ fn retarget(
 }
 
 /// The colorimetry a raw-video caps declares, unknown for anything else.
-fn colorimetry_of(caps: &Caps) -> g2g_core::Colorimetry {
-    match caps {
-        Caps::RawVideo { colorimetry, .. } => *colorimetry,
-        _ => g2g_core::Colorimetry::UNKNOWN,
-    }
-}
-
 /// A fully fixed raw-video caps as `(format, width, height)`.
 fn fixed_video(caps: &Caps) -> Option<(RawVideoFormat, usize, usize)> {
     match caps {
@@ -367,7 +360,7 @@ impl VideoConvertScale {
         }
         // The YUV side names the matrix; a fused pair always has an RGB output,
         // so that side is the input's colorimetry.
-        let matrix = YuvRgbMatrix::new(colorimetry_of(input));
+        let matrix = YuvRgbMatrix::new(input.colorimetry());
         Ok(fused_resample_convert(
             src, from, to, in_w, in_h, out_w, out_h, &matrix,
         ))

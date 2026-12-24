@@ -63,9 +63,10 @@ use g2g_core::meta::CropRectangle;
 
 use g2g_core::{
     g2g_error, AudioFormat, ByteStreamEncoding, Caps, CapsConstraint, CapsSet, Chapter, CodecTag,
-    ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, InputAggregator, MultiInputElement,
-    OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue, PropertySpec, Rate,
-    RawVideoFormat, SubPictureFormat, TagList, TagNamespace, TextFormat, VideoCodec,
+    Colorimetry, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, InputAggregator,
+    MultiInputElement, OutputSink, PipelinePacket, PixelAspect, PropError, PropKind, PropValue,
+    PropertySpec, Rate, RawVideoFormat, SubPictureFormat, TagList, TagNamespace, TextFormat,
+    VideoCodec,
 };
 
 use crate::aacparse::{is_leading_aac_config, muxer_access_unit};
@@ -305,6 +306,7 @@ pub struct MkvMuxN {
     inits: Vec<Option<TrackInit>>,
     /// Per-pad video caps geometry, recorded at configure.
     geometry: Vec<VideoGeometry>,
+    colorimetry: Vec<Colorimetry>,
     frame_ns: Vec<u64>,
     // per input, the picture period its caps declare, 0 without one
     default_durations_ns: Vec<u64>,
@@ -348,6 +350,7 @@ impl MkvMuxN {
             kinds: alloc::vec![None; inputs],
             inits: alloc::vec![None; inputs],
             geometry: alloc::vec![VideoGeometry::default(); inputs],
+            colorimetry: alloc::vec![Colorimetry::UNKNOWN; inputs],
             frame_ns: alloc::vec![0; inputs],
             default_durations_ns: alloc::vec![0; inputs],
             clean_apertures: alloc::vec![None; inputs],
@@ -1138,6 +1141,7 @@ impl MultiInputElement for MkvMuxN {
         }
         if let Some(geometry) = geometry {
             self.geometry[input] = geometry;
+            self.colorimetry[input] = absolute_caps.colorimetry();
             self.frame_ns[input] = frame_period_ns(&absolute_caps.framerate());
             self.default_durations_ns[input] = declared_period_ns(&absolute_caps.framerate());
         }
@@ -1359,6 +1363,10 @@ impl MultiInputElement for MkvMuxN {
                 for input in 0..self.inputs {
                     if let Some(shown) = self.clean_apertures[input] {
                         mux = mux.with_clean_aperture(self.track_index(input), shown);
+                    }
+                    if self.inits[input].is_some() {
+                        let colorimetry = self.colorimetry[input];
+                        mux = mux.with_colorimetry(self.track_index(input), colorimetry);
                     }
                     if self.default_durations_ns[input] > 0 {
                         let duration_ns = self.default_durations_ns[input];
