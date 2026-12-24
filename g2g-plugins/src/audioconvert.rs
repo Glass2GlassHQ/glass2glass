@@ -205,6 +205,24 @@ pub(crate) fn frame_bytes(format: AudioFormat, channels: u8) -> Option<usize> {
     Some(format.bytes_per_sample()? * usize::from(channels))
 }
 
+pub(crate) fn whole_frames<'a>(
+    bytes: &'a [u8],
+    bytes_per_frame: usize,
+    element: &'static str,
+) -> Result<&'a [u8], G2gError> {
+    let incomplete = bytes
+        .len()
+        .checked_rem(bytes_per_frame)
+        .ok_or(G2gError::CapsMismatch)?;
+    if incomplete > 0 {
+        g2g_core::g2g_warn!(
+            g2g_core::log::Target::category(element),
+            "dropped the last {incomplete} bytes of a buffer, a sample frame has {bytes_per_frame}"
+        );
+    }
+    Ok(&bytes[..bytes.len() - incomplete])
+}
+
 const NS_PER_SECOND: u64 = 1_000_000_000;
 
 /// The sample format an element declares when the solver needs its caps before

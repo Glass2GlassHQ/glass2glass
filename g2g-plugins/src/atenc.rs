@@ -452,10 +452,12 @@ impl AsyncElement for AtEnc {
                     let pcm = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    if !pcm.len().is_multiple_of(self.bytes_per_frame()) {
-                        return Err(G2gError::CapsMismatch);
-                    }
-                    self.pending.extend_from_slice(pcm);
+                    self.pending
+                        .extend_from_slice(crate::audioconvert::whole_frames(
+                            pcm,
+                            self.bytes_per_frame(),
+                            g2g_core::log::short_type_name::<Self>(),
+                        )?);
                     let access_units = self.encode_pending(false)?;
                     self.emit(access_units, out).await?;
                 }

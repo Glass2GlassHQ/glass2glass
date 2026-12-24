@@ -23,6 +23,7 @@
 //! the element asserts `Send` under that contract.
 
 use crate::aacparse::{adts_frame, sample_rate_index, ADTS_PROFILE_AAC_LC};
+use crate::audioconvert::{frame_bytes, whole_frames};
 use crate::audioinputspan::AudioInputSpan;
 use core::future::Future;
 use core::pin::Pin;
@@ -181,11 +182,15 @@ impl FfmpegAacEnc {
 
     /// Decode an input PCM buffer into interleaved f32 samples appended to `pending`.
     fn ingest(&mut self, bytes: &[u8]) -> Result<(), G2gError> {
+        let bytes_per_frame =
+            frame_bytes(self.input_format, self.channels).ok_or(G2gError::CapsMismatch)?;
+        let bytes = whole_frames(
+            bytes,
+            bytes_per_frame,
+            g2g_core::log::short_type_name::<Self>(),
+        )?;
         match self.input_format {
             AudioFormat::PcmS16Le => {
-                if !bytes.len().is_multiple_of(2) {
-                    return Err(G2gError::CapsMismatch);
-                }
                 self.pending.extend(
                     bytes
                         .as_chunks::<2>()
@@ -195,9 +200,6 @@ impl FfmpegAacEnc {
                 );
             }
             AudioFormat::PcmF32Le => {
-                if !bytes.len().is_multiple_of(4) {
-                    return Err(G2gError::CapsMismatch);
-                }
                 self.pending.extend(
                     bytes
                         .as_chunks::<4>()
