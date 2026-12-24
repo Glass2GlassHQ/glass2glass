@@ -33,9 +33,13 @@ use stream_events::verdict::{known, Known, Verdicts};
 
 // settings that give an element something to do, each checked beside its defaults
 const VARIANTS: &[&str] = &[
+    "audiochebband lower-frequency=300 upper-frequency=600",
+    "audiocheblimit cutoff=1000",
     "audioconvert channels=1",
+    "audioiirfilter a=1,-0.9 b=0.1",
     "audioresample samplerate=32000",
     "deinterleave channel=0",
+    "equalizer-3bands band1=12",
     "interlace field-pattern=2:3",
     "rawaudioparse sample-rate=48000 num-channels=2",
     "rawvideoparse format=nv12 width=64 height=48",
@@ -119,6 +123,18 @@ const KNOWN: &[Known<Scenario>] = &[
         Deliberate(WaitsForEos),
     ),
     known(
+        "audiochebband lower-frequency=300 upper-frequency=600",
+        Scenario::SegmentBack,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
+        "audiocheblimit cutoff=1000",
+        Scenario::SegmentBack,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
         "audioecho",
         Scenario::FlushingSeek,
         Every,
@@ -133,6 +149,12 @@ const KNOWN: &[Known<Scenario>] = &[
     known(
         "audioecho",
         Scenario::PlayAgainAfterEos,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
+        "audioiirfilter a=1,-0.9 b=0.1",
+        Scenario::SegmentBack,
         Every,
         Deliberate(KeepsHistory),
     ),
@@ -260,6 +282,12 @@ const KNOWN: &[Known<Scenario>] = &[
     known(
         "combdetect",
         Scenario::PlayAgainAfterEos,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
+        "equalizer-3bands band1=12",
+        Scenario::SegmentBack,
         Every,
         Deliberate(KeepsHistory),
     ),

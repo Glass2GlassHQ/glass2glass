@@ -17,20 +17,14 @@
 //! halved, so it only reaches the first half of a buffer and skips every other
 //! frame in it. Here every frame is widened.
 
-use core::future::Future;
-use core::pin::Pin;
-
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    AsyncElement, ElementMetadata, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
     PropertySpec,
 };
 
-use crate::audiofx;
+use crate::audiofx::{self, FilterStream, SampleFilter};
 
 /// A stereo image only exists on a stereo pair.
 const STEREO_CHANNELS: u8 = 2;
@@ -57,11 +51,7 @@ const STEREO_FACTOR_SCALE: f64 = 10.0;
 pub struct Stereo {
     active: bool,
     stereo: f64,
-    format: AudioFormat,
-    caps: Option<Caps>,
-    last_caps: Option<Caps>,
-    emitted: u64,
-    scratch: audiofx::PcmScratch,
+    stream: FilterStream,
 }
 
 impl Default for Stereo {
@@ -75,11 +65,7 @@ impl Stereo {
         Self {
             active: DEFAULT_ACTIVE,
             stereo: DEFAULT_STEREO,
-            format: AudioFormat::PcmS16Le,
-            caps: None,
-            last_caps: None,
-            emitted: 0,
-            scratch: audiofx::PcmScratch::default(),
+            stream: FilterStream::default(),
         }
     }
 
@@ -92,16 +78,16 @@ impl Stereo {
         self.stereo = stereo.clamp(STEREO_MIN, STEREO_MAX);
         self
     }
+}
 
-    fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
-        let (format, _, _) = audiofx::accept_audio(caps, Some(STEREO_CHANNELS))?;
-        self.format = format;
-        self.caps = Some(caps.clone());
-        Ok(())
+impl SampleFilter for Stereo {
+    const CHANNELS: Option<u8> = Some(STEREO_CHANNELS);
+
+    fn stream(&mut self) -> &mut FilterStream {
+        &mut self.stream
     }
 
-    /// Widen one interleaved stereo buffer in place.
-    fn widen(&self, samples: &mut [f32]) {
+    fn apply(&mut self, samples: &mut [f32]) {
         if !self.active {
             return;
         }
@@ -117,77 +103,7 @@ impl Stereo {
 }
 
 impl AsyncElement for Stereo {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        audiofx::accept_audio(upstream_caps, Some(STEREO_CHANNELS))?;
-        Ok(upstream_caps.clone())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        audiofx::passthrough_constraint(Some(STEREO_CHANNELS))
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.configure(absolute_caps)?;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
-                    let element = g2g_core::log::short_type_name::<Self>();
-                    let mut scratch = core::mem::take(&mut self.scratch);
-                    let filtered =
-                        scratch.transform_frame(frame, self.format, element, |samples| {
-                            self.widen(samples)
-                        });
-                    self.scratch = scratch;
-                    let frame = filtered?;
-
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                        self.last_caps = Some(caps);
-                    }
-                    let out_frame = Frame {
-                        domain: frame.domain,
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    self.configure(&c)?;
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
+    audiofx::sample_filter_hooks!();
 
     fn properties(&self) -> &'static [PropertySpec] {
         STEREO_PROPS
@@ -234,12 +150,14 @@ static STEREO_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for Stereo {
     fn pad_templates() -> Vec<PadTemplate> {
-        audiofx::pad_templates(Some(STEREO_CHANNELS))
+        audiofx::pad_templates(Self::CHANNELS)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use g2g_core::{AudioFormat, Caps, G2gError};
+
     use super::*;
 
     fn stereo_caps() -> Caps {
@@ -266,17 +184,17 @@ mod tests {
 
     #[test]
     fn a_centred_pair_is_untouched() {
-        let element = Stereo::new().with_stereo(1.0);
+        let mut element = Stereo::new().with_stereo(1.0);
         let mut samples = [0.25f32, 0.25];
-        element.widen(&mut samples);
+        element.apply(&mut samples);
         assert_eq!(samples, [0.25, 0.25]);
     }
 
     #[test]
     fn the_difference_is_scaled_by_ten_times_the_property() {
-        let element = Stereo::new().with_stereo(0.2);
+        let mut element = Stereo::new().with_stereo(0.2);
         let mut samples = [0.3f32, 0.1];
-        element.widen(&mut samples);
+        element.apply(&mut samples);
         // average 0.2, differences +-0.1, factor 2.
         assert!((samples[0] - 0.4).abs() < 1e-6, "got {}", samples[0]);
         assert!((samples[1] - 0.0).abs() < 1e-6, "got {}", samples[1]);
@@ -284,9 +202,9 @@ mod tests {
 
     #[test]
     fn inactive_leaves_the_signal_alone() {
-        let element = Stereo::new().with_active(false).with_stereo(1.0);
+        let mut element = Stereo::new().with_active(false).with_stereo(1.0);
         let mut samples = [0.3f32, 0.1];
-        element.widen(&mut samples);
+        element.apply(&mut samples);
         assert_eq!(samples, [0.3, 0.1]);
     }
 
@@ -300,9 +218,9 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         assert_eq!(
-            element.configure(&mono).unwrap_err(),
+            element.configure_pipeline(&mono).unwrap_err(),
             G2gError::CapsMismatch
         );
-        assert!(element.configure(&stereo_caps()).is_ok());
+        assert!(element.configure_pipeline(&stereo_caps()).is_ok());
     }
 }

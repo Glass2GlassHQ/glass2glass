@@ -13,20 +13,14 @@
 //! only, as in the reference's caps, so a mono or 5.1 stream needs
 //! `audioconvert` ahead of it.
 
-use core::future::Future;
-use core::pin::Pin;
-
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    AsyncElement, ElementMetadata, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
     PropertySpec,
 };
 
-use crate::audiofx;
+use crate::audiofx::{self, FilterStream, SampleFilter};
 use crate::mathf;
 
 /// The effect only has a centre to cancel on a stereo pair.
@@ -95,12 +89,7 @@ pub struct AudioKaraoke {
     filter_band: f64,
     filter_width: f64,
     resonator: MonoResonator,
-    format: AudioFormat,
-    sample_rate: u32,
-    caps: Option<Caps>,
-    last_caps: Option<Caps>,
-    emitted: u64,
-    scratch: audiofx::PcmScratch,
+    stream: FilterStream,
 }
 
 impl Default for AudioKaraoke {
@@ -117,12 +106,7 @@ impl AudioKaraoke {
             filter_band: DEFAULT_FILTER_BAND,
             filter_width: DEFAULT_FILTER_WIDTH,
             resonator: MonoResonator::default(),
-            format: AudioFormat::PcmS16Le,
-            sample_rate: 0,
-            caps: None,
-            last_caps: None,
-            emitted: 0,
-            scratch: audiofx::PcmScratch::default(),
+            stream: FilterStream::default(),
         }
     }
 
@@ -150,22 +134,23 @@ impl AudioKaraoke {
 
     fn update_filter(&mut self) {
         self.resonator
-            .update(self.filter_band, self.filter_width, self.sample_rate);
+            .update(self.filter_band, self.filter_width, self.stream.sample_rate);
+    }
+}
+
+impl SampleFilter for AudioKaraoke {
+    const CHANNELS: Option<u8> = Some(KARAOKE_CHANNELS);
+
+    fn stream(&mut self) -> &mut FilterStream {
+        &mut self.stream
     }
 
-    fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
-        let (format, _, rate) = audiofx::accept_audio(caps, Some(KARAOKE_CHANNELS))?;
-        self.format = format;
-        self.caps = Some(caps.clone());
-        if self.sample_rate != rate {
-            self.sample_rate = rate;
-            self.update_filter();
-        }
-        Ok(())
+    fn shape_changed(&mut self) {
+        self.update_filter();
     }
 
     /// Cancel the centre of one interleaved stereo buffer in place.
-    fn filter(&mut self, samples: &mut [f32]) {
+    fn apply(&mut self, samples: &mut [f32]) {
         for pair in samples.as_chunks_mut::<{ KARAOKE_CHANNELS as usize }>().0 {
             let left = pair[0] as f64;
             let right = pair[1] as f64;
@@ -174,81 +159,14 @@ impl AudioKaraoke {
             pair[1] = (right - left * self.level + mono) as f32;
         }
     }
+
+    fn reset(&mut self) {
+        self.resonator.reset();
+    }
 }
 
 impl AsyncElement for AudioKaraoke {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        audiofx::accept_audio(upstream_caps, Some(KARAOKE_CHANNELS))?;
-        Ok(upstream_caps.clone())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        audiofx::passthrough_constraint(Some(KARAOKE_CHANNELS))
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.configure(absolute_caps)?;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
-                    let element = g2g_core::log::short_type_name::<Self>();
-                    let mut scratch = core::mem::take(&mut self.scratch);
-                    let filtered =
-                        scratch.transform_frame(frame, self.format, element, |samples| {
-                            self.filter(samples)
-                        });
-                    self.scratch = scratch;
-                    let frame = filtered?;
-
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                        self.last_caps = Some(caps);
-                    }
-                    let out_frame = Frame {
-                        domain: frame.domain,
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    self.configure(&c)?;
-                }
-                PipelinePacket::Flush => {
-                    self.resonator.reset();
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
+    audiofx::sample_filter_hooks!();
 
     fn properties(&self) -> &'static [PropertySpec] {
         AUDIOKARAOKE_PROPS
@@ -324,12 +242,14 @@ static AUDIOKARAOKE_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for AudioKaraoke {
     fn pad_templates() -> Vec<PadTemplate> {
-        audiofx::pad_templates(Some(KARAOKE_CHANNELS))
+        audiofx::pad_templates(Self::CHANNELS)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use g2g_core::{AudioFormat, Caps, G2gError};
+
     use super::*;
 
     fn stereo(rate: u32) -> Caps {
@@ -344,9 +264,9 @@ mod tests {
     #[test]
     fn identical_channels_cancel() {
         let mut e = AudioKaraoke::new().with_mono_level(0.0);
-        e.configure(&stereo(48_000)).unwrap();
+        e.configure_pipeline(&stereo(48_000)).unwrap();
         let mut samples = [0.5f32, 0.5, -0.25, -0.25, 0.125, 0.125];
-        e.filter(&mut samples);
+        e.apply(&mut samples);
         for value in samples {
             assert!(value.abs() < 1e-6, "centre is cancelled, got {value}");
         }
@@ -355,9 +275,9 @@ mod tests {
     #[test]
     fn anti_phase_channels_double() {
         let mut e = AudioKaraoke::new().with_mono_level(0.0);
-        e.configure(&stereo(48_000)).unwrap();
+        e.configure_pipeline(&stereo(48_000)).unwrap();
         let mut samples = [0.25f32, -0.25];
-        e.filter(&mut samples);
+        e.apply(&mut samples);
         assert!((samples[0] - 0.5).abs() < 1e-6);
         assert!((samples[1] + 0.5).abs() < 1e-6);
     }
@@ -371,6 +291,9 @@ mod tests {
             sample_rate: 48_000,
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
-        assert_eq!(e.configure(&mono).unwrap_err(), G2gError::CapsMismatch);
+        assert_eq!(
+            e.configure_pipeline(&mono).unwrap_err(),
+            G2gError::CapsMismatch
+        );
     }
 }

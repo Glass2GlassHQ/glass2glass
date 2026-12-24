@@ -17,21 +17,15 @@
 //! `a="1.0,-0.5"`. An empty `a` or `b` list, or an `a[0]` of zero, would leave
 //! the recurrence undefined, so both are rejected at the property.
 
-use core::future::Future;
-use core::pin::Pin;
-
-use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    AsyncElement, ElementMetadata, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
     PropertySpec,
 };
 
-use crate::audiofx;
+use crate::audiofx::{self, FilterStream, SampleFilter};
 
 /// The reference's defaults: a single unity tap on both sides, a pass-through.
 const DEFAULT_COEFFICIENTS_TEXT: &str = "1";
@@ -140,11 +134,7 @@ pub struct AudioIirFilter {
     /// Denominator of the transfer function, `a[0]` non-zero.
     a: Vec<f64>,
     channels: Vec<ChannelHistory>,
-    format: AudioFormat,
-    caps: Option<Caps>,
-    last_caps: Option<Caps>,
-    emitted: u64,
-    scratch: audiofx::PcmScratch,
+    stream: FilterStream,
 }
 
 impl Default for AudioIirFilter {
@@ -160,11 +150,7 @@ impl AudioIirFilter {
             b: unity.clone(),
             a: unity,
             channels: Vec::new(),
-            format: AudioFormat::PcmS16Le,
-            caps: None,
-            last_caps: None,
-            emitted: 0,
-            scratch: audiofx::PcmScratch::default(),
+            stream: FilterStream::default(),
         }
     }
 
@@ -194,23 +180,19 @@ impl AudioIirFilter {
             *channel = history.clone();
         }
     }
+}
 
-    fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
-        let (format, channels, _) = audiofx::accept_audio(caps, None)?;
-        self.format = format;
-        self.caps = Some(caps.clone());
-        self.channels = vec![ChannelHistory::new(self.b.len(), self.a.len()); channels];
-        Ok(())
+impl SampleFilter for AudioIirFilter {
+    fn stream(&mut self) -> &mut FilterStream {
+        &mut self.stream
     }
 
-    fn reset(&mut self) {
-        for channel in self.channels.iter_mut() {
-            channel.reset();
-        }
+    fn shape_changed(&mut self) {
+        let history = ChannelHistory::new(self.b.len(), self.a.len());
+        self.channels = vec![history; self.stream.channels];
     }
 
-    /// Filter one interleaved buffer in place.
-    fn filter(&mut self, samples: &mut [f32]) {
+    fn apply(&mut self, samples: &mut [f32]) {
         let count = self.channels.len();
         if count == 0 {
             return;
@@ -220,81 +202,16 @@ impl AudioIirFilter {
             *sample = value as f32;
         }
     }
+
+    fn reset(&mut self) {
+        for channel in self.channels.iter_mut() {
+            channel.reset();
+        }
+    }
 }
 
 impl AsyncElement for AudioIirFilter {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        audiofx::accept_audio(upstream_caps, None)?;
-        Ok(upstream_caps.clone())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        audiofx::passthrough_constraint(None)
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.configure(absolute_caps)?;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
-                    let element = g2g_core::log::short_type_name::<Self>();
-                    let mut scratch = core::mem::take(&mut self.scratch);
-                    let filtered =
-                        scratch.transform_frame(frame, self.format, element, |samples| {
-                            self.filter(samples)
-                        });
-                    self.scratch = scratch;
-                    let frame = filtered?;
-
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                        self.last_caps = Some(caps);
-                    }
-                    let out_frame = Frame {
-                        domain: frame.domain,
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    self.configure(&c)?;
-                }
-                PipelinePacket::Flush => {
-                    self.reset();
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
+    audiofx::sample_filter_hooks!();
 
     fn properties(&self) -> &'static [PropertySpec] {
         AUDIOIIRFILTER_PROPS
@@ -347,12 +264,14 @@ static AUDIOIIRFILTER_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for AudioIirFilter {
     fn pad_templates() -> Vec<PadTemplate> {
-        audiofx::pad_templates(None)
+        audiofx::pad_templates(Self::CHANNELS)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use g2g_core::{AudioFormat, Caps};
+
     use super::*;
 
     fn mono() -> Caps {
@@ -367,18 +286,18 @@ mod tests {
     #[test]
     fn the_default_coefficients_pass_the_signal_through() {
         let mut element = AudioIirFilter::new();
-        element.configure(&mono()).unwrap();
+        element.configure_pipeline(&mono()).unwrap();
         let mut samples = [0.25f32, -0.5, 0.75];
-        element.filter(&mut samples);
+        element.apply(&mut samples);
         assert_eq!(samples, [0.25, -0.5, 0.75]);
     }
 
     #[test]
     fn a_one_pole_follows_its_recurrence() {
         let mut element = AudioIirFilter::new().with_b("0.5").with_a("1,-0.5");
-        element.configure(&mono()).unwrap();
+        element.configure_pipeline(&mono()).unwrap();
         let mut samples = [1.0f32, 0.0, 0.0];
-        element.filter(&mut samples);
+        element.apply(&mut samples);
         // y[n] = 0.5 * x[n] + 0.5 * y[n-1], so an impulse decays by half.
         assert!((samples[0] - 0.5).abs() < 1e-6);
         assert!((samples[1] - 0.25).abs() < 1e-6);
@@ -394,10 +313,10 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         let mut element = AudioIirFilter::new().with_b("0.5").with_a("1,-0.5");
-        element.configure(&stereo).unwrap();
+        element.configure_pipeline(&stereo).unwrap();
         // an impulse on the left only: the right channel stays silent.
         let mut samples = [1.0f32, 0.0, 0.0, 0.0];
-        element.filter(&mut samples);
+        element.apply(&mut samples);
         assert!((samples[0] - 0.5).abs() < 1e-6);
         assert_eq!(samples[1], 0.0);
         assert!((samples[2] - 0.25).abs() < 1e-6);
