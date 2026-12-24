@@ -10,6 +10,7 @@ use g2g_core::{
 use g2g_plugins::h264parse::H264Parse;
 use g2g_plugins::h265parse::H265Parse;
 use g2g_plugins::typefind::elementary_video_caps;
+use g2g_plugins::vp9parse::Vp9Parse;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Description {
@@ -131,6 +132,7 @@ pub(crate) async fn encoded_descriptions(
         in_caps: compressed_descriptions(&sink.packets),
         in_bitstream: match codec {
             VideoCodec::H265 => parsed_descriptions(H265Parse::new(), codec, sink.packets).await,
+            VideoCodec::Vp9 => parsed_descriptions(Vp9Parse::new(), codec, sink.packets).await,
             _ => parsed_descriptions(H264Parse::new(), codec, sink.packets).await,
         },
     }

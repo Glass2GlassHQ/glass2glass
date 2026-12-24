@@ -58,6 +58,7 @@ use crate::mediacodec_common::{
     MAX_OUTPUT_POLLS,
 };
 use crate::scte35::SpliceKeyframes;
+use crate::vui::with_caps_in_vui;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -117,7 +118,8 @@ pub struct MediaCodecEnc {
     width: u32,
     height: u32,
     framerate_caps: Rate,
-    configured: bool,
+    // what the configured input encodes to, `None` until configured
+    coded_caps: Option<Caps>,
     state: Option<CodecState>,
     /// The captured codec-specific data (Annex-B SPS/PPS, or VPS+SPS+PPS for
     /// HEVC), prepended to every key frame.
@@ -159,7 +161,7 @@ impl MediaCodecEnc {
             width: 0,
             height: 0,
             framerate_caps: Rate::Any,
-            configured: false,
+            coded_caps: None,
             state: None,
             csd: Vec::new(),
             last_caps: None,
@@ -387,7 +389,7 @@ impl AsyncElement for MediaCodecEnc {
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
         let codec = self.codec;
         CapsConstraint::DerivedOutput(Box::new(move |input: &Caps| {
-            derive_output_caps(codec, input)
+            CapsSet::from_alternatives(coded_caps(codec, input).into_iter().collect())
         }))
     }
 
@@ -409,7 +411,7 @@ impl AsyncElement for MediaCodecEnc {
         self.height = h;
         self.framerate_caps = framerate;
         self.build_codec()?;
-        self.configured = true;
+        self.coded_caps = coded_caps(self.codec, absolute_caps);
         Ok(ConfigureOutcome::Accepted)
     }
 
@@ -462,9 +464,7 @@ impl AsyncElement for MediaCodecEnc {
         out: &'a mut dyn OutputSink,
     ) -> Self::ProcessFuture<'a> {
         Box::pin(async move {
-            if !self.configured {
-                return Err(G2gError::NotConfigured);
-            }
+            let new_caps = self.coded_caps.clone().ok_or(G2gError::NotConfigured)?;
             let mut encoded = Vec::new();
             self.force_keyframe |= self.splice_keyframes.starts_at(&packet)?;
             match packet {
@@ -516,16 +516,15 @@ impl AsyncElement for MediaCodecEnc {
                 }
             }
 
-            let new_caps =
-                compressed_caps(self.codec, self.width, self.height, &self.framerate_caps);
             if self.last_caps.as_ref() != Some(&new_caps) {
                 out.push(PipelinePacket::CapsChanged(new_caps.clone()))
                     .await?;
-                self.last_caps = Some(new_caps);
+                self.last_caps = Some(new_caps.clone());
             }
             for chunk in encoded {
+                let data = with_caps_in_vui("mediacodecenc", &chunk.data, &new_caps)?;
                 let frame = Frame {
-                    domain: MemoryDomain::System(SystemSlice::from_boxed(chunk.data)),
+                    domain: MemoryDomain::System(SystemSlice::from_boxed(data.into_boxed_slice())),
                     timing: FrameTiming {
                         pts_ns: chunk.pts_ns,
                         dts_ns: chunk.pts_ns,
@@ -586,18 +585,6 @@ fn request_sync_frame(codec: &MediaCodec) -> ndk::media_error::Result<()> {
     codec.set_parameters(params)
 }
 
-fn compressed_caps(codec: VideoCodec, w: u32, h: u32, framerate: &Rate) -> Caps {
-    Caps::CompressedVideo {
-        codec,
-        width: Dim::Fixed(w),
-        height: Dim::Fixed(h),
-        framerate: framerate.clone(),
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
-        pixel_aspect: g2g_core::PixelAspect::Any,
-        alignment: g2g_core::BitstreamAlignment::Unspecified,
-    }
-}
-
 /// Whether `au` (an Annex-B access unit) already begins with a parameter-set NAL,
 /// so the encoder inlined the codec config on this key frame and the captured
 /// `csd` must not be prepended again (avoids duplicate SPS/PPS).
@@ -618,23 +605,26 @@ fn starts_with_parameter_set(codec: VideoCodec, au: &[u8]) -> bool {
     }
 }
 
-fn derive_output_caps(codec: VideoCodec, input: &Caps) -> CapsSet {
-    match input {
-        Caps::RawVideo {
-            format: RawVideoFormat::Nv12,
-            width,
-            height,
-            framerate,
-            ..
-        } => CapsSet::one(Caps::CompressedVideo {
-            codec,
-            width: width.clone(),
-            height: height.clone(),
-            framerate: framerate.clone(),
-            colorimetry: g2g_core::Colorimetry::UNKNOWN,
-            pixel_aspect: g2g_core::PixelAspect::Any,
-            alignment: g2g_core::BitstreamAlignment::Unspecified,
-        }),
-        _ => CapsSet::from_alternatives(Vec::new()),
-    }
+fn coded_caps(codec: VideoCodec, input: &Caps) -> Option<Caps> {
+    let Caps::RawVideo {
+        format: RawVideoFormat::Nv12,
+        width,
+        height,
+        framerate,
+        colorimetry,
+        pixel_aspect,
+        ..
+    } = input
+    else {
+        return None;
+    };
+    Some(Caps::CompressedVideo {
+        codec,
+        width: width.clone(),
+        height: height.clone(),
+        framerate: framerate.clone(),
+        colorimetry: *colorimetry,
+        pixel_aspect: *pixel_aspect,
+        alignment: g2g_core::BitstreamAlignment::Unspecified,
+    })
 }

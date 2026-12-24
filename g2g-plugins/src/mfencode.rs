@@ -78,7 +78,7 @@ use crate::mfcommon::{
     send_drain_command, OutputPull,
 };
 use crate::scte35::SpliceKeyframes;
-use crate::vui::sps_with_vui_head;
+use crate::vui::with_caps_in_vui;
 use g2g_core::caps::framerate_q16_to_fraction;
 use g2g_core::frame::Frame;
 use g2g_core::log::Target;
@@ -659,24 +659,13 @@ impl MfEncode {
         let duration_ns = unsafe { sample.GetSampleDuration() }
             .map(mf_ticks_to_ns)
             .unwrap_or(0);
-        let InputPicture {
-            colorimetry,
-            pixel_aspect,
-            ..
-        } = st.input;
+        let caps = compressed_caps(self.codec, st.input, self.framerate.clone());
         let data = read_sample_bytes(&sample, |access_unit| {
-            sps_with_vui_head(self.codec, access_unit, colorimetry, pixel_aspect)
-        })?
-        .ok_or_else(|| {
-            g2g_error!(
-                Target::category("mfencode"),
-                "cannot write {colorimetry:?} and {pixel_aspect:?} into the encoded SPS"
-            );
-            G2gError::Hardware(HardwareError::Other)
-        })?;
+            with_caps_in_vui("mfencode", access_unit, &caps)
+        })??;
         Ok(OutputStep::Frame(EncodedChunk {
             data,
-            caps: compressed_caps(self.codec, st.input, self.framerate.clone()),
+            caps,
             pts_ns,
             duration_ns,
         }))

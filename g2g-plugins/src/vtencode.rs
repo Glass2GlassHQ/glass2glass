@@ -40,7 +40,7 @@ use objc2_core_foundation::{CFBoolean, CFDictionary, CFRetained, CFString, CFTyp
 type OSStatus = i32;
 use crate::scte35::SpliceKeyframes;
 use crate::videotoolbox_common::{cm_time, cm_time_invalid, cmtime_to_ns};
-use crate::vui::sps_with_vui_head;
+use crate::vui::with_caps_in_vui;
 use objc2_core_media::{
     kCMVideoCodecType_H264, kCMVideoCodecType_HEVC, kCMVideoCodecType_HEVCWithAlpha, CMBlockBuffer,
     CMFormatDescription, CMSampleBuffer, CMTime, CMVideoCodecType,
@@ -309,7 +309,7 @@ impl VtEncode {
         let new_caps = self.coded_caps.clone().ok_or(G2gError::NotConfigured)?;
         // the parameter sets are only in the keyframes
         let access_unit = match e.keyframe {
-            true => with_description(&e.annexb, &new_caps)?,
+            true => with_caps_in_vui("VtEncode", &e.annexb, &new_caps)?.into_boxed_slice(),
             false => e.annexb,
         };
         if self.last_caps.as_ref() != Some(&new_caps) {
@@ -583,26 +583,6 @@ fn coded_caps(session_format: SessionFormat, input: &Caps) -> Option<Caps> {
         colorimetry: session_format.coded_colorimetry(*colorimetry),
         pixel_aspect: *pixel_aspect,
         alignment: g2g_core::BitstreamAlignment::Unspecified,
-    })
-}
-
-fn with_description(access_unit: &[u8], coded_caps: &Caps) -> Result<Box<[u8]>, G2gError> {
-    let Caps::CompressedVideo {
-        codec,
-        colorimetry,
-        pixel_aspect,
-        ..
-    } = coded_caps
-    else {
-        return Err(G2gError::CapsMismatch);
-    };
-    let described = sps_with_vui_head(*codec, access_unit, *colorimetry, *pixel_aspect);
-    described.map(Vec::into_boxed_slice).ok_or_else(|| {
-        g2g_core::g2g_error!(
-            g2g_core::log::Target::category(g2g_core::log::short_type_name::<VtEncode>()),
-            "cannot write {colorimetry:?} and {pixel_aspect:?} into the encoded SPS"
-        );
-        G2gError::Hardware(HardwareError::Other)
     })
 }
 

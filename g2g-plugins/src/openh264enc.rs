@@ -25,6 +25,7 @@ use openh264::{OpenH264API, Timestamp};
 
 use crate::h264parse::H264_MAX_QP;
 use crate::scte35::SpliceKeyframes;
+use crate::vui::with_caps_in_vui;
 
 // gst openh264enc defaults
 const DEFAULT_BITRATE_BPS: u32 = 128_000;
@@ -176,7 +177,7 @@ pub struct OpenH264Enc {
     width: u32,
     height: u32,
     framerate: Rate,
-    // carried on the output caps only, the openh264 crate sets no VUI sample aspect
+    colorimetry: Colorimetry,
     pixel_aspect: PixelAspect,
     encoder: Option<Encoder>,
     slice_count_pending: bool,
@@ -210,6 +211,7 @@ impl OpenH264Enc {
             width: 0,
             height: 0,
             framerate: Rate::Any,
+            colorimetry: Colorimetry::UNKNOWN,
             pixel_aspect: PixelAspect::Any,
             encoder: None,
             slice_count_pending: false,
@@ -237,7 +239,13 @@ impl OpenH264Enc {
         }
     }
 
-    fn output_caps(width: Dim, height: Dim, framerate: Rate, pixel_aspect: PixelAspect) -> Caps {
+    fn output_caps(
+        width: Dim,
+        height: Dim,
+        framerate: Rate,
+        colorimetry: Colorimetry,
+        pixel_aspect: PixelAspect,
+    ) -> Caps {
         let coded = |size: Dim| match size {
             Dim::Fixed(size) => Dim::Fixed(coded_size(size)),
             size => size,
@@ -247,7 +255,7 @@ impl OpenH264Enc {
             width: coded(width),
             height: coded(height),
             framerate,
-            colorimetry: Colorimetry::UNKNOWN,
+            colorimetry,
             pixel_aspect,
             alignment: BitstreamAlignment::AccessUnit,
         }
@@ -338,8 +346,11 @@ impl OpenH264Enc {
             Dim::Fixed(self.width),
             Dim::Fixed(self.height),
             self.framerate.clone(),
+            self.colorimetry,
             self.pixel_aspect,
         );
+        // the openh264 crate has no setting for the VUI
+        let access_unit = with_caps_in_vui("openh264enc", &access_unit, &caps)?;
         let feedback = crate::encoder_base::emit_packets(
             &mut self.caps_sent,
             &mut self.emitted,
@@ -400,12 +411,14 @@ impl AsyncElement for OpenH264Enc {
                 width,
                 height,
                 framerate,
+                colorimetry,
                 pixel_aspect,
                 ..
             } => CapsSet::one(Self::output_caps(
                 width.clone(),
                 height.clone(),
                 framerate.clone(),
+                *colorimetry,
                 *pixel_aspect,
             )),
             _ => CapsSet::from_alternatives(Vec::new()),
@@ -418,6 +431,7 @@ impl AsyncElement for OpenH264Enc {
             width: Dim::Fixed(width),
             height: Dim::Fixed(height),
             framerate,
+            colorimetry,
             pixel_aspect,
             ..
         } = absolute_caps
@@ -432,6 +446,7 @@ impl AsyncElement for OpenH264Enc {
                 enc.width,
                 enc.height,
                 enc.framerate.clone(),
+                enc.colorimetry,
                 enc.pixel_aspect,
             )
         };
@@ -439,6 +454,7 @@ impl AsyncElement for OpenH264Enc {
         self.width = *width;
         self.height = *height;
         self.framerate = framerate.clone();
+        self.colorimetry = *colorimetry;
         self.pixel_aspect = *pixel_aspect;
         if self.encoder.is_none() || previous != picture(self) {
             self.caps_sent = false;
@@ -657,6 +673,7 @@ impl PadTemplates for OpenH264Enc {
                 Dim::Any,
                 Dim::Any,
                 Rate::Any,
+                Colorimetry::UNKNOWN,
                 PixelAspect::Any,
             ))),
         ])
@@ -791,6 +808,7 @@ mod tests {
             Dim::Fixed(WIDTH),
             Dim::Fixed(HEIGHT),
             Rate::Fixed(30 << 16),
+            Colorimetry::UNKNOWN,
             PixelAspect::Any,
         );
         assert!(

@@ -350,6 +350,8 @@ pub mod nalparse;
     test,
     all(target_os = "windows", feature = "mf-decode"),
     all(target_os = "windows", feature = "mf-encode"),
+    all(target_os = "linux", feature = "openh264"),
+    all(target_os = "android", feature = "mediacodec"),
     all(target_os = "macos", feature = "vtencode"),
     all(
         any(target_os = "linux", target_os = "macos", windows),
