@@ -29,7 +29,7 @@ use g2g_core::{
 use crate::ogg::{header_pages_len, OggCodec, OggDemuxer};
 use crate::rtspserver::RtspMessage;
 use crate::textencoding::base64_encode;
-use crate::tlsstream::{tls_stream, DuplexStream};
+use crate::tlsstream::{tls_stream, write_whole, DuplexStream};
 use crate::typefind::elementary_audio_caps;
 use crate::USER_AGENT;
 
@@ -271,9 +271,12 @@ impl IcecastSink {
             Box::new(tcp)
         };
         let request = self.put_request(location, &authority, format);
-        within(self.timeout(), stream.write_all(request.as_bytes()))
-            .await
-            .map_err(connect_failed)?;
+        within(
+            self.timeout(),
+            write_whole(stream.as_mut(), request.as_bytes()),
+        )
+        .await
+        .map_err(connect_failed)?;
         let head = within(self.timeout(), read_response_head(stream.as_mut()))
             .await
             .map_err(connect_failed)?;
@@ -300,18 +303,21 @@ impl IcecastSink {
         if self.connection.is_none() {
             let mut connection = self.connect().await?;
             if self.resend_headers {
-                within(timeout, connection.write_all(&self.stream_headers))
-                    .await
-                    .map_err(|error| {
-                        g2g_error!(self, "cannot resend the stream headers: {error}");
-                        G2gError::Network(NetworkFailure::Stream)
-                    })?;
+                within(
+                    timeout,
+                    write_whole(connection.as_mut(), &self.stream_headers),
+                )
+                .await
+                .map_err(|error| {
+                    g2g_error!(self, "cannot resend the stream headers: {error}");
+                    G2gError::Network(NetworkFailure::Stream)
+                })?;
                 self.resend_headers = false;
             }
             self.connection = Some(connection);
         }
         let connection = self.connection.as_mut().ok_or(G2gError::NotConfigured)?;
-        let Err(error) = within(timeout, connection.write_all(data)).await else {
+        let Err(error) = within(timeout, write_whole(connection.as_mut(), data)).await else {
             return Ok(());
         };
         if !self.auto_reconnect {
@@ -540,5 +546,25 @@ static ICECASTSINK_PROPS: &[PropertySpec] = &[
 impl PadTemplates for IcecastSink {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([PadTemplate::sink(input_caps())])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_frame_a_buffering_stream_holds_back_is_flushed() {
+        const AUDIO: [u8; 100] = [7; 100];
+        let (stream, mut server) = tokio::io::duplex(1024);
+        let mut sink = IcecastSink::new("ice+http://127.0.0.1:1/radio").unwrap();
+        sink.connection = Some(Box::new(tokio::io::BufWriter::new(stream)));
+        sink.send(&AUDIO).await.unwrap();
+        let mut received = [0u8; AUDIO.len()];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut received))
+            .await
+            .expect("the frame arrives with no frame behind it")
+            .unwrap();
+        assert_eq!(received, AUDIO);
     }
 }

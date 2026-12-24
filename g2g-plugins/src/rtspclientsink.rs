@@ -15,7 +15,7 @@ use alloc::vec::Vec;
 
 use std::net::{IpAddr, SocketAddr};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -56,7 +56,7 @@ use crate::sdp::{capture_time_extmap, session_description, stream_control, Sessi
 use crate::servervalidation::{
     ServerValidation, TLS_CA_FILE_PROPERTY, TLS_VALIDATION_FLAGS_PROPERTY,
 };
-use crate::tlsstream::{tls_stream, DuplexStream};
+use crate::tlsstream::{tls_stream, write_whole, DuplexStream};
 use crate::USER_AGENT;
 
 const DEFAULT_RTSP_PORT: u16 = 554;
@@ -196,13 +196,7 @@ impl core::fmt::Debug for ControlConnection {
 
 impl ControlConnection {
     async fn write(&mut self, bytes: &[u8]) -> Result<(), PublishError> {
-        let stream = &mut self.stream;
-        within(self.timeout, async {
-            stream.write_all(bytes).await?;
-            // rustls keeps the records a full socket did not take until the next flush
-            stream.flush().await
-        })
-        .await
+        within(self.timeout, write_whole(self.stream.as_mut(), bytes)).await
     }
 
     // one request and its response, resent once with credentials when the server asks for them
