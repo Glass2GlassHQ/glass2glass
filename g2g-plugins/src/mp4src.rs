@@ -300,7 +300,7 @@ impl SourceLoop for Mp4Src {
             // goes out before the first frame unless a seek's segment did, a stream from 0 has the runner's
             let mut opening_segment = Some(segment).filter(|opening| *opening != Segment::new());
             let mut segment_mode = false;
-            // Stream-time playback has reached (last emitted PTS), so a
+            // Stream-time playback has reached (the end of the last emitted frame), so a
             // non-flushing `accumulate_seek` anchors its running-time base.
             let mut position = 0u64;
             // Reverse playback (M897): a `rate < 0` seek walks the sync samples
@@ -409,7 +409,10 @@ impl SourceLoop for Mp4Src {
                     annexb = prepend_param_sets(&annexb, param_sets, *codec);
                 }
                 need_param_sets = false;
-                position = s.pts_ns;
+                position = match reverse {
+                    true => s.pts_ns,
+                    false => position.max(s.pts_ns.saturating_add(s.duration_ns)),
+                };
                 let frame = Frame {
                     domain: MemoryDomain::System(SystemSlice::from_boxed(
                         annexb.into_boxed_slice(),

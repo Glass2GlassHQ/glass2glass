@@ -47,7 +47,7 @@ use g2g_core::{
 };
 
 use crate::cenc::FileWindow;
-use crate::demuxseek::{decoder_preroll_ns, with_stream_time, Admitted, DemuxSeek};
+use crate::demuxseek::{decoder_preroll_ns, with_stream_time, Admitted, DemuxSeek, SeekUnit};
 use crate::demuxstreams::{confirm_selection, map_ports, take_selection};
 #[cfg(feature = "mp4-cenc")]
 use crate::fmp4::SampleDecrypt;
@@ -527,6 +527,12 @@ const MAX_HELD_FRAGMENT_NS: u64 = 30_000_000_000;
 enum ByteInput {
     Open,
     Ended,
+}
+
+impl SeekUnit for Sample {
+    fn duration_ns(&self) -> u64 {
+        self.duration_ns
+    }
 }
 
 fn track_by_id(tracks: &[TrackHeader], track_id: u32) -> &TrackHeader {
@@ -1816,7 +1822,7 @@ impl Mp4DemuxN {
         out: &mut dyn MultiOutputSink,
     ) -> Result<(), G2gError> {
         for port in 0..self.ports.len() {
-            let last = self.seek.admit_end(port, |sample| sample.duration_ns);
+            let last = self.seek.admit_end(port);
             self.send_admitted(tracks, framerates_q16, port, last, out)
                 .await?;
         }

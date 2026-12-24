@@ -434,12 +434,8 @@ impl WavParse {
             self.data_offset = start.saturating_add(whole_frames as u64);
             let timing = data_timing(start, self.data_offset, format.byte_rate);
             let frame = self.next_frame(samples, timing);
-            // a buffer of samples holds the seek target when it ends after it
-            let admitted_at_ns = match self.seek.is_seeking() {
-                true => timing.pts_ns.saturating_add(timing.duration_ns),
-                false => timing.pts_ns,
-            };
-            push_admitted(self.seek.admit_with_preroll(admitted_at_ns, 0, frame), out).await?;
+            let end_ns = timing.pts_ns.saturating_add(timing.duration_ns);
+            push_admitted(self.seek.admit_samples(timing.pts_ns, end_ns, frame), out).await?;
         }
     }
 

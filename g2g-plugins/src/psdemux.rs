@@ -51,7 +51,7 @@ use crate::access_unit::AccessUnitFramer;
 use crate::audioframe::SyncFrameHeader;
 use crate::avidemux::{audio_caps, pcm_alternatives};
 use crate::dcaparse::DcaHeader;
-use crate::demuxseek::{Admitted, DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{Admitted, DemuxSeek, SeekUnit, SharedSegment, TailRead};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::h264parse::H264Codec;
 use crate::mpeg2video::Mpeg2TimestampSynth;
@@ -1899,6 +1899,12 @@ fn cue_duration_ns(stream: PsStream, data: &[u8]) -> u64 {
         .unwrap_or(0)
 }
 
+impl SeekUnit for PsUnit {
+    fn duration_ns(&self) -> u64 {
+        0
+    }
+}
+
 impl PsUnit {
     fn refined_caps(&self, stream: PsStream) -> Option<Caps> {
         self.lpcm
@@ -2712,7 +2718,7 @@ impl MultiOutputElement for PsDemuxN {
                     self.demux.flush()?;
                     self.route_units(true, out).await?;
                     for port in 0..self.ports.len() {
-                        let last = self.seek.admit_end(port, |_| 0);
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
                     }
                     self.seek

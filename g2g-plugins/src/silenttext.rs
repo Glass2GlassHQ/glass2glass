@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::PipelinePacket;
 
-use crate::demuxseek::DemuxSeek;
+use crate::demuxseek::{DemuxSeek, SeekUnit};
 
 // how far each text port of a fan-out demuxer has been covered by cues and by `Gap`s
 #[derive(Debug)]
@@ -31,7 +31,7 @@ impl SilentTextPorts {
     }
 
     // the cues a seek kept for the port, then the `Gap` to send, none while the port is covered that far
-    pub(crate) fn silent_until<U>(
+    pub(crate) fn silent_until<U: SeekUnit>(
         &mut self,
         port: usize,
         until_ns: u64,

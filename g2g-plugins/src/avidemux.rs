@@ -52,7 +52,7 @@ use crate::avi::{
 use crate::codectag::{
     audio_from_stream_name, audio_stream_name, video_from_stream_name, video_stream_name,
 };
-use crate::demuxseek::{Admitted, DemuxSeek};
+use crate::demuxseek::{Admitted, DemuxSeek, SeekUnit};
 use crate::displayslots::{DisplaySlots, Placed};
 use crate::mpeg4videoparse::has_vol_header;
 use crate::typefind::{container_video_caps, PLACEHOLDER_FRAMERATE};
@@ -575,6 +575,12 @@ impl ChunkEmitter {
             None => emitted.push(unit),
         }
         emitted
+    }
+}
+
+impl SeekUnit for Emitted {
+    fn duration_ns(&self) -> u64 {
+        self.timing.duration_ns
     }
 }
 
@@ -1370,10 +1376,8 @@ impl MultiOutputElement for AviDemuxN {
                             return Ok(());
                         }
                     }
-                    for port in 0..self.ports.len() {
-                        let last = self
-                            .seek
-                            .admit_end(port, |emitted| emitted.timing.duration_ns);
+                    for port in 0..self.port_count() {
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
                     }
                     self.seek

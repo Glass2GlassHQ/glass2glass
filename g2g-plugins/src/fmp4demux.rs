@@ -555,7 +555,7 @@ impl AsyncElement for Fmp4Demux {
                         return Ok(());
                     }
                     self.finish_tile_set(out).await?;
-                    let last = self.seek.admit_end(0, |sample| sample.duration_ns);
+                    let last = self.seek.admit_end(0);
                     self.send_admitted(last, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }

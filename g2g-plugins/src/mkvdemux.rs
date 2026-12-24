@@ -59,7 +59,7 @@ use crate::outputselector::push_to_every_port;
 use crate::streamtags::{tags_packet, HeldTags};
 
 use crate::aacparse::{adts_from_asc, is_raw_aac_config};
-use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SharedSegment};
+use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SeekUnit, SharedSegment};
 use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
 use crate::matroska::{prores_frame_with_header, MatroskaDemuxer, MkvCodec, MkvTrack};
 use crate::openingunits::{OpeningUnits, UnitPlace};
@@ -961,7 +961,7 @@ impl AsyncElement for MkvDemux {
                     // Emit any final frames; the runner's transform arm forwards EOS.
                     self.demux.finish();
                     self.emit_ready(true, out).await?;
-                    let last = self.seek.admit_end(0, |f| f.duration_ns);
+                    let last = self.seek.admit_end(0);
                     let track = Self::selected_track(&self.demux, self.stream, self.track_number);
                     let priming_ns = track.map_or(0, |track| track_priming_ns(&self.demux, track));
                     self.send_admitted(last, priming_ns, out).await?;
@@ -1401,6 +1401,12 @@ fn block_frame(
     #[cfg(feature = "metadata")]
     let frame = crate::codecalpha::with_alpha(frame, alpha);
     Some(frame)
+}
+
+impl SeekUnit for crate::matroska::MkvFrame {
+    fn duration_ns(&self) -> u64 {
+        self.duration_ns
+    }
 }
 
 fn opening_place(frame: &crate::matroska::MkvFrame, tracks: &[u64]) -> Option<UnitPlace> {
@@ -2267,7 +2273,7 @@ impl MultiOutputElement for MkvDemuxN {
                     self.demux.finish();
                     self.route_frames(true, out).await?;
                     for port in 0..self.ports.len() {
-                        let last = self.seek.admit_end(port, |f| f.duration_ns);
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
                     }
                     self.seek

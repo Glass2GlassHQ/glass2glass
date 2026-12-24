@@ -55,7 +55,9 @@ use crate::audioframe::{ac3_header, eac3_access_unit};
 use crate::av1parse::{has_sequence_header, parse_av1c_config};
 use crate::avidemux::{is_pcm, pcm_alternatives};
 use crate::bereader::{take_be_u16, take_be_u32};
-use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{
+    decoder_preroll_ns, Admitted, DemuxSeek, SeekUnit, SharedSegment, TailRead,
+};
 use crate::flacparse::{native_header_from_streaminfo, parse_streaminfo};
 use crate::flv::{
     tail_duration_ns, ConfiguredUnit, FlvCodec, FlvDemuxer, FlvTrack, FlvUnit, LEGACY_AUDIO_TRACK,
@@ -713,7 +715,7 @@ impl AsyncElement for FlvDemux {
                     self.announce_tags();
                     let units = self.demux.take_configured_units();
                     self.emit_units(units, true, out).await?;
-                    let last = self.seek.admit_end(0, |_| 0);
+                    let last = self.seek.admit_end(0);
                     self.send_admitted(last, out).await?;
                     self.seek.end_and_wait_for_seek(out).await?;
                 }
@@ -1084,7 +1086,7 @@ impl MultiOutputElement for FlvDemuxN {
                     let units = self.demux.take_configured_units();
                     self.route_units(units, true, out).await?;
                     for port in 0..self.emitters.len() {
-                        let last = self.seek.admit_end(port, |_| 0);
+                        let last = self.seek.admit_end(port);
                         self.send_admitted(port, last, out).await?;
                     }
                     self.seek
@@ -1097,6 +1099,12 @@ impl MultiOutputElement for FlvDemuxN {
             }
             Ok(())
         })
+    }
+}
+
+impl SeekUnit for ConfiguredUnit {
+    fn duration_ns(&self) -> u64 {
+        0
     }
 }
 

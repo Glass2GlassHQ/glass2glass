@@ -73,7 +73,9 @@ use g2g_core::{
 };
 
 use crate::audioconvert::samples_to_ns;
-use crate::demuxseek::{decoder_preroll_ns, Admitted, DemuxSeek, SharedSegment, TailRead};
+use crate::demuxseek::{
+    decoder_preroll_ns, Admitted, DemuxSeek, SeekUnit, SharedSegment, TailRead,
+};
 use crate::ogg::{
     last_granules, parse_theora_identification, parse_vp8_stream_info, theora_granule_frame_end,
     theora_keyframe, vp8_granule_frame_end, vp8_shows_frame, OggCodec, OggDemuxer,
@@ -180,7 +182,7 @@ impl OggSeekGuess {
     /// what a re-scan from the file start would. Without usable anchors (too
     /// little played, a chained file, headers not yet in hand) it re-scans from
     /// offset `0`.
-    fn poll<U>(&mut self, seek: &mut DemuxSeek<U>, chain: u32, resumable: bool) {
+    fn poll<U: SeekUnit>(&mut self, seek: &mut DemuxSeek<U>, chain: u32, resumable: bool) {
         if seek.is_seeking() {
             return;
         }
@@ -218,7 +220,7 @@ impl OggSeekGuess {
     /// Note where the parse has reached, as the `(byte offset, stream time)`
     /// pair a later seek guess interpolates through. Only while playing
     /// normally: mid-seek the two are not the same position.
-    fn note_anchor<U>(&mut self, seek: &DemuxSeek<U>, demux: &OggDemuxer, time_ns: u64) {
+    fn note_anchor<U: SeekUnit>(&mut self, seek: &DemuxSeek<U>, demux: &OggDemuxer, time_ns: u64) {
         if seek.is_seeking() || demux.chain() != 0 {
             return;
         }
@@ -235,7 +237,7 @@ impl OggSeekGuess {
     /// Whether a landing that cannot serve the seek has been reached: it left
     /// the physical stream that was resumed (a chained file), or it is scanning
     /// through a region with no parseable page.
-    fn landing_lost<U>(
+    fn landing_lost<U: SeekUnit>(
         &self,
         seek: &DemuxSeek<U>,
         demux: &OggDemuxer,
@@ -262,7 +264,7 @@ impl OggSeekGuess {
     /// corrected guess possible (the same interpolation against a true point
     /// this time). Otherwise, and after the correction, re-scan from the file
     /// start, which always works.
-    fn reseek<U>(&mut self, seek: &mut DemuxSeek<U>, landed: Option<u64>) {
+    fn reseek<U: SeekUnit>(&mut self, seek: &mut DemuxSeek<U>, landed: Option<u64>) {
         let target_ns = self.guess.target_ns;
         let corrected = match (self.guess.landing, landed, self.anchor_first) {
             (Some(landing), Some(at), Some(first)) if self.guess.attempts < MAX_GUESSES => {
@@ -304,6 +306,12 @@ impl OggSeekGuess {
             guess: self.guess,
             ..Self::default()
         };
+    }
+}
+
+impl SeekUnit for (Vec<u8>, FrameTiming) {
+    fn duration_ns(&self) -> u64 {
+        self.1.duration_ns
     }
 }
 
@@ -1368,7 +1376,7 @@ impl AsyncElement for OggDemux {
                     }
                     // Emit any final packets; the runner's transform arm forwards EOS.
                     self.emit_ready(out).await?;
-                    let last = self.seek.admit_end(0, |(_, timing)| timing.duration_ns);
+                    let last = self.seek.admit_end(0);
                     self.send_admitted(last, out).await?;
                     if self.seek.takes_seeks_after_end() {
                         out.push(PipelinePacket::Eos).await?;
@@ -1572,6 +1580,12 @@ struct OggUnit {
     opens_at_ns: u64,
     // the decoder needs the in-band codec config whatever the seek target
     config: bool,
+}
+
+impl SeekUnit for OggUnit {
+    fn duration_ns(&self) -> u64 {
+        self.timing.duration_ns
+    }
 }
 
 fn video_frames_to_ns(frames: u64, numerator: u32, denominator: u32) -> u64 {
@@ -2113,7 +2127,7 @@ impl MultiOutputElement for OggDemuxN {
             }
             if ended {
                 for port in 0..self.ports.len() {
-                    let last = self.seek.admit_end(port, |unit| unit.timing.duration_ns);
+                    let last = self.seek.admit_end(port);
                     self.send_admitted(port, last, out).await?;
                 }
                 self.seek
