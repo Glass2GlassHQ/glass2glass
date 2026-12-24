@@ -401,7 +401,7 @@ fn dmabufsrc_waits_until_it_can_accept() {
         let sender = || {
             let sender = UnixStream::connect(&path).unwrap();
             sender.shutdown(Shutdown::Write).unwrap();
-            sender.into()
+            OwnedFd::from(sender)
         };
         waits_until_it_can_accept(discover(source), sender).await;
     });
