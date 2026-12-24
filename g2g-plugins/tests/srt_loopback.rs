@@ -995,3 +995,52 @@ async fn keep_listening_refuses_a_caller_with_the_wrong_key_and_takes_the_next()
         assert_eq!(log.events, expected);
     }
 }
+
+#[derive(Default)]
+struct FirstDelivery {
+    at: Option<std::time::Instant>,
+    reported_latency_ns: Vec<u64>,
+}
+
+impl OutputSink for FirstDelivery {
+    fn latency_changed(&mut self, latency: g2g_core::query::LatencyReport) {
+        self.reported_latency_ns.push(latency.min_ns);
+    }
+
+    fn poll_push(
+        &mut self,
+        _cx: &mut core::task::Context<'_>,
+        packet_slot: &mut Option<PipelinePacket>,
+    ) -> core::task::Poll<Result<PushOutcome, G2gError>> {
+        if let Some(PipelinePacket::DataFrame(_)) = packet_slot.take() {
+            self.at.get_or_insert_with(std::time::Instant::now);
+        }
+        core::task::Poll::Ready(Ok(PushOutcome::Accepted))
+    }
+}
+
+#[tokio::test]
+async fn srtsrc_holds_packets_for_the_larger_latency_of_the_two_ends() {
+    const CALLER_LATENCY_MS: u16 = 8 * LATENCY_MS;
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(1);
+    let mut delivery = FirstDelivery::default();
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{listener_addr}?latency={CALLER_LATENCY_MS}"));
+        let called = std::time::Instant::now();
+        send_tagged(&mut sink, 0).await.expect("send");
+        (called, sink)
+    };
+    let (result, (called, _sink)) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut delivery), caller)
+    })
+    .await
+    .expect("delivers within the timeout");
+    assert_eq!(result, Ok(1));
+    let caller_latency = std::time::Duration::from_millis(CALLER_LATENCY_MS.into());
+    let held = delivery.at.expect("a payload") - called;
+    assert!(held >= caller_latency, "held for {held:?}");
+    let caller_latency_ns = caller_latency.as_nanos() as u64;
+    assert_eq!(delivery.reported_latency_ns, [caller_latency_ns]);
+    assert_eq!(src.latency().min_ns, caller_latency_ns);
+}

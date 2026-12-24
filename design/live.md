@@ -1347,6 +1347,9 @@ order, skipping gaps no sender will fill. A libsrt sender shuts down right
 after its last packet, and libsrt's receiver and gst's srtsrc drop that last
 latency's worth.
 
+Both ends apply the larger of the two latencies in the handshake. `SrtSrc`
+reports it as its latency once a caller connects.
+
 `SrtSrc` ends a connection after 5 s without a packet from the peer, libsrt's
 `SRTO_PEERIDLETIMEO` default, and fails the run with a network error, where gst's
 listener posts a warning and ends the stream. With `keep-listening`, a SHUTDOWN or

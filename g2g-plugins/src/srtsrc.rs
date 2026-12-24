@@ -72,6 +72,8 @@ enum CallerEnd {
 pub struct SrtSrc {
     bind: SocketAddr,
     latency_ms: u16,
+    // `None` before the first connection
+    negotiated_latency_ms: Option<u16>,
     frame_limit: u64,
     passphrase: Option<String>,
     keep_listening: bool,
@@ -93,6 +95,7 @@ impl SrtSrc {
         Self {
             bind,
             latency_ms: DEFAULT_LATENCY_MS,
+            negotiated_latency_ms: None,
             frame_limit: u64::MAX,
             passphrase: None,
             keep_listening: false,
@@ -181,7 +184,8 @@ impl SourceLoop for SrtSrc {
         Self: 'a;
 
     fn latency(&self) -> LatencyReport {
-        LatencyReport::live(u64::from(self.latency_ms) * 1_000_000, None)
+        let latency_ms = self.negotiated_latency_ms.unwrap_or(self.latency_ms);
+        LatencyReport::live(u64::from(latency_ms) * 1_000_000, None)
     }
 
     fn intercept_caps<'a>(&'a mut self) -> Self::CapsFuture<'a> {
@@ -397,6 +401,8 @@ impl SourceLoop for SrtSrc {
                     out.push(PipelinePacket::CapsChanged(mpegts_caps())).await?;
                     first_caller = false;
                 }
+                self.negotiated_latency_ms = Some(handshake.latency_ms());
+                out.latency_changed(self.latency());
                 let connected = socket.as_ref().ok_or(G2gError::NotConfigured)?;
                 let end = self
                     .receive_caller(connected, &mut handshake, peer, crypto, out, &mut emitted)
@@ -580,7 +586,7 @@ impl SrtSrc {
         let mut receiver = SrtReceiver::new();
         // Hold packets back to the advertised latency (TSBPD): the negotiated
         // delay smooths network jitter into a steady output stream.
-        receiver.set_tsbpd((self.latency_ms as u32) * 1000);
+        receiver.set_tsbpd(u32::from(handshake.latency_ms()) * 1000);
         if handshake.peer_marks_retransmissions() {
             receiver.set_loss_max_ttl(self.loss_max_ttl);
         }
