@@ -24,10 +24,11 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use g2g_core::log::{short_type_name, Target};
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use g2g_core::{
-    pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet,
-    ChannelLayout, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, OutputSink,
+    g2g_warn, pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint,
+    CapsSet, ChannelLayout, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, OutputSink,
     PadTemplate, PadTemplates, PipelinePacket, ANY_CHANNELS,
 };
 
@@ -118,18 +119,29 @@ impl VorbisDec {
     }
 
     /// Decode one Vorbis packet to interleaved PCM (empty for the
-    /// stream-priming first packet, whose window has no predecessor).
-    fn decode(&mut self, packet: &[u8]) -> Result<DecodedPcm, G2gError> {
+    /// stream-priming first packet, whose window has no predecessor), `None` for a
+    /// damaged one.
+    fn decode(&mut self, packet: &[u8]) -> Result<Option<DecodedPcm>, G2gError> {
         let dec = self.dec.as_mut().ok_or(G2gError::NotConfigured)?;
-        let decoded = decode_to_s16(dec, packet)
-            .map_err(|_| G2gError::Hardware(g2g_core::HardwareError::Other))?;
+        let decoded = match decode_to_s16(dec, packet) {
+            Ok(decoded) => decoded,
+            // the ffmpeg CLI logs a packet its decoder rejects and decodes on
+            Err(error) => {
+                g2g_warn!(
+                    Target::category(short_type_name::<Self>()),
+                    "skipped a {}-byte packet symphonia rejects: {error}",
+                    packet.len()
+                );
+                return Ok(None);
+            }
+        };
         // symphonia already permutes the Vorbis order into this layout's interleave order
         let channel_layout = vorbis_layout(decoded.channels)
             .map_or(g2g_core::ChannelLayout::UNSPECIFIED, |(layout, _)| layout);
-        Ok(DecodedPcm {
+        Ok(Some(DecodedPcm {
             channel_layout,
             ..decoded
-        })
+        }))
     }
 }
 
@@ -226,7 +238,9 @@ impl AsyncElement for VorbisDec {
                         self.build_decoder(&setup)?;
                         return Ok(());
                     }
-                    let mut decoded = self.decode(slice)?;
+                    let Some(mut decoded) = self.decode(slice)? else {
+                        return Ok(());
+                    };
                     // The first audio packet primes the overlap window and
                     // decodes to nothing; consume it without an empty frame.
                     if decoded.pcm.is_empty() {

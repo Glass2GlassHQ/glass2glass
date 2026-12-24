@@ -906,7 +906,22 @@ impl AsyncElement for SvtJpegXsDec {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let pixels = self.decode_one(slice)?;
+                    let pixels = match self.decode_one(slice) {
+                        Ok(pixels) => pixels,
+                        // the ffmpeg CLI logs a picture its decoder rejects and decodes on
+                        Err(_) if self.caps_sent => {
+                            g2g_core::g2g_warn!(
+                                g2g_core::log::Target::category(g2g_core::log::short_type_name::<
+                                    Self,
+                                >(
+                                )),
+                                "skipped a {}-byte picture SVT-JPEG-XS rejects",
+                                slice.len()
+                            );
+                            return Ok(());
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if !self.caps_sent {
                         let caps = Caps::RawVideo {
                             format: self.layout.format,

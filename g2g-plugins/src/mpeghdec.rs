@@ -10,12 +10,13 @@ use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
+use g2g_core::log::{short_type_name, Target};
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
-    pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet,
-    ChannelLayout, ChannelPosition, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError,
-    HardwareError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Segment,
+    g2g_warn, pcm_caps_any_rate_and_channels, AsyncElement, AudioFormat, Caps, CapsConstraint,
+    CapsSet, ChannelLayout, ChannelPosition, ConfigureOutcome, ElementMetadata, FrameTiming,
+    G2gError, HardwareError, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError,
+    PropKind, PropValue, PropertySpec, Segment,
 };
 
 use crate::mhas::{access_units_duration_ns, MhasAccessUnit, MhasFramer};
@@ -371,7 +372,18 @@ impl MpeghDec {
             }
         }
         let decoder = self.opened_decoder()?;
-        decoder.process(&access_unit.data, pts_ns)?;
+        if let Err(error) = decoder.process(&access_unit.data, pts_ns) {
+            if decoder.sample_rate.is_none() {
+                return Err(error);
+            }
+            // the ffmpeg CLI logs an access unit its decoder rejects and decodes on
+            g2g_warn!(
+                Target::category(short_type_name::<Self>()),
+                "skipped a {}-byte access unit mpeghdec rejects",
+                access_unit.data.len()
+            );
+            return Ok(());
+        }
         let blocks = decoder.take_samples()?;
         if let Some(sample_rate) = decoder.sample_rate {
             self.next_untimed_pts_ns =

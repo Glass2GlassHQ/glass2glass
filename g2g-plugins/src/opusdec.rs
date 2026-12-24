@@ -58,11 +58,13 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
+use g2g_core::log::{short_type_name, Target};
 use g2g_core::time::{ns_to_ticks, ticks_to_ns};
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ChannelLayout, ConfigureOutcome,
-    ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PropError, PropKind, PropValue, PropertySpec, Segment, ANY_CHANNELS, ANY_SAMPLE_RATE,
+    g2g_warn, AsyncElement, AudioFormat, Caps, CapsConstraint, CapsSet, ChannelLayout,
+    ConfigureOutcome, ElementMetadata, FrameTiming, G2gError, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Segment,
+    ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
 use opusic_sys as ffi;
@@ -200,8 +202,18 @@ impl MultistreamDecoder {
         }
     }
 
+    // no samples for a damaged packet, which the ffmpeg CLI logs and decodes on from
     fn checked_samples(decoded: i32) -> Result<usize, G2gError> {
-        usize::try_from(decoded).map_err(|_| G2gError::CapsMismatch)
+        match decoded {
+            ffi::OPUS_INVALID_PACKET | ffi::OPUS_INTERNAL_ERROR => {
+                g2g_warn!(
+                    Target::category(short_type_name::<OpusDec>()),
+                    "skipped a packet libopus rejects with error {decoded}"
+                );
+                Ok(0)
+            }
+            _ => usize::try_from(decoded).map_err(|_| G2gError::CapsMismatch),
+        }
     }
 }
 
@@ -465,30 +477,36 @@ impl OpusDec {
     /// Decode `opus` (or conceal a lost packet, see [`decode`](Self::decode))
     /// and serialize only the valid window (see
     /// [`valid_window`](Self::valid_window)) to little-endian bytes of the
-    /// negotiated output format.
+    /// negotiated output format. `None` for a damaged packet.
     fn decode_trimmed(
         &mut self,
         opus: Option<&[u8]>,
         capacity: usize,
         keep: Option<u64>,
         fec: bool,
-    ) -> Result<Vec<u8>, G2gError> {
+    ) -> Result<Option<Vec<u8>>, G2gError> {
         if self.out_format == AudioFormat::PcmF32Le {
             let (pcm, per_channel) = self.decode_f32(opus, capacity, fec)?;
+            if per_channel == 0 {
+                return Ok(None);
+            }
             let (start_i, end_i) = self.valid_window(per_channel, keep);
             let mut bytes = Vec::with_capacity((end_i - start_i) * 4);
             for &s in &pcm[start_i..end_i] {
                 bytes.extend_from_slice(&s.to_le_bytes());
             }
-            return Ok(bytes);
+            return Ok(Some(bytes));
         }
         let (pcm, per_channel) = self.decode(opus, capacity, fec)?;
+        if per_channel == 0 {
+            return Ok(None);
+        }
         let (start_i, end_i) = self.valid_window(per_channel, keep);
         let mut bytes = Vec::with_capacity((end_i - start_i) * 2);
         for &s in &pcm[start_i..end_i] {
             bytes.extend_from_slice(&s.to_le_bytes());
         }
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     /// Bytes one interleaved sample of every channel occupies in the output.
@@ -546,16 +564,13 @@ impl OpusDec {
         let mut done = 0;
         while done < concealed {
             let want = chunk.min(concealed - done);
-            pcm.extend_from_slice(&self.decode_trimmed(None, want as usize, None, false)?);
+            let concealment = self.decode_trimmed(None, want as usize, None, false)?;
+            pcm.extend(concealment.into_iter().flatten());
             done += want;
         }
         if recovered > 0 {
-            pcm.extend_from_slice(&self.decode_trimmed(
-                Some(next),
-                recovered as usize,
-                None,
-                true,
-            )?);
+            let copy = self.decode_trimmed(Some(next), recovered as usize, None, true)?;
+            pcm.extend(copy.into_iter().flatten());
         }
         Ok(Some((kept_pts_ns, pcm)))
     }
@@ -807,6 +822,17 @@ impl AsyncElement for OpusDec {
                             .await?;
                         }
                     }
+                    let keep = duration_to_samples(frame.timing.duration_ns);
+                    let kept_pts_ns = frame
+                        .timing
+                        .pts_ns
+                        .saturating_add(ticks_to_ns(self.pre_skip_left(), OPUS_RATE_HZ));
+                    let decoded =
+                        self.decode_trimmed(Some(slice), MAX_FRAME_SAMPLES, keep, false)?;
+                    // the timeline stays put, so concealment fills a damaged packet as a lost one
+                    let Some(pcm) = decoded else {
+                        return Ok(());
+                    };
                     // The coded duration, not the trimmed one: a container
                     // advances the next packet's PTS by the whole frame.
                     self.prev_samples = u64::from(packet_samples(slice));
@@ -816,13 +842,6 @@ impl AsyncElement for OpusDec {
                             .pts_ns
                             .saturating_add(ticks_to_ns(self.prev_samples, OPUS_RATE_HZ)),
                     );
-
-                    let keep = duration_to_samples(frame.timing.duration_ns);
-                    let kept_pts_ns = frame
-                        .timing
-                        .pts_ns
-                        .saturating_add(ticks_to_ns(self.pre_skip_left(), OPUS_RATE_HZ));
-                    let pcm = self.decode_trimmed(Some(slice), MAX_FRAME_SAMPLES, keep, false)?;
                     // A frame fully inside the pre-skip window trims to nothing;
                     // consume it without emitting an empty PCM frame.
                     if pcm.is_empty() {

@@ -44,16 +44,18 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
+use g2g_core::log::{short_type_name, Target};
 use g2g_core::{
-    AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim,
-    ElementMetadata, G2gError, Interlace, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
-    PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment, VideoCodec,
+    g2g_warn, AsyncElement, BitstreamAlignment, Caps, CapsConstraint, CapsSet, ConfigureOutcome,
+    Dim, ElementMetadata, G2gError, HardwareError, Interlace, OutputSink, PadTemplate,
+    PadTemplates, PipelinePacket, PropError, PropKind, PropValue, PropertySpec, Rate,
+    RawVideoFormat, Segment, VideoCodec,
 };
 
 use zune_jpeg::zune_core::bytestream::ZCursor;
 use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
-use zune_jpeg::JpegDecoder;
+use zune_jpeg::{errors::DecodeErrors, JpegDecoder};
 
 use crate::stillframe::{
     append_default_jpeg_huffman_tables, jpeg_field_pair, jpeg_geometry, jpeg_header_segments,
@@ -147,6 +149,8 @@ pub struct MjpegDec {
     upstream_field_pair: bool,
     sequence: u64,
     configured: bool,
+    // a picture of these caps has decoded, so a later failure is damage and not the format
+    format_decodes: bool,
     segment: Segment,
 }
 
@@ -169,6 +173,7 @@ impl MjpegDec {
             upstream_field_pair: false,
             sequence: 0,
             configured: false,
+            format_decodes: false,
             segment: Segment::new(),
         }
     }
@@ -283,8 +288,9 @@ impl MjpegDec {
         ))]
         if decoded.is_err() {
             // zune-jpeg rejects some JPEGs libavcodec decodes, such as 12-bit samples or a sampling factor of 3
-            let (rgba, w, h) = decode_libavcodec_rgba(&jpeg)?;
-            return Ok((self.rgba_to_out(rgba, w, h)?, w, h));
+            if let Ok((rgba, w, h)) = decode_libavcodec_rgba(&jpeg) {
+                return Ok((self.rgba_to_out(rgba, w, h)?, w, h));
+            }
         }
         decoded
     }
@@ -301,7 +307,7 @@ impl MjpegDec {
                 if w % 2 != 0 || h % 2 != 0 {
                     return Err(G2gError::CapsMismatch);
                 }
-                let ycbcr = dec.decode().map_err(|_| G2gError::CapsMismatch)?;
+                let ycbcr = dec.decode().map_err(scan_error)?;
                 return Ok((ycbcr_to_i420(&ycbcr, w as usize, h as usize)?, w, h));
             }
         }
@@ -311,7 +317,7 @@ impl MjpegDec {
         if dec.input_colorspace() == Some(ColorSpace::RGB) {
             return self.decode_zune_rgb(jpeg);
         }
-        let rgba = dec.decode().map_err(|_| G2gError::CapsMismatch)?;
+        let rgba = dec.decode().map_err(scan_error)?;
         let info = dec.info().ok_or(G2gError::CapsMismatch)?;
         let (w, h) = (info.width as u32, info.height as u32);
         Ok((self.rgba_to_out(rgba, w, h)?, w, h))
@@ -321,7 +327,7 @@ impl MjpegDec {
     fn decode_zune_rgb(&self, jpeg: &[u8]) -> Result<(Vec<u8>, u32, u32), G2gError> {
         let opts = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGB);
         let mut dec = JpegDecoder::new_with_options(ZCursor::new(jpeg), opts);
-        let rgb = dec.decode().map_err(|_| G2gError::CapsMismatch)?;
+        let rgb = dec.decode().map_err(scan_error)?;
         let info = dec.info().ok_or(G2gError::CapsMismatch)?;
         let (w, h) = (info.width as u32, info.height as u32);
         let rgba = crate::videoconvert::convert(
@@ -438,6 +444,14 @@ fn decode_libavcodec_rgba(jpeg: &[u8]) -> Result<(Vec<u8>, u32, u32), G2gError> 
     Ok((pixels, w, h))
 }
 
+// zune-jpeg refuses most formats it does not take in the headers, and arithmetic coding only here
+fn scan_error(error: DecodeErrors) -> G2gError {
+    match error {
+        DecodeErrors::Unsupported(_) => G2gError::CapsMismatch,
+        _ => G2gError::Hardware(HardwareError::Other),
+    }
+}
+
 /// How the decoded samples map to colour. A JFIF file is full-range BT.601 over
 /// sRGB ([`Colorimetry::JPEG`](g2g_core::Colorimetry::JPEG)); the RGBA route ends
 /// in sRGB's identity "matrix", and the I420 route deliberately scales to the
@@ -552,6 +566,7 @@ impl AsyncElement for MjpegDec {
             return Err(G2gError::CapsMismatch);
         }
         self.adopt_upstream_caps(absolute_caps);
+        self.format_decodes = false;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
     }
@@ -652,7 +667,22 @@ impl AsyncElement for MjpegDec {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let picture = self.decode_access_unit(slice)?;
+                    let picture = match self.decode_access_unit(slice) {
+                        Ok(picture) => picture,
+                        Err(G2gError::CapsMismatch) if !self.format_decodes => {
+                            return Err(G2gError::CapsMismatch);
+                        }
+                        // the ffmpeg CLI logs a picture its decoder rejects and decodes on
+                        Err(_) => {
+                            g2g_warn!(
+                                Target::category(short_type_name::<Self>()),
+                                "skipped a {}-byte picture that does not decode",
+                                slice.len()
+                            );
+                            return Ok(());
+                        }
+                    };
+                    self.format_decodes = true;
                     let caps = self.output_caps(&picture);
                     if self.declared_caps.as_ref() != Some(&caps) {
                         out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
