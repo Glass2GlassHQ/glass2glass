@@ -39,6 +39,7 @@ const VARIANTS: &[&str] = &[
     "audioiirfilter a=1,-0.9 b=0.1",
     "audioresample samplerate=32000",
     "deinterleave channel=0",
+    "equalizer-3bands band1=12",
     "interlace field-pattern=2:3",
     "rawaudioparse sample-rate=48000 num-channels=2",
     "rawvideoparse format=nv12 width=64 height=48",
@@ -281,6 +282,12 @@ const KNOWN: &[Known<Scenario>] = &[
     known(
         "combdetect",
         Scenario::PlayAgainAfterEos,
+        Every,
+        Deliberate(KeepsHistory),
+    ),
+    known(
+        "equalizer-3bands band1=12",
+        Scenario::SegmentBack,
         Every,
         Deliberate(KeepsHistory),
     ),

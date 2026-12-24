@@ -205,6 +205,10 @@ impl AsyncElement for Equalizer3Bands {
                     self.configure(&c)?;
                     out.push(PipelinePacket::CapsChanged(c)).await?;
                 }
+                PipelinePacket::Flush => {
+                    self.cascade.reset();
+                    out.push(PipelinePacket::Flush).await?;
+                }
                 PipelinePacket::Eos => {}
                 other => {
                     out.push(other).await?;
