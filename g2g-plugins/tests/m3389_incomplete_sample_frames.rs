@@ -92,6 +92,41 @@ fn an_incomplete_last_frame_of_a_buffer_is_dropped() {
     }
 }
 
+#[test]
+fn a_sample_split_between_two_buffers_is_whole_in_the_file() {
+    let whole = samples();
+    for name in ["aiffmux", "avmux_au", "wavenc"] {
+        let file = output(name, std::slice::from_ref(&whole));
+        for length in [961, 962, 963] {
+            let split: Vec<Vec<u8>> = whole.chunks(length).map(<[u8]>::to_vec).collect();
+            assert!(
+                output(name, &split) == file,
+                "{name} in {length} byte buffers"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_flush_drops_the_sample_that_was_not_finished() {
+    let whole = samples();
+    let mut element = default_registry().make_element("avmux_au").unwrap();
+    let caps = audio_caps(AudioFormat::PcmS16Le, CHANNELS, RATE);
+    element.configure_pipeline(&caps).unwrap();
+    let data = |bytes: &[u8]| {
+        PipelinePacket::DataFrame(Frame::from_system_bytes(
+            bytes.to_vec(),
+            FrameTiming::default(),
+            0,
+        ))
+    };
+    let mut sink = CollectSink::default();
+    for packet in [data(&[0x55]), PipelinePacket::Flush, data(&whole)] {
+        push(element.as_mut(), &mut sink, packet);
+    }
+    assert_eq!(payload(&sink), output("avmux_au", &[whole]));
+}
+
 #[tokio::test]
 async fn audiointerleave_drops_an_incomplete_last_sample() {
     let mut element = AudioInterleave::new(1);

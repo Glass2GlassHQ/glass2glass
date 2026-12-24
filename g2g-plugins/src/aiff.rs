@@ -759,18 +759,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mux_rejects_a_partial_sample_frame_before_writing() {
+    async fn mux_drops_the_bytes_of_an_unfinished_last_sample() {
         let mut mux = AiffMux::new();
         mux.configure_pipeline(&audio(AudioFormat::PcmS16Le, 2, 8_000))
             .unwrap();
         let mut output = CollectSink::default();
-        let result = mux
-            .process(
-                PipelinePacket::DataFrame(frame(alloc::vec![0, 1, 2])),
-                &mut output,
-            )
-            .await;
-        assert!(matches!(result, Err(G2gError::CapsMismatch)));
-        assert!(output.packets.is_empty());
+        let samples = PipelinePacket::DataFrame(frame(alloc::vec![0, 1, 2, 3, 4]));
+        for packet in [samples, PipelinePacket::Eos] {
+            mux.process(packet, &mut output).await.unwrap();
+        }
+        let file = data_bytes(&output.packets);
+        assert!(file.ends_with(&[1, 0, 3, 2]));
     }
 }
