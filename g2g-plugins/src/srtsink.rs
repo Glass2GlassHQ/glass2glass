@@ -35,6 +35,7 @@ use crate::abortondrop::AbortOnDrop;
 use crate::bytestream::{mpegts_caps, TS_DATAGRAM_PAYLOAD};
 use crate::filesink::io_err;
 use crate::mux::FirstSegmentTimeline;
+use crate::sendtimestamps::SendTimestamps;
 use crate::srt::{self, LiveCc, SrtHandshake, SrtSender, CC_DEFAULT_OVERHEAD};
 use crate::srtcrypto::{AesKeySize, SrtCrypto, KM_KK_EVEN};
 use crate::srturi::{bind_toward, parse_host, parse_srt_uri, SrtMode, SrtPeer};
@@ -61,33 +62,6 @@ const ACK_POLL_NS: u64 = 5_000_000;
 // libsrt sends a keepalive after this long without another packet
 const KEEPALIVE_INTERVAL_NS: u64 = 1_000_000_000;
 
-// the srt timestamps of a connection's frames, which count from its first frame
-#[derive(Debug, Default)]
-struct FrameClock {
-    first_sent_at_ns: Option<u64>,
-    // the pts of the first timed frame and the timestamp it was sent with
-    first_pts_ns: Option<(u64, u64)>,
-    timestamp_ns: u64,
-    // how far the last timestamp is ahead of the clock, which delays its delivery
-    ahead_ns: u64,
-}
-
-impl FrameClock {
-    fn advance(&mut self, pts_ns: Option<u64>, now_ns: u64) {
-        let since_first_ns = now_ns - *self.first_sent_at_ns.get_or_insert(now_ns);
-        let from_pts_ns = pts_ns.map(|pts_ns| {
-            let (first_pts_ns, first_timestamp_ns) =
-                *self.first_pts_ns.get_or_insert((pts_ns, since_first_ns));
-            first_timestamp_ns + pts_ns.saturating_sub(first_pts_ns)
-        });
-        // byte sources stamp every frame 0, and a receiver skips each gap whose next packet has an old timestamp
-        self.timestamp_ns = from_pts_ns
-            .filter(|&timestamp_ns| timestamp_ns > self.timestamp_ns)
-            .unwrap_or(self.timestamp_ns.max(since_first_ns));
-        self.ahead_ns = self.timestamp_ns.saturating_sub(since_first_ns);
-    }
-}
-
 /// A mid-stream rekey KM awaiting the peer's KMRSP. Retransmitted on a timer
 /// until acknowledged (or [`KM_MAX_RETRANSMITS`] is reached).
 #[derive(Debug)]
@@ -106,7 +80,9 @@ struct SrtLink {
     mode: SrtMode,
     handshake: SrtHandshake,
     sender: SrtSender,
-    clock: FrameClock,
+    timestamps: SendTimestamps,
+    // how far the last frame's timestamp was ahead of the clock, which delays its delivery
+    ahead_ns: u64,
     pending_km: Option<PendingKm>,
     km_retransmits: u64,
     connected_at_ns: u64,
@@ -117,9 +93,14 @@ struct SrtLink {
 }
 
 impl SrtLink {
+    fn start_frame(&mut self, pts_ns: Option<u64>, now_ns: u64) {
+        self.timestamps.advance(pts_ns, now_ns);
+        self.ahead_ns = self.timestamps.ahead_ns(now_ns);
+    }
+
     fn send(&mut self, payload: &[u8]) -> Vec<u8> {
         self.last_sent_ns = g2g_core::metrics::monotonic_ns();
-        let timestamp = (self.clock.timestamp_ns / 1000) as u32;
+        let timestamp = (self.timestamps.last_ns() / 1000) as u32;
         self.sender.send(payload, timestamp)
     }
 
@@ -195,7 +176,7 @@ impl SrtLink {
             return Err(G2gError::Network(NetworkFailure::Stream));
         }
         self.sender = new_sender(&self.handshake, self.handshake.stream_key()?);
-        self.clock = FrameClock::default();
+        self.timestamps = SendTimestamps::default();
         self.pending_km = None;
         self.connected_at_ns = self.last_peer_packet_ns;
         Ok(())
@@ -582,7 +563,8 @@ impl SrtSink {
             mode: self.mode,
             sender: new_sender(&hs, crypto),
             handshake: hs,
-            clock: FrameClock::default(),
+            timestamps: SendTimestamps::default(),
+            ahead_ns: 0,
             pending_km: None,
             km_retransmits: 0,
             connected_at_ns,
@@ -605,7 +587,7 @@ impl SrtSink {
 
     async fn send_frame(&mut self, bytes: &[u8], pts_ns: Option<u64>) -> Result<(), G2gError> {
         let now_ns = g2g_core::metrics::monotonic_ns();
-        self.connection()?.link().clock.advance(pts_ns, now_ns);
+        self.connection()?.link().start_frame(pts_ns, now_ns);
         // Fragment the TS byte stream into SRT payloads (7 TS packets).
         for payload in bytes.chunks(TS_DATAGRAM_PAYLOAD) {
             let connection = self.connection.as_ref().ok_or(G2gError::NotConfigured)?;
@@ -679,7 +661,7 @@ impl SrtSink {
             let connection = self.connection()?;
             let link = connection.link();
             core::time::Duration::from_millis(link.handshake.latency_ms().into())
-                + core::time::Duration::from_nanos(link.clock.ahead_ns)
+                + core::time::Duration::from_nanos(link.ahead_ns)
         };
         tokio::time::sleep(held).await;
         Ok(())
@@ -1007,40 +989,5 @@ impl AsyncElement for SrtSink {
 impl PadTemplates for SrtSink {
     fn pad_templates() -> Vec<PadTemplate> {
         Vec::from([PadTemplate::sink(CapsSet::one(mpegts_caps()))])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frame_timestamps_follow_the_pts_or_the_clock_when_it_stands_still() {
-        const MS: u64 = 1_000_000;
-        const CONNECTED_AT_MS: u64 = 5_000;
-        let timestamps_ms = |frames: &[(Option<u64>, u64)]| -> Vec<u64> {
-            let mut clock = FrameClock::default();
-            frames
-                .iter()
-                .map(|&(pts_ms, sent_ms)| {
-                    clock.advance(pts_ms.map(|ms| ms * MS), (CONNECTED_AT_MS + sent_ms) * MS);
-                    clock.timestamp_ns / MS
-                })
-                .collect()
-        };
-        let untimed = [(Some(0), 0), (Some(0), 30), (None, 50)];
-        assert_eq!(timestamps_ms(&untimed), [0, 30, 50]);
-        let faster_than_real_time = [(Some(700), 0), (Some(740), 1), (Some(780), 2)];
-        assert_eq!(timestamps_ms(&faster_than_real_time), [0, 40, 80]);
-        // pts 40 is a frame shown before the reference frame sent ahead of it
-        let reordered = [
-            (Some(0), 0),
-            (Some(120), 40),
-            (Some(40), 80),
-            (Some(160), 120),
-        ];
-        assert_eq!(timestamps_ms(&reordered), [0, 120, 120, 160]);
-        let timed_after_untimed = [(None, 0), (Some(9_000), 20), (Some(9_040), 60)];
-        assert_eq!(timestamps_ms(&timed_after_untimed), [0, 20, 60]);
     }
 }

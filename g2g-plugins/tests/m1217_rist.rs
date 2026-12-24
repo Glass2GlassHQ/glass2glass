@@ -123,6 +123,7 @@ async fn g2g_to_g2g(
     let mut recorder = FileSink::new(&received_path);
     let mut player = PacedTsSource {
         stream: sent.to_vec(),
+        pts_interval: SEND_INTERVAL,
     };
     let mut sink = ristsink_to(sink_port);
     let receive = run_simple_pipeline(
@@ -864,8 +865,18 @@ async fn gst_ristsink_feeds_ristsrc_through_loss() {
 #[tokio::test]
 #[ignore = "needs gst-launch-1.0"]
 async fn ristsink_feeds_gst_ristsrc_through_loss() {
+    feed_gst_ristsrc_through_loss(SEND_INTERVAL, "g2g_m1217_to_gst.ts").await;
+}
+
+#[tokio::test]
+#[ignore = "needs gst-launch-1.0"]
+async fn gst_ristsrc_recovers_the_losses_of_a_stream_without_times() {
+    feed_gst_ristsrc_through_loss(Duration::ZERO, "g2g_m1217_untimed_to_gst.ts").await;
+}
+
+async fn feed_gst_ristsrc_through_loss(pts_interval: Duration, output: &str) {
     let sent = synthetic_ts(SENT_RTP_PACKETS);
-    let received_path = output_path("g2g_m1217_to_gst.ts");
+    let received_path = output_path(output);
     let receiver_port = free_even_port();
     let peer = spawn_gst(&format!(
         "ristsrc address=127.0.0.1 port={receiver_port} ! rtpmp2tdepay ! \
@@ -881,6 +892,7 @@ async fn ristsink_feeds_gst_ristsrc_through_loss() {
 
     let mut player = PacedTsSource {
         stream: sent.clone(),
+        pts_interval,
     };
     let mut sink = ristsink_to(relay.media_port);
     tokio::time::timeout(
@@ -910,9 +922,6 @@ async fn rtp_timestamps_go_on_over_a_loop() {
     const TICKS_PER_FRAME: u32 = 3_600;
 
     let (media, _rtcp) = bound_even_port_pair();
-    media
-        .set_read_timeout(Some(LOOPBACK_DEADLINE))
-        .expect("a read timeout");
     let mut sink = ristsink_to(media.local_addr().expect("bound address").port());
     sink.configure_pipeline(&mpegts_caps()).expect("configure");
     let mut discard = DiscardOut;
@@ -935,7 +944,43 @@ async fn rtp_timestamps_go_on_over_a_loop() {
                 .expect("a frame is sent");
         }
     }
-    let timestamps: Vec<u32> = (0..2 * FRAMES_PER_PASS)
+    let timestamps = received_rtp_timestamps(&media, 2 * FRAMES_PER_PASS);
+    let steps: Vec<u32> = timestamps
+        .windows(2)
+        .map(|pair| pair[1].wrapping_sub(pair[0]))
+        .collect();
+    assert_eq!(steps, [TICKS_PER_FRAME; 5]);
+}
+
+// tcpclientsrc or a udpsrc carrying MPEG-TS stamps every frame 0
+#[tokio::test]
+async fn frames_without_times_get_the_time_they_are_sent() {
+    const FRAMES: u64 = 3;
+    const PAUSE: Duration = Duration::from_millis(30);
+    const PAUSE_TICKS: u32 = 2_700;
+
+    let (media, _rtcp) = bound_even_port_pair();
+    let mut sink = ristsink_to(media.local_addr().expect("bound address").port());
+    sink.configure_pipeline(&mpegts_caps()).expect("configure");
+    for index in 0..FRAMES {
+        let frame = Frame::from_system_bytes(synthetic_ts(1), FrameTiming::default(), index);
+        sink.process(PipelinePacket::DataFrame(frame), &mut DiscardOut)
+            .await
+            .expect("a frame is sent");
+        tokio::time::sleep(PAUSE).await;
+    }
+    let timestamps = received_rtp_timestamps(&media, FRAMES);
+    for pair in timestamps.windows(2) {
+        let step = pair[1].wrapping_sub(pair[0]);
+        assert!(step >= PAUSE_TICKS, "timestamps {timestamps:?}");
+    }
+}
+
+fn received_rtp_timestamps(media: &std::net::UdpSocket, packets: u64) -> Vec<u32> {
+    media
+        .set_read_timeout(Some(LOOPBACK_DEADLINE))
+        .expect("a read timeout");
+    (0..packets)
         .map(|_| {
             let mut packet = [0u8; 2048];
             let length = media.recv(&mut packet).expect("an RTP packet");
@@ -944,10 +989,5 @@ async fn rtp_timestamps_go_on_over_a_loop() {
                 .header
                 .timestamp
         })
-        .collect();
-    let steps: Vec<u32> = timestamps
-        .windows(2)
-        .map(|pair| pair[1].wrapping_sub(pair[0]))
-        .collect();
-    assert_eq!(steps, [TICKS_PER_FRAME; 5]);
+        .collect()
 }

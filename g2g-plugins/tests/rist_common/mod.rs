@@ -74,6 +74,8 @@ pub(crate) fn synthetic_ts(rtp_packets: usize) -> Vec<u8> {
 #[derive(Debug)]
 pub(crate) struct PacedTsSource {
     pub(crate) stream: Vec<u8>,
+    // zero for a source that has no times, as tcpclientsrc
+    pub(crate) pts_interval: Duration,
 }
 
 impl SourceLoop for PacedTsSource {
@@ -108,7 +110,7 @@ impl SourceLoop for PacedTsSource {
                 let frame = Frame::from_system_bytes(
                     chunk.to_vec(),
                     FrameTiming {
-                        pts_ns: emitted * SEND_INTERVAL.as_nanos() as u64,
+                        pts_ns: emitted * self.pts_interval.as_nanos() as u64,
                         ..FrameTiming::default()
                     },
                     emitted,
