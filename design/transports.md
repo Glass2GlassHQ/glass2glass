@@ -198,7 +198,9 @@ each slot's socket is read on its own task into the run loop's one datagram
 channel, and the stats handle is per slot. A publisher leaving frees its slot
 with no `Eos` on its pads, since the next publisher reuses them, and the run
 ends with `Eos` on every pad when the last connected publisher leaves, which
-with the default of one publisher is the one-shot behaviour. Validated by a
+with the default of one publisher is the one-shot behaviour. A publisher that
+has not connected 20 s after its `POST` gives its slot back, and does not end
+the run. Validated by a
 default-run localhost loopback from `WebRtcSink` in every carried codec and in
 Opus, by two concurrent publishers landing on their own pad pairs while a third
 is refused, and by a Chromium publish of `examples/whip-publisher.html` decoded

@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use std::net::SocketAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
@@ -82,6 +82,8 @@ const PORTS_PER_PUBLISHER: usize = 2;
 const DEFAULT_MAX_PUBLISHERS: usize = 1;
 // pad indices are u8 in the graph
 const MAX_PUBLISHERS: usize = u8::MAX as usize / PORTS_PER_PUBLISHER;
+// str0m reports an ICE disconnect after about 20 s, but only once it has a remote candidate
+const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
 const DATAGRAM_QUEUE_DEPTH: usize = 256;
 pub const DEFAULT_HOST_ADDR: &str = "http://127.0.0.1:8080";
 const HTTP_SCHEME: &str = "http://";
@@ -197,7 +199,7 @@ impl WhipServerSrc {
 
     /// Accept up to `n` publishers at once, each on its own pad pair (slot `i`
     /// emits video on output `2i` and Opus on `2i + 1`). The run ends when the
-    /// last connected publisher leaves.
+    /// last publisher leaves, not counting publishers that never connected.
     pub fn with_max_publishers(mut self, n: usize) -> Self {
         self.set_max_publishers(n);
         self
@@ -363,6 +365,7 @@ impl WhipServerSrc {
             offer_sdp: request.body.clone(),
             resource_id,
             media_receiver: MediaReceiver::new(self.video_codec),
+            connect_by: Some(Instant::now() + CONNECT_DEADLINE),
         });
         response
     }
@@ -396,7 +399,7 @@ static WHIPSERVERSRC_PROPS: &[PropertySpec] = &[
     PropertySpec::new(
         "max-publishers",
         PropKind::Uint,
-        "publishers accepted at once, each on its own video + audio pad pair (slot i = outputs 2i, 2i+1); the run ends when the last one leaves",
+        "publishers accepted at once, each on its own video + audio pad pair (slot i = outputs 2i, 2i+1); the run ends when the last one that connected leaves",
     )
     .with_default("1")
     .with_range("1", "127"),
@@ -532,6 +535,7 @@ impl MultiOutputSource for WhipServerSrc {
             let mut data_channels = core::mem::take(&mut self.data_channels);
             let mut turn = TurnSet::empty();
             let mut seq = 0u64;
+            let mut publisher_connected = false;
             let mut stamp = ArrivalStamp::new(self.clock_sync.clone());
             macro_rules! finish {
                 () => {{
@@ -542,7 +546,7 @@ impl MultiOutputSource for WhipServerSrc {
                 }};
             }
             // a freed slot keeps its pads for the next publisher; the run ends
-            // with the last connected publisher
+            // with the last publisher once one has connected
             macro_rules! release {
                 ($slot:expr, $reason:expr) => {{
                     let slot: usize = $slot;
@@ -551,7 +555,7 @@ impl MultiOutputSource for WhipServerSrc {
                         lane.detach();
                     }
                     g2g_info!(self, "publisher on slot {slot} left ({})", $reason);
-                    if sessions.iter().all(Option::is_none) {
+                    if publisher_connected && sessions.iter().all(Option::is_none) {
                         g2g_info!(self, "last publisher left, ending run");
                         finish!();
                     }
@@ -607,9 +611,21 @@ impl MultiOutputSource for WhipServerSrc {
                                 ended.push((slot, "publisher closed the session"));
                                 break Instant::now();
                             }
-                            Ok(Output::Timeout(t)) => break t,
+                            Ok(Output::Timeout(_))
+                                if s.connect_by.is_some_and(|limit| limit <= Instant::now()) =>
+                            {
+                                ended.push((slot, "never connected"));
+                                break Instant::now();
+                            }
+                            Ok(Output::Timeout(t)) => {
+                                break s.connect_by.map_or(t, |limit| limit.min(t))
+                            }
                             Ok(Output::Transmit(t)) => {
                                 send_transmit(&s.socket, &mut turn, &t).await
+                            }
+                            Ok(Output::Event(Event::Connected)) => {
+                                s.connect_by = None;
+                                publisher_connected = true;
                             }
                             Ok(Output::Event(Event::MediaAdded(m))) => {
                                 g2g_debug!(
@@ -790,6 +806,8 @@ struct Session {
     remote_ufrag: Option<String>,
     offer_sdp: String,
     media_receiver: MediaReceiver,
+    // `None` once connected
+    connect_by: Option<Instant>,
 }
 
 impl Session {

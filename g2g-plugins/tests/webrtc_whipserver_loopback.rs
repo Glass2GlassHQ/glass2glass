@@ -641,6 +641,66 @@ async fn sink_republishes_after_the_server_closes_the_session() {
     assert!(frame.timing.keyframe);
 }
 
+const UNCONNECTED_LIMIT: Duration = Duration::from_secs(30);
+
+// a video offer of a publisher that never answers a connectivity check
+fn unreachable_offer(with_candidate: bool) -> String {
+    let mut rtc = RtcConfig::new()
+        .set_crypto_provider(Arc::new(from_feature_flags()))
+        .build(Instant::now());
+    if with_candidate {
+        let nobody = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        rtc.add_local_candidate(Candidate::host(nobody, "udp").unwrap());
+    }
+    let mut change = rtc.sdp_api();
+    change.add_media(MediaKind::Video, Direction::SendOnly, None, None, None);
+    let (offer, _) = change.apply().unwrap();
+    offer.to_sdp_string()
+}
+
+async fn offer_status(whip_url: &str, offer: String) -> u16 {
+    let response = reqwest::Client::new()
+        .post(whip_url)
+        .header("Content-Type", "application/sdp")
+        .body(offer)
+        .send()
+        .await
+        .unwrap();
+    response.status().as_u16()
+}
+
+#[tokio::test]
+async fn publishers_that_never_connect_give_their_slots_back() {
+    let host_addr = format!("http://127.0.0.1:{}", free_port());
+    let whip_url = format!("{host_addr}/whip");
+    let mut server = WhipServerSrc::new(host_addr).with_max_publishers(2);
+    let (packets, mut received) = mpsc::unbounded_channel();
+    let mut collector = Collector { packets, ports: 4 };
+    let run = server.run(&mut collector);
+    let client = async {
+        // the caps announcements follow the bind, so the server is listening
+        for _ in 0..4 {
+            received.recv().await.unwrap();
+        }
+        for with_candidate in [false, true] {
+            assert_eq!(
+                offer_status(&whip_url, unreachable_offer(with_candidate)).await,
+                201
+            );
+        }
+        assert_eq!(offer_status(&whip_url, unreachable_offer(true)).await, 409);
+        tokio::time::sleep(UNCONNECTED_LIMIT).await;
+        // with both slots free again, a publisher that connects still ends the run
+        publish_then_close(whip_url.clone()).await;
+    };
+    let (result, ()) = tokio::time::timeout(UNCONNECTED_LIMIT + RUN_TIMEOUT, async {
+        tokio::join!(run, client)
+    })
+    .await
+    .expect("the server kept the closed session");
+    result.expect("server run failed");
+}
+
 /// Publish one video m-line to `whip_url`, wait for DTLS to connect, then close
 /// the session with a DTLS close_notify and no DELETE.
 async fn publish_then_close(whip_url: String) {
