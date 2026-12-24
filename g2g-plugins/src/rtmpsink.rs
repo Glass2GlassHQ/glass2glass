@@ -23,6 +23,7 @@
 
 use core::future::Future;
 use core::pin::Pin;
+use core::time::Duration;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -203,9 +204,8 @@ impl RtmpSink {
                 ),
                 None => (target.app.clone(), target.tc_url.clone()),
             };
-            let mut stream = TcpStream::connect((target.host.as_str(), target.port))
-                .await
-                .map_err(io_err)?;
+            let connect = TcpStream::connect((target.host.as_str(), target.port));
+            let mut stream = before_start_timeout(connect).await?;
             let mut publisher = RtmpPublisher::new(app, tc_url, target.stream_key.clone())
                 .with_complex_handshake(self.complex_handshake)
                 .with_extra_connect_args(self.extra_connect_amf.clone());
@@ -228,6 +228,26 @@ impl RtmpSink {
                     return Err(G2gError::Network(NetworkFailure::Connect));
                 }
             }
+        }
+    }
+}
+
+// the default of the `timeout` property of gst's rtmp2sink and rtmp2src
+const START_TIMEOUT: Duration = Duration::from_secs(5);
+
+// one connect or read before the stream starts, after it a server can stay silent for as long as it likes
+pub(crate) async fn before_start_timeout<T>(
+    step: impl Future<Output = std::io::Result<T>>,
+) -> Result<T, G2gError> {
+    match tokio::time::timeout(START_TIMEOUT, step).await {
+        Ok(result) => result.map_err(io_err),
+        Err(_) => {
+            g2g_core::g2g_error!(
+                Target::category("rtmp"),
+                "the server sent nothing for {} s",
+                START_TIMEOUT.as_secs()
+            );
+            Err(G2gError::Network(NetworkFailure::Connect))
         }
     }
 }
@@ -265,7 +285,7 @@ async fn drive_publish(
     flush_out(stream, publisher).await?; // C0 + C1
     let mut buf = [0u8; READ_BUF];
     while !publisher.is_publishing() {
-        let n = stream.read(&mut buf).await.map_err(io_err)?;
+        let n = before_start_timeout(stream.read(&mut buf)).await?;
         if n == 0 {
             return Err(G2gError::Network(NetworkFailure::Connect)); // server closed before publish
         }
@@ -302,7 +322,6 @@ async fn await_ack_window(
     stream: &mut TcpStream,
     publisher: &mut RtmpPublisher,
 ) -> Result<(), G2gError> {
-    use core::time::Duration;
     let mut buf = [0u8; READ_BUF];
     while publisher.throttled() {
         match tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)).await {

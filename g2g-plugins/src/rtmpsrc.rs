@@ -45,6 +45,7 @@ use g2g_core::NetworkFailure;
 
 use crate::filesink::io_err;
 use crate::rtmp::{RtmpPlayer, RtmpRefusal, RtmpSession};
+use crate::rtmpsink::{before_start_timeout, parse_rtmp_url};
 
 /// TCP read buffer; one RTMP chunk fragment is at most the negotiated chunk size,
 /// well under this.
@@ -184,10 +185,9 @@ fn play_refused(location: &str, refusal: RtmpRefusal) -> G2gError {
 }
 
 async fn play(location: &str, out: &mut dyn OutputSink) -> Result<u64, G2gError> {
-    let target = crate::rtmpsink::parse_rtmp_url(location)?;
-    let mut stream = TcpStream::connect((target.host.as_str(), target.port))
-        .await
-        .map_err(io_err)?;
+    let target = parse_rtmp_url(location)?;
+    let connect = TcpStream::connect((target.host.as_str(), target.port));
+    let mut stream = before_start_timeout(connect).await?;
     let mut player = RtmpPlayer::new(target.app, target.tc_url, target.stream_key);
     let mut sequence = 0u64;
     let mut buf = [0u8; READ_BUF];
@@ -205,7 +205,11 @@ async fn play(location: &str, out: &mut dyn OutputSink) -> Result<u64, G2gError>
         if player.is_finished() {
             break;
         }
-        let n = stream.read(&mut buf).await.map_err(io_err)?;
+        let n = if player.play_sent() {
+            stream.read(&mut buf).await.map_err(io_err)?
+        } else {
+            before_start_timeout(stream.read(&mut buf)).await?
+        };
         if n == 0 {
             break;
         }
@@ -252,7 +256,7 @@ impl SourceLoop for RtmpSrc {
             } => *listener = Some(StdTcpListener::bind(*bind).map_err(io_err)?),
             RtmpSrcMode::Listen { .. } => {}
             RtmpSrcMode::Play { location } => {
-                let target = crate::rtmpsink::parse_rtmp_url(location)?;
+                let target = parse_rtmp_url(location)?;
                 if target.credentials.is_some() {
                     g2g_core::g2g_error!(
                         Target::category(LOG_CATEGORY),

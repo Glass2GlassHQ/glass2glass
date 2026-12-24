@@ -1100,6 +1100,10 @@ impl RtmpPlayer {
         self.flv.take()
     }
 
+    pub(crate) fn play_sent(&self) -> bool {
+        self.client.phase == ClientPhase::StreamCreated
+    }
+
     // the server reported the stream stopped or its publisher left
     pub fn is_finished(&self) -> bool {
         self.finished
