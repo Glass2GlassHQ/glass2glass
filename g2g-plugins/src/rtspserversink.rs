@@ -256,7 +256,7 @@ impl Client {
                 self.responder.set_stream_rtptime(rtptime);
             }
             let (response, event) = self.responder.handle_request(&req);
-            if self.control.write_all(&response).await.is_err() {
+            if write_to_player(&mut self.control, &response).await.is_err() {
                 return false;
             }
             match event {
