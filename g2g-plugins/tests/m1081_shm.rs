@@ -21,8 +21,11 @@ use std::process::{Child, Command};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
+use g2g_core::frame::Frame;
 use g2g_core::runtime::{parse_launch, run_graph, run_simple_pipeline, LatencyProfile, SourceLoop};
-use g2g_core::{PipelineClock, PipelinePacket, PropValue};
+use g2g_core::{
+    AsyncElement, ByteStreamEncoding, Caps, FrameTiming, PipelineClock, PipelinePacket, PropValue,
+};
 
 use g2g_plugins::fakesink::FakeSink;
 use g2g_plugins::registry::default_registry;
@@ -172,6 +175,50 @@ async fn shmsink_feeds_shmsrc_byte_exactly() {
         received_bytes == sent_bytes,
         "the received bytes differ from the sent ones"
     );
+}
+
+#[tokio::test]
+async fn shmsink_carries_on_past_an_empty_frame() {
+    const PAYLOADS: [&[u8]; 3] = [b"before", b"", b"after"];
+    let socket_path = unique_socket_path("empty.sock");
+    let mut sink = opened_sink(&socket_path, TEST_SHM_SIZE);
+    let mut src = ShmSrc::new(&socket_path);
+    src.configure_pipeline(&Caps::ByteStream {
+        encoding: ByteStreamEncoding::MpegTs,
+    })
+    .expect("the source configures");
+    let send = async {
+        for (sequence, payload) in PAYLOADS.into_iter().enumerate() {
+            let frame =
+                Frame::from_system_bytes(payload.to_vec(), FrameTiming::default(), sequence as u64);
+            sink.process(
+                PipelinePacket::DataFrame(frame),
+                &mut CollectSink::default(),
+            )
+            .await
+            .expect("the sink takes the frame");
+        }
+        sink.process(PipelinePacket::Eos, &mut CollectSink::default())
+            .await
+            .expect("the sink ends");
+        drop(sink);
+    };
+    let mut received = CollectSink::default();
+    let (run, ()) = tokio::time::timeout(LOOPBACK_DEADLINE, async {
+        tokio::join!(src.run(&mut received), send)
+    })
+    .await
+    .expect("the empty frame does not block the sink");
+    run.expect("the source runs");
+    let payloads: Vec<&[u8]> = received
+        .packets
+        .iter()
+        .filter_map(|packet| match packet {
+            PipelinePacket::DataFrame(frame) => frame.domain.as_system_slice(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(payloads, [PAYLOADS[0], PAYLOADS[2]]);
 }
 
 /// `videotestsrc ! shmsink` into `shmsrc caps=... ! capsfilter ! fakesink`: the
