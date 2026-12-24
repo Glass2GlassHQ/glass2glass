@@ -197,6 +197,9 @@ impl AudioIirFilter {
 
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let (format, channels, _) = audiofx::accept_audio(caps, None)?;
+        if self.caps.as_ref() == Some(caps) {
+            return Ok(());
+        }
         self.format = format;
         self.caps = Some(caps.clone());
         self.channels = vec![ChannelHistory::new(self.b.len(), self.a.len()); channels];

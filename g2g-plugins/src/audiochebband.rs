@@ -158,10 +158,12 @@ impl AudioChebBand {
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let (format, channels, rate) = audiofx::accept_audio(caps, None)?;
         self.format = format;
-        self.channels = channels;
-        self.sample_rate = rate;
         self.caps = Some(caps.clone());
-        self.rebuild();
+        if (self.channels, self.sample_rate) != (channels, rate) {
+            self.channels = channels;
+            self.sample_rate = rate;
+            self.rebuild();
+        }
         Ok(())
     }
 

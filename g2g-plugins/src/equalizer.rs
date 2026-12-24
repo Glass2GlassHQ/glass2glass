@@ -121,6 +121,9 @@ impl Equalizer3Bands {
 
     fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
         let (channels, rate) = self.accept_input(caps)?;
+        if (self.channels, self.sample_rate) == (channels as usize, rate) {
+            return Ok(());
+        }
         self.channels = channels as usize;
         self.sample_rate = rate;
         self.cascade.set_sections(
