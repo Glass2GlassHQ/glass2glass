@@ -115,6 +115,7 @@ enum SoundRun {
 
 #[derive(Debug)]
 struct SoundTrack {
+    input: usize,
     essence: SoundEssence,
     // held until the file's start time is known
     arrived: Vec<Frame>,
@@ -129,8 +130,9 @@ struct SoundTrack {
 }
 
 impl SoundTrack {
-    fn new(essence: SoundEssence) -> Self {
+    fn new(input: usize, essence: SoundEssence) -> Self {
         Self {
+            input,
             essence,
             arrived: Vec::new(),
             runs: VecDeque::new(),
@@ -148,8 +150,8 @@ impl SoundTrack {
     }
 
     // how many samples after the last placed one `pts_ns` is, negative for an overlap
-    fn samples_ahead(&mut self, pts_ns: u64, start_ns: u64, max_jump_ns: u64) -> i128 {
-        let since_start_ns = i128::from(pts_ns) - i128::from(start_ns);
+    fn samples_ahead(&mut self, pts_ns: u64, start_ns: i128, max_jump_ns: u64) -> i128 {
+        let since_start_ns = i128::from(pts_ns) - start_ns;
         let placed = i128::from(self.placed_samples);
         let ahead = self.samples_in(since_start_ns - self.jumped_ns) - placed;
         if ahead.abs() <= self.samples_in(max_jump_ns.into()) {
@@ -164,7 +166,7 @@ impl SoundTrack {
         0
     }
 
-    fn place(&mut self, bytes: &[u8], pts_ns: Option<u64>, start_ns: u64, max_jump_ns: u64) {
+    fn place(&mut self, bytes: &[u8], pts_ns: Option<u64>, start_ns: i128, max_jump_ns: u64) {
         let ahead = pts_ns.map_or(0, |pts_ns| {
             self.samples_ahead(pts_ns, start_ns, max_jump_ns)
         });
@@ -259,7 +261,8 @@ pub struct MxfMux {
     picture: Option<PictureTrack>,
     sounds: Vec<SoundTrack>,
     timelines: Vec<FirstSegmentTimeline>,
-    start_ns: Option<u64>,
+    // on the timeline of the input `timeline_input` gives
+    start_ns: Option<i128>,
     writer: Option<MxfWriter>,
     finished: bool,
     deadline: LiveMuxDeadline,
@@ -302,14 +305,14 @@ impl MxfMux {
         if !self.routes.is_empty() {
             return Ok(());
         }
-        for format in &self.formats {
+        for (input, format) in self.formats.iter().enumerate() {
             let route = match format.ok_or(G2gError::NotConfigured)? {
                 InputFormat::Picture(_) => {
                     self.picture = Some(PictureTrack::default());
                     Route::Picture
                 }
                 InputFormat::Sound(essence) => {
-                    self.sounds.push(SoundTrack::new(essence));
+                    self.sounds.push(SoundTrack::new(input, essence));
                     Route::Sound(self.sounds.len() - 1)
                 }
             };
@@ -334,15 +337,27 @@ impl MxfMux {
     }
 
     // the first picture starts the file, or the earliest sound when there is no picture
-    fn start_time(&self) -> Option<u64> {
+    fn start_time(&self) -> Option<i128> {
         if let Some(picture) = &self.picture {
             let first = picture.frames.front()?;
-            return Some(first.timing.pts().unwrap_or(0));
+            return Some(first.timing.pts().unwrap_or(0).into());
         }
-        let first_frames = self.sounds.iter().filter_map(|sound| sound.arrived.first());
+        let first_times = self.sounds.iter().filter_map(|sound| {
+            let pts_ns = sound.arrived.first()?.timing.pts()?;
+            Some(i128::from(pts_ns) + self.shift_ns(sound.input))
+        });
         self.every_sound_started()
-            .then(|| first_frames.filter_map(|frame| frame.timing.pts()).min())
-            .map(|earliest| earliest.unwrap_or(0))
+            .then(|| first_times.min().unwrap_or(0))
+    }
+
+    fn timeline_input(&self) -> usize {
+        let is_picture = |route: &Route| matches!(route, Route::Picture);
+        self.routes.iter().position(is_picture).unwrap_or(0)
+    }
+
+    // the inputs line up by running time, as in gst's mxfmux
+    fn shift_ns(&self, input: usize) -> i128 {
+        self.timelines[input].shift_onto(&self.timelines[self.timeline_input()])
     }
 
     fn every_sound_started(&self) -> bool {
@@ -373,7 +388,9 @@ impl MxfMux {
             Some(_) => MAX_JUMP_BESIDE_PICTURE_NS,
             None => MAX_JUMP_OF_SOUND_ALONE_NS,
         };
-        for sound in &mut self.sounds {
+        for index in 0..self.sounds.len() {
+            let start_ns = start_ns - self.shift_ns(self.sounds[index].input);
+            let sound = &mut self.sounds[index];
             for frame in core::mem::take(&mut sound.arrived) {
                 let bytes = frame
                     .domain
@@ -1244,11 +1261,19 @@ mod tests {
     const START_NS: u64 = 1_000 * MS_NS;
 
     fn track() -> SoundTrack {
-        SoundTrack::new(SoundEssence::new(AudioFormat::PcmS16Le, 1, RATE).unwrap())
+        SoundTrack::new(
+            0,
+            SoundEssence::new(AudioFormat::PcmS16Le, 1, RATE).unwrap(),
+        )
     }
 
     fn place(sound: &mut SoundTrack, bytes: &[u8], pts_ns: u64) {
-        sound.place(bytes, Some(pts_ns), START_NS, MAX_JUMP_BESIDE_PICTURE_NS);
+        sound.place(
+            bytes,
+            Some(pts_ns),
+            START_NS.into(),
+            MAX_JUMP_BESIDE_PICTURE_NS,
+        );
     }
 
     fn ten_ms_of(sample: u8) -> Vec<u8> {
@@ -1274,7 +1299,7 @@ mod tests {
 
     #[test]
     fn the_silence_of_alaw_decodes_to_zero() {
-        let mut sound = SoundTrack::new(SoundEssence::new(AudioFormat::Alaw, 1, 8_000).unwrap());
+        let mut sound = SoundTrack::new(0, SoundEssence::new(AudioFormat::Alaw, 1, 8_000).unwrap());
         place(&mut sound, &[1; 80], START_NS + 5 * MS_NS);
         assert_eq!(sound.take(40), [0xd5; 40]);
         assert_eq!(sound.take(120)[80..], [0xd5; 40]);

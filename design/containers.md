@@ -2692,6 +2692,7 @@ late, so the file opens once each sound input has sent a frame or ended, or a li
 picture is due. A format change after an input's first frame is refused. At
 30000/1001 the sample counts alternate as 1602, 1601, 1602, 1601, 1602. A file
 of sound has 25 edit units a second. The first picture's pts starts the file.
+Inputs on different timelines, an MPEG-TS and a WAV file, line up by running time.
 Sound that starts later gets silence ahead of it, and samples from before it are
 dropped. A gap or overlap of over 40 ms is filled or cut. A timestamp that jumps
 further than an hour, or a day beside a picture track, is taken as a bad one: the

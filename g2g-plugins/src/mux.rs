@@ -228,6 +228,11 @@ impl FirstSegmentTimeline {
         self.first.start_ns()
     }
 
+    // what puts a timestamp under the first segment on the timeline of another input's first one
+    pub(crate) fn shift_onto(&self, other: &Self) -> i128 {
+        self.first.shift_onto(&other.first)
+    }
+
     pub(crate) fn shift_ns(&self) -> i128 {
         self.later
             .map_or(0, |segment| segment.shift_onto(&self.first))

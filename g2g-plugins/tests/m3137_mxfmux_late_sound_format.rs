@@ -13,7 +13,7 @@ mod parsed_access_units;
 
 use g2g_core::{
     AudioFormat, Caps, ChannelLayout, Colorimetry, Dim, Frame, FrameTiming, MultiInputElement,
-    PipelinePacket, PixelAspect, Rate, VideoCodec,
+    PipelinePacket, PixelAspect, Rate, Segment, VideoCodec,
 };
 use g2g_plugins::mxfdemux::forwardable_tracks;
 use g2g_plugins::mxfmux::MxfMux;
@@ -149,4 +149,45 @@ async fn a_sound_input_that_ends_empty_does_not_hold_the_file() {
         .await
         .unwrap();
     assert!(!written.0.is_empty());
+}
+
+// an MPEG-TS starts at a later timestamp than a WAV file, and both segments start at running time 0
+#[tokio::test]
+async fn sound_lines_up_with_pictures_on_a_later_timeline() {
+    const PICTURES_START_NS: u64 = 2_800_000_000;
+    let mut mux = MxfMux::new(2);
+    let mut written = Written::default();
+    for (input, caps) in [picture_caps(), sound_caps(1, 48_000)].iter().enumerate() {
+        mux.configure_pipeline(input, caps).unwrap();
+    }
+    let segment = Segment {
+        start: PICTURES_START_NS,
+        ..Segment::new()
+    };
+    mux.process(0, PipelinePacket::Segment(segment), &mut written)
+        .await
+        .unwrap();
+    let mut pictures = pictures().await;
+    let picture_count = pictures.len();
+    for picture in &mut pictures {
+        if let PipelinePacket::DataFrame(frame) = picture {
+            frame.timing.pts_ns += PICTURES_START_NS;
+            frame.timing.dts_ns += PICTURES_START_NS;
+        }
+    }
+    for picture in pictures {
+        mux.process(0, picture, &mut written).await.unwrap();
+    }
+    mux.process(1, second_of(1, 1, 48_000), &mut written)
+        .await
+        .unwrap();
+    for input in 0..2 {
+        mux.process(input, PipelinePacket::Eos, &mut written)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        bytes_at(&written.0, 1),
+        picture_count * 48_000 / 30 * S16_BYTES
+    );
 }
