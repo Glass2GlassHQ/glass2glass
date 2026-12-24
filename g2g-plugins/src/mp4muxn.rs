@@ -1744,6 +1744,34 @@ impl Mp4MuxN {
         }
     }
 
+    // a text track shows one sample at a time, so the next cue ends the last one, as in ffmpeg
+    fn cut_last_cue(&mut self, input: usize, end_ns: u64, next_pts_ns: u64) -> bool {
+        let timescale = self.timescale(input);
+        let cut_ticks =
+            ns_to_ticks(end_ns, timescale).saturating_sub(ns_to_ticks(next_pts_ns, timescale));
+        let last_duration = if self.fragmented {
+            let samples = &mut self.pending[input].samples;
+            samples.last_mut().map(|sample| &mut sample.duration)
+        } else {
+            let last = self.samples.iter_mut().rfind(|s| s.input == input);
+            last.map(|sample| &mut sample.duration)
+        };
+        // a cue that has left, or that starts with the next one, stays whole
+        let Some(duration) = last_duration.filter(|duration| u64::from(**duration) > cut_ticks)
+        else {
+            return false;
+        };
+        *duration -= cut_ticks as u32;
+        self.decode_time[input] -= cut_ticks;
+        if self.fragmented {
+            let pend = &mut self.pending[input];
+            pend.accum_ticks -= cut_ticks;
+            pend.chunk_ticks -= cut_ticks;
+            self.presentation_end[input] = self.decode_time[input];
+        }
+        true
+    }
+
     fn timescale(&self, input: usize) -> u32 {
         self.inits[input]
             .as_ref()
@@ -1891,7 +1919,10 @@ impl Mp4MuxN {
         // what ffmpeg writes. A wvtt track writes an empty vtte box there, an stpp
         // track a TTML document with no paragraph.
         if let Some(PadKind::Text(format)) = self.kinds[input] {
-            let end_ns = self.text_end_ns[input];
+            let mut end_ns = self.text_end_ns[input];
+            if pts_ns < end_ns && self.cut_last_cue(input, end_ns, pts_ns) {
+                end_ns = pts_ns;
+            }
             let gap = ns_to_ticks(pts_ns.saturating_sub(end_ns), timescale) as u32;
             if gap > 0 {
                 let filler = TimedSample {
@@ -1903,7 +1934,7 @@ impl Mp4MuxN {
                 };
                 self.push_sample(input, filler, timescale, out).await?;
             }
-            self.text_end_ns[input] = pts_ns.saturating_add(dur_ns);
+            self.text_end_ns[input] = pts_ns.max(end_ns).saturating_add(dur_ns);
         }
 
         let timed = TimedSample {

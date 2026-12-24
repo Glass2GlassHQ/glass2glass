@@ -148,6 +148,21 @@ async fn a_late_picture_and_a_gap_keep_their_places() {
     assert_eq!(demuxed_pts(&file, AviStreamSelect::Audio).await, sound);
 }
 
+// a camera that sends one picture just ahead of the next one
+#[tokio::test]
+async fn one_late_picture_does_not_set_the_frame_rate() {
+    const LATE_FRAME: usize = 100;
+    for late_ms in [25, 36] {
+        let mut pts_ns = frame_times(0..500);
+        pts_ns[LATE_FRAME] += late_ms * MILLISECOND_NS;
+        let file = muxed(vec![Input::new(mjpeg_caps(), pts_ns)]).await;
+        assert_eq!(
+            demuxed_pts(&file, AviStreamSelect::Video).await,
+            frame_times(0..500)
+        );
+    }
+}
+
 #[tokio::test]
 async fn late_sound_starts_late() {
     const LATE_NS: u64 = 480 * MILLISECOND_NS;

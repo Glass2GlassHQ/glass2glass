@@ -114,6 +114,7 @@ use crate::runtime::solver::{
     solve_linear, ForwardResolve, NegotiationFailure, NodeConstraint,
 };
 use crate::runtime::state::{fallback_source_sync, pipeline_clock_sync, Flow, StateController};
+use crate::runtime::sticky_packets::StickyPackets;
 use crate::runtime::FlightRecorder;
 use crate::runtime::Observer;
 use crate::runtime::SeekController;
@@ -5787,15 +5788,24 @@ async fn tee_arm(
         sender.relay_qos_to(in_rx.qos_slot(), false);
     }
     let mutable = adds.is_some();
+    let mut sticky = StickyPackets::default();
     loop {
         if let Some(adds) = &adds {
             while let Some(port) = adds.try_recv() {
-                let mut sender = SenderSink::new(port);
-                sender.relay_qos_to(in_rx.qos_slot(), false);
-                senders.push(sender);
+                let configured = port.mutation_endpoint().map(|port| port.sticky());
+                let mut added = alloc::vec![SenderSink::new(port)];
+                added[0].relay_qos_to(in_rx.qos_slot(), false);
+                for packet in sticky.missing_from(&configured.unwrap_or_default()) {
+                    broadcast_drop_closed(&mut added, packet, branch_drop).await?;
+                }
+                senders.append(&mut added);
             }
         }
-        match in_rx.recv().await {
+        let received = in_rx.recv().await;
+        if let Some(packet) = received.as_ref().filter(|_| mutable) {
+            sticky.note(packet);
+        }
+        match received {
             Some(PipelinePacket::Eos)
                 if flush_count
                     .as_ref()
@@ -6983,6 +6993,22 @@ async fn settle_wake<E: MultiInputElement>(
     }
 }
 
+pub(crate) fn configure_pad(
+    mux: &mut dyn DynMultiInputElement,
+    pad: usize,
+    new_caps: &Caps,
+    instance: Option<&str>,
+) -> Result<Caps, G2gError> {
+    let input_caps = solve_mux_input_dyn(new_caps, mux, pad)?;
+    log_caps_rejected(
+        instance,
+        &input_caps,
+        mux.configure_pipeline(pad, &input_caps),
+    )?
+    .reject_refixate()?;
+    Ok(input_caps)
+}
+
 /// An input's `CapsChanged` on a muxer arm. MX-1: re-solve the input against its
 /// pad constraint and reconfigure the pad; the input-side change is consumed,
 /// not forwarded as if it were the merged output. MX-2: emit one downstream
@@ -6999,13 +7025,12 @@ async fn apply_pad_caps<E: MultiInputElement>(
     current_output: &mut Caps,
     adapter: &mut SenderSink,
 ) -> Result<(), G2gError> {
-    let input_caps = solve_mux_input_dyn(new_caps, &*mux as &dyn DynMultiInputElement, pad)?;
-    log_caps_rejected(
+    let input_caps = configure_pad(
+        mux as &mut dyn DynMultiInputElement,
+        pad,
+        new_caps,
         probe.as_deref().map(|p| p.name()),
-        &input_caps,
-        mux.configure_pipeline(pad, &input_caps),
-    )?
-    .reject_refixate()?;
+    )?;
     let new_output = solve_mux_output_dyn(&*mux as &dyn DynMultiInputElement)?;
     if new_output != *current_output {
         *current_output = new_output.clone();

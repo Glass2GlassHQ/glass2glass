@@ -23,7 +23,7 @@ use g2g_core::{
 use crate::annexb::{h264_nal_type, nal_units_any, strip_emulation_prevention};
 use crate::bereader::be_u32;
 use crate::display_aspect::display_aspect;
-use crate::h264parse::{parse_h264_sps_head, H264_NAL_SPS};
+use crate::h264parse::{parse_h264_sps_head, H264Codec, H264_NAL_SPS};
 use crate::jpeg2000::{
     codestream_of, image_size_fields, jpeg2000_frame_length, ImageSize, Jp2Header,
 };
@@ -41,6 +41,7 @@ use crate::mxfwrite::{
     PictureCoding, PictureComponents, PictureEssence, PictureScan, SoundEssence, SoundMapping,
     Vc3Raster,
 };
+use crate::nalparse::NalCodec;
 
 // sound alone is cut at ffmpeg's and gst's default picture rate
 const SOUND_ONLY_EDIT_RATE: Rational = Rational {
@@ -58,11 +59,11 @@ const MAX_JUMP_OF_SOUND_ALONE_NS: u64 = HOUR_NS;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PictureFormat {
     codec: VideoCodec,
-    width: u32,
-    height: u32,
+    // `None` where the caps leave it open, as those of an MPEG-TS do
+    size: Option<(u32, u32)>,
     pixel_aspect: PixelAspect,
     colorimetry: Colorimetry,
-    edit_rate: Rational,
+    edit_rate: Option<Rational>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,19 +82,24 @@ impl InputFormat {
                     | VideoCodec::Jpeg2000
                     | VideoCodec::DnxHd
                     | VideoCodec::ProRes { .. }),
-                width: Dim::Fixed(width),
-                height: Dim::Fixed(height),
-                framerate: Rate::Fixed(framerate),
+                width,
+                height,
+                framerate,
                 pixel_aspect,
                 colorimetry,
                 ..
             } => Some(Self::Picture(PictureFormat {
                 codec: *codec,
-                width: *width,
-                height: *height,
+                size: match (width, height) {
+                    (Dim::Fixed(width), Dim::Fixed(height)) => Some((*width, *height)),
+                    _ => None,
+                },
                 pixel_aspect: *pixel_aspect,
                 colorimetry: *colorimetry,
-                edit_rate: edit_rate(*framerate)?,
+                edit_rate: match framerate {
+                    Rate::Fixed(framerate) => edit_rate(*framerate),
+                    _ => None,
+                },
             })),
             Caps::Audio {
                 format,
@@ -115,6 +121,7 @@ enum SoundRun {
 
 #[derive(Debug)]
 struct SoundTrack {
+    input: usize,
     essence: SoundEssence,
     // held until the file's start time is known
     arrived: Vec<Frame>,
@@ -129,8 +136,9 @@ struct SoundTrack {
 }
 
 impl SoundTrack {
-    fn new(essence: SoundEssence) -> Self {
+    fn new(input: usize, essence: SoundEssence) -> Self {
         Self {
+            input,
             essence,
             arrived: Vec::new(),
             runs: VecDeque::new(),
@@ -148,8 +156,8 @@ impl SoundTrack {
     }
 
     // how many samples after the last placed one `pts_ns` is, negative for an overlap
-    fn samples_ahead(&mut self, pts_ns: u64, start_ns: u64, max_jump_ns: u64) -> i128 {
-        let since_start_ns = i128::from(pts_ns) - i128::from(start_ns);
+    fn samples_ahead(&mut self, pts_ns: u64, start_ns: i128, max_jump_ns: u64) -> i128 {
+        let since_start_ns = i128::from(pts_ns) - start_ns;
         let placed = i128::from(self.placed_samples);
         let ahead = self.samples_in(since_start_ns - self.jumped_ns) - placed;
         if ahead.abs() <= self.samples_in(max_jump_ns.into()) {
@@ -164,7 +172,7 @@ impl SoundTrack {
         0
     }
 
-    fn place(&mut self, bytes: &[u8], pts_ns: Option<u64>, start_ns: u64, max_jump_ns: u64) {
+    fn place(&mut self, bytes: &[u8], pts_ns: Option<u64>, start_ns: i128, max_jump_ns: u64) {
         let ahead = pts_ns.map_or(0, |pts_ns| {
             self.samples_ahead(pts_ns, start_ns, max_jump_ns)
         });
@@ -259,7 +267,8 @@ pub struct MxfMux {
     picture: Option<PictureTrack>,
     sounds: Vec<SoundTrack>,
     timelines: Vec<FirstSegmentTimeline>,
-    start_ns: Option<u64>,
+    // on the timeline of the input `timeline_input` gives
+    start_ns: Option<i128>,
     writer: Option<MxfWriter>,
     finished: bool,
     deadline: LiveMuxDeadline,
@@ -302,14 +311,14 @@ impl MxfMux {
         if !self.routes.is_empty() {
             return Ok(());
         }
-        for format in &self.formats {
+        for (input, format) in self.formats.iter().enumerate() {
             let route = match format.ok_or(G2gError::NotConfigured)? {
                 InputFormat::Picture(_) => {
                     self.picture = Some(PictureTrack::default());
                     Route::Picture
                 }
                 InputFormat::Sound(essence) => {
-                    self.sounds.push(SoundTrack::new(essence));
+                    self.sounds.push(SoundTrack::new(input, essence));
                     Route::Sound(self.sounds.len() - 1)
                 }
             };
@@ -334,15 +343,27 @@ impl MxfMux {
     }
 
     // the first picture starts the file, or the earliest sound when there is no picture
-    fn start_time(&self) -> Option<u64> {
+    fn start_time(&self) -> Option<i128> {
         if let Some(picture) = &self.picture {
             let first = picture.frames.front()?;
-            return Some(first.timing.pts().unwrap_or(0));
+            return Some(first.timing.pts().unwrap_or(0).into());
         }
-        let first_frames = self.sounds.iter().filter_map(|sound| sound.arrived.first());
+        let first_times = self.sounds.iter().filter_map(|sound| {
+            let pts_ns = sound.arrived.first()?.timing.pts()?;
+            Some(i128::from(pts_ns) + self.shift_ns(sound.input))
+        });
         self.every_sound_started()
-            .then(|| first_frames.filter_map(|frame| frame.timing.pts()).min())
-            .map(|earliest| earliest.unwrap_or(0))
+            .then(|| first_times.min().unwrap_or(0))
+    }
+
+    fn timeline_input(&self) -> usize {
+        let is_picture = |route: &Route| matches!(route, Route::Picture);
+        self.routes.iter().position(is_picture).unwrap_or(0)
+    }
+
+    // the inputs line up by running time, as in gst's mxfmux
+    fn shift_ns(&self, input: usize) -> i128 {
+        self.timelines[input].shift_onto(&self.timelines[self.timeline_input()])
     }
 
     fn every_sound_started(&self) -> bool {
@@ -373,7 +394,9 @@ impl MxfMux {
             Some(_) => MAX_JUMP_BESIDE_PICTURE_NS,
             None => MAX_JUMP_OF_SOUND_ALONE_NS,
         };
-        for sound in &mut self.sounds {
+        for index in 0..self.sounds.len() {
+            let start_ns = start_ns - self.shift_ns(self.sounds[index].input);
+            let sound = &mut self.sounds[index];
             for frame in core::mem::take(&mut sound.arrived) {
                 let bytes = frame
                     .domain
@@ -426,7 +449,8 @@ impl MxfMux {
                     Some((d10.edit_rate(), picture))
                 } else {
                     let picture = picture_essence(format, unit).map_err(refused)?;
-                    Some((picture_rate(format, &frame.timing), picture))
+                    let rate = picture_rate(format, &frame.timing).map_err(refused)?;
+                    Some((rate, picture))
                 }
             }
             _ if self.d10 => {
@@ -596,7 +620,7 @@ impl MxfMux {
 }
 
 // a demuxer that found no rate in its file leaves the caps at the slowest rate they allow
-fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Rational {
+fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Result<Rational, &'static str> {
     const UNKNOWN_RATE: Rational = Rational {
         numerator: 1,
         denominator: 1,
@@ -605,26 +629,45 @@ fn picture_rate(format: PictureFormat, first: &FrameTiming) -> Rational {
     let measured = Q16_SECOND_NS
         .checked_div(first.duration_ns)
         .and_then(|framerate| edit_rate(u32::try_from(framerate).ok()?));
-    match measured {
-        Some(measured) if format.edit_rate == UNKNOWN_RATE => measured,
-        _ => format.edit_rate,
-    }
+    let known = format.edit_rate.filter(|rate| *rate != UNKNOWN_RATE);
+    known
+        .or(measured)
+        .or(format.edit_rate)
+        .ok_or("its caps, its headers and its duration give no frame rate")
 }
 
-// a caps size leaves out the blanking lines of a D-10 picture, and the caps of some demuxers no pixel aspect
+// a caps size leaves out the blanking lines of a D-10 picture, and the caps of some demuxers no size, rate or pixel aspect
 fn with_sequence_header(format: PictureFormat, unit: &[u8]) -> PictureFormat {
-    match parse_sequence_header(unit) {
-        Some(sequence) if format.codec == VideoCodec::Mpeg2 => PictureFormat {
-            width: sequence.width,
-            height: sequence.height,
-            pixel_aspect: match format.pixel_aspect {
-                PixelAspect::Any => sequence.pixel_aspect,
-                known => known,
-            },
-            colorimetry: known_colorimetry(format.colorimetry, sequence_colorimetry(unit)),
-            ..format
+    let of_header = match format.codec {
+        VideoCodec::Mpeg2 => parse_sequence_header(unit).map(|sequence| PictureFormat {
+            codec: format.codec,
+            size: Some((sequence.width, sequence.height)),
+            pixel_aspect: sequence.pixel_aspect,
+            colorimetry: sequence_colorimetry(unit),
+            edit_rate: edit_rate(sequence.framerate_q16),
+        }),
+        VideoCodec::H264 if format.size.is_none() => {
+            H264Codec::extract_sps_info(unit).map(|sps| PictureFormat {
+                codec: format.codec,
+                size: Some((sps.width, sps.height)),
+                pixel_aspect: sps.pixel_aspect,
+                colorimetry: sps.colorimetry,
+                edit_rate: sps.framerate.and_then(edit_rate),
+            })
+        }
+        _ => None,
+    };
+    let Some(of_header) = of_header else {
+        return format;
+    };
+    PictureFormat {
+        pixel_aspect: match format.pixel_aspect {
+            PixelAspect::Any => of_header.pixel_aspect,
+            known => known,
         },
-        _ => format,
+        colorimetry: known_colorimetry(format.colorimetry, of_header.colorimetry),
+        edit_rate: format.edit_rate.or(of_header.edit_rate),
+        ..of_header
     }
 }
 
@@ -659,9 +702,10 @@ fn check_d10_sound(sounds: &[SoundTrack]) -> Result<(), &'static str> {
 fn d10_picture(format: PictureFormat, d10: D10Format) -> Result<PictureEssence, &'static str> {
     const TYPE_D10_CODING: [u8; 3] = [0x01, 0x02, 0x01];
     let [compression, profile, d10_family] = TYPE_D10_CODING;
+    let (width, height) = picture_size(format)?;
     Ok(PictureEssence {
-        width: format.width,
-        height: format.height,
+        width,
+        height,
         aspect_ratio: aspect_ratio(format)?,
         coding_label: CodingLabel {
             version: 0x01,
@@ -680,14 +724,21 @@ fn d10_picture(format: PictureFormat, d10: D10Format) -> Result<PictureEssence, 
     })
 }
 
+fn picture_size(format: PictureFormat) -> Result<(u32, u32), &'static str> {
+    format
+        .size
+        .ok_or("neither its caps nor its headers give its size")
+}
+
 fn aspect_ratio(format: PictureFormat) -> Result<(u32, u32), &'static str> {
-    display_aspect(format.width, format.height, format.pixel_aspect)
+    let (width, height) = picture_size(format)?;
+    display_aspect(width, height, format.pixel_aspect)
         .and_then(|(across, down)| Some((u32::try_from(across).ok()?, u32::try_from(down).ok()?)))
         .ok_or("its size has no aspect ratio")
 }
 
 fn picture_essence(format: PictureFormat, unit: &[u8]) -> Result<PictureEssence, &'static str> {
-    let PictureFormat { width, height, .. } = format;
+    let (width, height) = picture_size(format)?;
     let aspect_ratio = aspect_ratio(format)?;
     let CodedPicture {
         coding_label,
@@ -1244,11 +1295,19 @@ mod tests {
     const START_NS: u64 = 1_000 * MS_NS;
 
     fn track() -> SoundTrack {
-        SoundTrack::new(SoundEssence::new(AudioFormat::PcmS16Le, 1, RATE).unwrap())
+        SoundTrack::new(
+            0,
+            SoundEssence::new(AudioFormat::PcmS16Le, 1, RATE).unwrap(),
+        )
     }
 
     fn place(sound: &mut SoundTrack, bytes: &[u8], pts_ns: u64) {
-        sound.place(bytes, Some(pts_ns), START_NS, MAX_JUMP_BESIDE_PICTURE_NS);
+        sound.place(
+            bytes,
+            Some(pts_ns),
+            START_NS.into(),
+            MAX_JUMP_BESIDE_PICTURE_NS,
+        );
     }
 
     fn ten_ms_of(sample: u8) -> Vec<u8> {
@@ -1274,7 +1333,7 @@ mod tests {
 
     #[test]
     fn the_silence_of_alaw_decodes_to_zero() {
-        let mut sound = SoundTrack::new(SoundEssence::new(AudioFormat::Alaw, 1, 8_000).unwrap());
+        let mut sound = SoundTrack::new(0, SoundEssence::new(AudioFormat::Alaw, 1, 8_000).unwrap());
         place(&mut sound, &[1; 80], START_NS + 5 * MS_NS);
         assert_eq!(sound.take(40), [0xd5; 40]);
         assert_eq!(sound.take(120)[80..], [0xd5; 40]);

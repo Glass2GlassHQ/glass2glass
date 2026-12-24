@@ -1092,16 +1092,18 @@ struct StreamSlots {
 impl StreamSlots {
     // takes the presentation times in ascending order, since a chunk in decode order gets the time of the picture shown at its place
     fn new(times_ns: &[u64]) -> Self {
-        let period_ns = shortest_step_ns(times_ns);
-        let mut next_place = 0;
-        let places = times_ns
+        let period_ns = frame_period_ns(times_ns);
+        let mut places: Vec<u64> = times_ns
             .iter()
-            .map(|time_ns| {
-                let place = (time_ns.saturating_add(period_ns / 2) / period_ns).max(next_place);
-                next_place = place + 1;
-                place
-            })
+            .map(|&time_ns| nearest_slot(times_ns, time_ns, period_ns))
             .collect();
+        // a late picture takes the slot it was late for when the next one is on time
+        for index in (1..places.len()).rev() {
+            places[index - 1] = places[index - 1].min(places[index].saturating_sub(1));
+        }
+        for index in 1..places.len() {
+            places[index] = places[index].max(places[index - 1] + 1);
+        }
         Self {
             period_ns,
             lead_ns: times_ns.first().copied().unwrap_or(0),
@@ -1114,9 +1116,42 @@ impl StreamSlots {
     }
 }
 
+// the slots are counted from the first chunk, so rounded timestamps do not fall between two
+fn nearest_slot(times_ns: &[u64], time_ns: u64, period_ns: u64) -> u64 {
+    let slots_in = |ns: u64| ns.saturating_add(period_ns / 2) / period_ns;
+    let lead_ns = times_ns.first().copied().unwrap_or(0);
+    slots_in(lead_ns) + slots_in(time_ns - lead_ns)
+}
+
+// a late picture leaves a short step behind it, which is no frame period while the other pictures are on time
+fn frame_period_ns(times_ns: &[u64]) -> u64 {
+    let mut steps: Vec<u64> = times_ns.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    steps.sort_unstable();
+    let median = steps.get(steps.len() / 2).copied().unwrap_or(0);
+    let typical = steps
+        .iter()
+        .filter(|step| step.abs_diff(median) <= median / 2);
+    let (sum, count) = typical.fold((0, 0), |(sum, count), step| (sum + step, count + 1));
+    let period_ns = u64::checked_div(sum, count).unwrap_or(0);
+    if period_ns < SHORTEST_PERIOD_NS {
+        return shortest_step_ns(times_ns);
+    }
+    let lead_ns = times_ns[0];
+    let is_off_time = |time_ns: &&u64| {
+        let since_slot_ns = (**time_ns - lead_ns) % period_ns;
+        since_slot_ns.min(period_ns - since_slot_ns) > period_ns / 3
+    };
+    let off_time = times_ns.iter().filter(is_off_time).count();
+    match off_time <= times_ns.len() / 10 {
+        true => period_ns,
+        false => shortest_step_ns(times_ns),
+    }
+}
+
+const SHORTEST_PERIOD_NS: u64 = NANOS_PER_SECOND / 1000;
+
 // the mean of the steps up to half a step longer than the shortest one, which leaves gaps out and evens out rounded timestamps
 fn shortest_step_ns(times_ns: &[u64]) -> u64 {
-    const SHORTEST_PERIOD_NS: u64 = NANOS_PER_SECOND / 1000;
     let steps = || {
         times_ns
             .windows(2)

@@ -82,6 +82,9 @@ mod seek_after_end;
 mod observe;
 
 #[cfg(feature = "std")]
+mod sticky_packets;
+
+#[cfg(feature = "std")]
 mod timeline_tracker;
 
 #[cfg(feature = "std")]

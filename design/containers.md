@@ -1414,6 +1414,10 @@ tables, the inverse of the demux-side durations. They are held to the total
 `duration_ns` the input declared when every packet is timed. That last bound
 carries a source's end-of-stream trim through a remux, so ffmpeg decodes a
 remuxed Opus, Vorbis or FLAC stream to the source's samples bit for bit.
+A packet whose timestamp is more than 40 ms ahead of the position moves the position to
+its time on a new page, so a stream that starts after the others and a gap keep their
+places, as gst and ffmpeg write them (`m3299_ogg_late_streams`). The first packet of the
+file is at position 0.
 
 `OggMuxN` holds one `OggStreamMux` per input pad, each its own logical
 bitstream with its own serial, packets interleaved by PTS through the same
@@ -1672,6 +1676,9 @@ under a `text` handler, because CMAF allows only WebVTT and IMSC1 text. Each cue
 is a `vttc` holding a `payl`, the time between cues is an empty `vtte`, and the
 `ftyp` lists the `cwvt` brand. ffmpeg 9 reads a `wvtt` track as an unknown data
 stream, so only g2g's demuxer reads it back (`m2785_mp4mux_wvtt`).
+A text track shows one sample at a time, so a cue that starts before the last one ends
+cuts the last one short, as in ffmpeg. With a fragment per cue the last one has left
+already, and the new cue follows on behind it. The first pause brings the cues back on time.
 
 A `Caps::Text{Ttml}` pad, one TTML document per frame as `ttmlenc` writes and
 `mp4demux` reads, becomes an `stpp` track under a `subt` handler with an `sthd`
@@ -1913,6 +1920,7 @@ no frame of the first segment.
 
 AVI has no timestamps, only one time slot per video chunk, so `avimux` gives a picture the
 slot nearest its time. The slot length is the mean step between pictures without the gaps.
+A few late pictures do not change it, and each takes the slot it was late for.
 An empty chunk fills each slot without a picture, ahead of the first one too, as ffmpeg
 writes them inside a stream. The times are sorted first, since AVI stores B-frames in decode order.
 Late audio gets its start in `dwStart`, which ffmpeg reads and gst's `avidemux` ignores. A gap
@@ -2231,7 +2239,8 @@ channel is silently dropped.
 
 `interleave` and `audiointerleave` make input pad `i` channel `i` of the output, with the
 PCM shape set by `format` and `rate`, since a fan-in declares its output before its pads
-negotiate. `interleave` joins the pads by sample count, so it takes no notice of a `Gap`. `audiointerleave` puts each
+negotiate. `interleave` joins the pads by sample count, so it takes no notice of a `Gap`. `audiomixer` and `audiointerleave`
+play only the samples inside an input's segment. `audiointerleave` puts each
 buffer at its running time, from 0: a pad that starts late is silent until then, and a
 timestamp more than `alignment-threshold` (40 ms) off the sample count moves the pad once
 it has been off for `discont-wait` (1 s), as in gst. It sends `output-buffer-duration`
@@ -2685,13 +2694,15 @@ without channel status data. `mxfwrite.rs` builds the partitions, header sets an
 and tags `mxf.rs` reads.
 
 Essence is frame-wrapped. An edit unit is one picture and each track's samples
-for its duration, so a picture track needs a frame rate in its caps. A rate of 1/1, which
-a demuxer leaves when its file states none, is replaced by the first picture's
-duration. The header has every track's format and a decoder can send its real one
+for its duration, so a picture track needs a frame rate. A size or rate that the caps
+leave open, as those of `tsdemux` do, comes from the first H.264 or MPEG-2 sequence
+header, and a rate in neither from the first picture's duration. A rate of 1/1, which a
+demuxer leaves when its file states none, is replaced by that duration. The header has every track's format and a decoder can send its real one
 late, so the file opens once each sound input has sent a frame or ended, or a live
 picture is due. A format change after an input's first frame is refused. At
 30000/1001 the sample counts alternate as 1602, 1601, 1602, 1601, 1602. A file
 of sound has 25 edit units a second. The first picture's pts starts the file.
+Inputs on different timelines, an MPEG-TS and a WAV file, line up by running time.
 Sound that starts later gets silence ahead of it, and samples from before it are
 dropped. A gap or overlap of over 40 ms is filled or cut. A timestamp that jumps
 further than an hour, or a day beside a picture track, is taken as a bad one: the

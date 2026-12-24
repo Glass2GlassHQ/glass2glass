@@ -85,6 +85,27 @@ async fn inputs_whose_segments_start_apart_mix_from_the_start_of_each() {
 }
 
 #[tokio::test]
+async fn a_buffer_across_the_segment_edges_is_cut_there() {
+    const START_MS: u64 = 1_000;
+    let segment = PipelinePacket::Segment(Segment {
+        start: START_MS * MS,
+        stop: Some((START_MS + 5) * MS),
+        ..Segment::new()
+    });
+    let packets = [
+        (0, segment),
+        (0, samples(START_MS - 4, &[1, 2])),
+        (0, samples(START_MS - 2, &[3, 4, 5, 6])),
+        (0, samples(START_MS + 2, &[7, 8, 9, 10])),
+    ];
+    let output: Vec<i16> = mixed(&sent(&mut mixer(1), packets).await)
+        .into_iter()
+        .flat_map(|(_, values)| values)
+        .collect();
+    assert_eq!(output, [5, 6, 7, 8, 9]);
+}
+
+#[tokio::test]
 async fn a_segment_whose_timestamps_start_over_plays_behind_the_last() {
     let packets = [
         (0, segment(0, 0)),

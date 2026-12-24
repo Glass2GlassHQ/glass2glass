@@ -24,6 +24,8 @@ use crate::runtime::instrument::{EdgeCounters, Probe};
 #[cfg(feature = "std")]
 use crate::runtime::packet_log::log_pushed;
 #[cfg(feature = "std")]
+use crate::runtime::sticky_packets::StickyPackets;
+#[cfg(feature = "std")]
 use crate::segment::Segment;
 
 pub fn bounded<T>(capacity: usize) -> (Sender<T>, Receiver<T>) {
@@ -463,11 +465,12 @@ struct EndpointState {
     retired: bool,
     producer: Option<Waker>,
     mutator: Option<Waker>,
-    caps: Option<Caps>,
-    /// The segment in force on this edge and the last `DataFrame` that
-    /// crossed under it (PTS, duration), so a source replacement can continue
-    /// the running time its predecessor reached.
-    segment: Option<Segment>,
+    sticky: StickyPackets,
+    // the element that just took over this edge is given the packets its consumer already has
+    consumer_has_sticky: bool,
+    /// The last `DataFrame` that crossed under the segment in force on this edge
+    /// (PTS, duration), so a source replacement can continue the running time its
+    /// predecessor reached.
     last_frame: Option<(u64, u64)>,
     // the last DataFrame sequence the consumer below saw on this edge
     last_sequence: Option<u64>,
@@ -491,24 +494,48 @@ impl ProducerEndpoint {
 
     /// The caps flowing on this edge right now.
     pub(crate) fn caps(&self) -> Option<Caps> {
-        self.state.lock().caps.clone()
+        self.state.lock().sticky.caps.clone()
     }
 
     pub(crate) fn set_caps(&self, caps: &Caps) {
-        self.state.lock().caps = Some(caps.clone());
+        self.state.lock().sticky.caps = Some(caps.clone());
     }
 
-    /// Follow what crosses this edge: the shape it carries and the timeline it
-    /// carries it on, renumbering frames after a takeover so the sequence the
+    pub(crate) fn sticky(&self) -> StickyPackets {
+        self.state.lock().sticky.clone()
+    }
+
+    // the endpoint between a spliced element and the consumer that `above` fed until now
+    pub(crate) fn between_splice_and_consumer(above: &Self, spliced_caps: &Caps) -> Arc<Self> {
+        let above = above.state.lock();
+        let mut sticky = above.sticky.clone();
+        sticky.caps = Some(spliced_caps.clone());
+        Arc::new(Self {
+            state: Mutex::new(EndpointState {
+                sticky,
+                consumer_has_sticky: true,
+                continue_after: above.last_sequence,
+                ..EndpointState::default()
+            }),
+            ..Self::default()
+        })
+    }
+
+    /// Follow what crosses this edge: the shape it carries, the timeline it
+    /// carries it on and the tags, renumbering frames after a takeover so the sequence the
     /// consumer sees keeps rising. Called once per push while a run is mutable, and never
     /// otherwise (the endpoint is `None`), so an ordinary run keeps its single
     /// branch and the zero-alloc proofs are untouched.
-    pub(crate) fn observe(&self, packet: &mut PipelinePacket) {
+    pub(crate) fn observe(&self, packet: &mut PipelinePacket) -> ProbeAction {
+        let mut g = self.state.lock();
+        if g.consumer_has_sticky && g.sticky.is_repeated_by(packet) {
+            return ProbeAction::Drop;
+        }
+        g.sticky.note(packet);
         match packet {
-            PipelinePacket::CapsChanged(caps) => self.state.lock().caps = Some(caps.clone()),
-            PipelinePacket::Segment(segment) => self.state.lock().segment = Some(*segment),
+            PipelinePacket::Flush => g.consumer_has_sticky = false,
             PipelinePacket::DataFrame(frame) => {
-                let mut g = self.state.lock();
+                g.consumer_has_sticky = false;
                 g.last_frame = Some((frame.timing.pts_ns, frame.timing.duration_ns));
                 if let Some(last) = g.continue_after.take() {
                     g.sequence_shift = match frame.sequence <= last {
@@ -521,6 +548,7 @@ impl ProducerEndpoint {
             }
             _ => {}
         }
+        ProbeAction::Pass
     }
 
     /// The segment the packets on this edge are timed against, and the last
@@ -528,7 +556,7 @@ impl ProducerEndpoint {
     /// something crosses.
     pub(crate) fn timeline(&self) -> (Option<Segment>, Option<(u64, u64)>) {
         let g = self.state.lock();
-        (g.segment, g.last_frame)
+        (g.sticky.segment, g.last_frame)
     }
 
     pub(crate) fn last_sequence(&self) -> Option<u64> {
@@ -665,7 +693,7 @@ impl ProducerEndpoint {
         g.retired = false;
         g.detached = None;
         g.staged = None;
-        g.segment = None;
+        g.sticky.segment = None;
         g.last_frame = None;
         g.continue_after = g.last_sequence;
         g.sequence_shift = 0;
@@ -817,7 +845,7 @@ impl LinkSender {
     }
 
     #[cfg(feature = "std")]
-    async fn send_packet(&self, packet: PipelinePacket) -> Result<(), G2gError> {
+    pub(crate) async fn send_packet(&self, packet: PipelinePacket) -> Result<(), G2gError> {
         self.data.send(packet).await.map_err(|_| G2gError::Shutdown)
     }
 
@@ -1642,7 +1670,10 @@ impl OutputSink for SenderSink {
         // settled.
         #[cfg(feature = "std")]
         if let Some(endpoint) = &self.endpoint {
-            endpoint.observe(packet);
+            if endpoint.observe(packet) == ProbeAction::Drop {
+                packet_slot.take();
+                return Poll::Ready(Ok(PushOutcome::Accepted));
+            }
         }
         // One clock read serves the age, the transit stamp and the blocked stamp.
         let mut now = LazyNow::default();

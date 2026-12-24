@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::{
-    AudioFormat, Caps, ChannelLayout, Frame, FrameTiming, MultiInputElement, PipelineClock,
-    PipelinePacket,
+    AudioFormat, Caps, ChannelLayout, Dim, Frame, FrameTiming, MultiInputElement, PipelineClock,
+    PipelinePacket, Rate,
 };
 use g2g_plugins::mxfdemux::forwardable_tracks;
 use g2g_plugins::mxfmux::MxfMux;
@@ -169,6 +169,32 @@ async fn mxfdemux_reads_the_file_back() {
             .unwrap()
     };
     assert_eq!(index(&first), index(&second));
+}
+
+// `tsdemux` opens with caps that have no size and no frame rate
+#[tokio::test]
+async fn pictures_of_an_mpeg_ts_are_written() {
+    const MPEG_TS: &str = "h264_64x48_25fps_gop10.ts";
+    for parser in ["h264parse !", ""] {
+        let source = format!("filesrc location={} ! tsdemux ! {parser}", fixture(MPEG_TS));
+        let file = muxed("ts.mxf", &source).await;
+        let tracks = forwardable_tracks(&file);
+        let [track] = tracks.as_slice() else {
+            panic!("one track is written, not {}", tracks.len());
+        };
+        let Caps::CompressedVideo {
+            width,
+            height,
+            framerate,
+            ..
+        } = &track.caps
+        else {
+            panic!("{:?}", track.caps);
+        };
+        assert_eq!((width, height), (&Dim::Fixed(64), &Dim::Fixed(48)));
+        assert_eq!(framerate, &Rate::Fixed(25 << 16));
+        assert!(klvs(&file).iter().any(|(_, key, _)| *key == PICTURE_KEY));
+    }
 }
 
 #[tokio::test]

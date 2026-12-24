@@ -4,13 +4,20 @@
 
 #![cfg(feature = "std")]
 
-use g2g_core::{ByteStreamEncoding, MultiOutputElement};
+use g2g_core::{
+    AudioFormat, ByteStreamEncoding, Caps, ChannelLayout, Frame, FrameTiming, MultiInputElement,
+    MultiOutputElement, PipelinePacket,
+};
 use g2g_plugins::ogg::OggCodec;
 use g2g_plugins::oggdemux::{OggDemuxN, OggPort};
+use g2g_plugins::oggmuxn::OggMuxN;
 
 #[path = "common/demux_ports.rs"]
 mod demux_ports;
 use demux_ports::Port;
+#[path = "common/collect_sink.rs"]
+mod collect_sink;
+use collect_sink::CollectSink;
 
 const MS: u64 = 1_000_000;
 
@@ -52,6 +59,59 @@ async fn sound_that_starts_after_the_picture_does_so_from_ogg() {
     assert_eq!(video.pts_ns[..4], [0; 4]);
     assert!(video.pts_ns.iter().all(|pts_ns| pts_ns % (40 * MS) == 0));
     assert!((180 * MS..=200 * MS).contains(&audio.pts_ns[OPUS_HEADERS]));
+}
+
+#[tokio::test]
+async fn oggmux_keeps_a_late_start_and_a_gap() {
+    const PACKET_MS: u64 = 20;
+    // a stereo CELT packet, long enough that a page holds ten
+    let mut opus_packet = vec![0; 400];
+    opus_packet[0] = 0xfc;
+    let opus = Caps::Audio {
+        format: AudioFormat::Opus,
+        channels: 2,
+        sample_rate: 48_000,
+        channel_layout: ChannelLayout::UNSPECIFIED,
+    };
+    let whole: Vec<u64> = (0..100).map(|n| n * PACKET_MS).collect();
+    let late_with_a_gap: Vec<u64> = (25..50).chain(75..100).map(|n| n * PACKET_MS).collect();
+    let inputs = [whole, late_with_a_gap];
+    let mut mux = OggMuxN::new(inputs.len());
+    let mut file = CollectSink::default();
+    for input in 0..inputs.len() {
+        mux.configure_pipeline(input, &opus).unwrap();
+    }
+    for (input, starts_ms) in inputs.iter().enumerate() {
+        for pts_ms in starts_ms {
+            let timing = FrameTiming {
+                pts_ns: pts_ms * MS,
+                duration_ns: PACKET_MS * MS,
+                ..FrameTiming::default()
+            };
+            let packet = Frame::from_system_bytes(opus_packet.clone(), timing, 0);
+            mux.process(input, PipelinePacket::DataFrame(packet), &mut file)
+                .await
+                .unwrap();
+        }
+        mux.process(input, PipelinePacket::Eos, &mut file)
+            .await
+            .unwrap();
+    }
+    let mut bytes = Vec::new();
+    for packet in &file.packets {
+        if let PipelinePacket::DataFrame(frame) = packet {
+            bytes.extend(frame.domain.as_system_slice().unwrap());
+        }
+    }
+    let ports = demuxed(&bytes, &[OggCodec::Opus, OggCodec::Opus]).await;
+    for (port, starts_ms) in ports.iter().zip(&inputs) {
+        const OPUS_HEADERS: usize = 1;
+        let times_ms: Vec<u64> = port.pts_ns[OPUS_HEADERS..]
+            .iter()
+            .map(|pts_ns| pts_ns / MS)
+            .collect();
+        assert_eq!(&times_ms, starts_ms);
+    }
 }
 
 // ffmpeg -i <sine, 2.6 s> -af aselect=not(between(t\,1.3\,1.899)) into Matroska, then -c copy

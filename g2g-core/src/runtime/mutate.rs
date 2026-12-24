@@ -56,6 +56,7 @@ use crate::runtime::property_mailbox::{PropertyAccess, PropertyMailbox, Property
 use crate::runtime::run_end::RunEndRequest;
 use crate::runtime::runner::re_solve_downstream_dyn_sink;
 use crate::runtime::solver::{resolve_forward_output, ForwardResolve};
+use crate::runtime::sticky_packets::StickyPackets;
 use crate::segment::Segment;
 
 /// Builds the converter chain a caps-changing operation needs when the shape it
@@ -1495,9 +1496,7 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
         // needed.
         endpoint.request_park();
         let mut original = self.detach(&endpoint, deadline).await?;
-        let last_endpoint = ProducerEndpoint::new();
-        last_endpoint.set_caps(&final_caps);
-        last_endpoint.continue_sequence_after(endpoint.last_sequence());
+        let last_endpoint = ProducerEndpoint::between_splice_and_consumer(&endpoint, &final_caps);
         original.set_mutation(Some(last_endpoint.clone()));
 
         // A caps-changing splice announces itself here, while the producer is
@@ -1585,6 +1584,16 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
             }
             names.push(name);
             spliced.push((done_rx, properties));
+        }
+        if let Err(e) = send_sticky(
+            &first_feed_tx,
+            &endpoint,
+            &StickyPackets::of_caps(&edge_caps),
+        )
+        .await
+        {
+            endpoint.unpark(None);
+            return Err(e);
         }
         endpoint.unpark(Some(first_feed_tx));
 
@@ -1710,11 +1719,9 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
         };
         output.set_mutation(None);
 
-        if caps_change {
-            if let Err(e) = output.send_caps(upstream_caps).await {
-                up_endpoint.unpark(None);
-                return Err(MutationError::Refused(e));
-            }
+        if let Err(e) = send_sticky(&output, &up_endpoint, &own_endpoint.sticky()).await {
+            up_endpoint.unpark(None);
+            return Err(e);
         }
         up_endpoint.continue_sequence_after(own_endpoint.last_sequence());
         up_endpoint.unpark(Some(output));
@@ -1899,6 +1906,11 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
                 return Err(e);
             }
         };
+        if let Err(e) = send_sticky(&feed_tx, &endpoint, &StickyPackets::of_caps(&edge_caps)).await
+        {
+            endpoint.unpark(None);
+            return Err(e);
+        }
         endpoint.unpark(Some(feed_tx));
 
         self.edges[edge].consumer = replacement;
@@ -2395,6 +2407,20 @@ impl<'a, 'f, 's> MutationService<'a, 'f, 's> {
         }
         Ok(name)
     }
+}
+
+// queued ahead of the first frame, as gst sends a pad's sticky events to the element linked to it
+async fn send_sticky(
+    link: &LinkSender,
+    producer: &ProducerEndpoint,
+    known: &StickyPackets,
+) -> Result<(), MutationError> {
+    for packet in producer.sticky().missing_from(known) {
+        link.send_packet(packet)
+            .await
+            .map_err(|_| MutationError::GraphEnded)?;
+    }
+    Ok(())
 }
 
 /// The segment a replacement source opens with: its own timeline, based at the

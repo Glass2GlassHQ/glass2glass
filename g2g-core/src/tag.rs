@@ -8,7 +8,7 @@
 //! ...) as a [`TagList`], delivered to the application out of band on the bus
 //! ([`BusMessage::Tag`](crate::bus::BusMessage::Tag)) and to the elements
 //! downstream in the stream
-//! ([`PipelinePacket::Tags`](crate::PipelinePacket::Tags)). Common keys are typed;
+//! ([`PipelinePacket::Tags`]). Common keys are typed;
 //! anything else keeps its container-native name in [`Tag::Other`], so a tag a
 //! given container defines but this enum doesn't still round-trips.
 //!
@@ -36,6 +36,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::frame::PipelinePacket;
 use crate::meta::Orientation;
 use crate::VideoCodec;
 
@@ -408,6 +409,44 @@ pub fn resolve_tags(global: &TagList, stream: &TagList) -> TagList {
         out.push(tag.clone());
     }
     out
+}
+
+// the tags one stream carried so far, for whoever sends them again
+#[doc(hidden)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamTags {
+    pub global: TagList,
+    pub stream: TagList,
+}
+
+impl StreamTags {
+    pub fn note(&mut self, tags: &TagList, scope: TagScope) {
+        let known = match scope {
+            TagScope::Global => &mut self.global,
+            TagScope::Stream => &mut self.stream,
+        };
+        *known = resolve_tags(known, tags);
+    }
+
+    // the tags that apply to the stream, `set` being those set on the element itself, which win
+    pub fn under(&self, set: &TagList) -> TagList {
+        resolve_tags(&resolve_tags(&self.global, &self.stream), set)
+    }
+
+    pub fn packets(&self) -> impl Iterator<Item = PipelinePacket> + '_ {
+        [
+            (&self.global, TagScope::Global),
+            (&self.stream, TagScope::Stream),
+        ]
+        .into_iter()
+        .filter_map(|(tags, scope)| tags_packet(tags.clone(), scope))
+    }
+}
+
+// `None` for an empty list, which gst sends no event for
+#[doc(hidden)]
+pub fn tags_packet(tags: TagList, scope: TagScope) -> Option<PipelinePacket> {
+    (!tags.is_empty()).then_some(PipelinePacket::Tags { tags, scope })
 }
 
 /// Split a muxer's tags into what the container-level slot carries and what each
