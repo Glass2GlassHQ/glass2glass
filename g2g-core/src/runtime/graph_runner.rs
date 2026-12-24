@@ -6983,6 +6983,22 @@ async fn settle_wake<E: MultiInputElement>(
     }
 }
 
+pub(crate) fn configure_pad(
+    mux: &mut dyn DynMultiInputElement,
+    pad: usize,
+    new_caps: &Caps,
+    instance: Option<&str>,
+) -> Result<Caps, G2gError> {
+    let input_caps = solve_mux_input_dyn(new_caps, mux, pad)?;
+    log_caps_rejected(
+        instance,
+        &input_caps,
+        mux.configure_pipeline(pad, &input_caps),
+    )?
+    .reject_refixate()?;
+    Ok(input_caps)
+}
+
 /// An input's `CapsChanged` on a muxer arm. MX-1: re-solve the input against its
 /// pad constraint and reconfigure the pad; the input-side change is consumed,
 /// not forwarded as if it were the merged output. MX-2: emit one downstream
@@ -6999,13 +7015,12 @@ async fn apply_pad_caps<E: MultiInputElement>(
     current_output: &mut Caps,
     adapter: &mut SenderSink,
 ) -> Result<(), G2gError> {
-    let input_caps = solve_mux_input_dyn(new_caps, &*mux as &dyn DynMultiInputElement, pad)?;
-    log_caps_rejected(
+    let input_caps = configure_pad(
+        mux as &mut dyn DynMultiInputElement,
+        pad,
+        new_caps,
         probe.as_deref().map(|p| p.name()),
-        &input_caps,
-        mux.configure_pipeline(pad, &input_caps),
-    )?
-    .reject_refixate()?;
+    )?;
     let new_output = solve_mux_output_dyn(&*mux as &dyn DynMultiInputElement)?;
     if new_output != *current_output {
         *current_output = new_output.clone();

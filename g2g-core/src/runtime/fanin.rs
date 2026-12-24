@@ -47,7 +47,8 @@ use crate::runtime::channel::{
 };
 use crate::runtime::coordinator::log_caps_rejected;
 use crate::runtime::graph_runner::{
-    run_graph_inner, sink_arm_on, traced_source_probe, GraphNodeRef, SinkArmIo, SourceFrameSpans,
+    configure_pad, run_graph_inner, sink_arm_on, traced_source_probe, GraphNodeRef, SinkArmIo,
+    SourceFrameSpans,
 };
 use crate::runtime::instrument::{frame_stamp, EdgeCounters, ElementProbe, Probe};
 use crate::runtime::join::{dynamic_join, join_all, select2, Either};
@@ -2199,6 +2200,61 @@ impl<'a> DynamicFaninHandle<'a> {
     }
 }
 
+/// What the fan-in arm of a dynamic run reads: the packets of every attached
+/// input, and the inputs still to attach.
+#[cfg(feature = "std")]
+struct DynamicInputs<'a> {
+    tagged_rx: Receiver<(usize, PipelinePacket)>,
+    /// Held while the handle can still add inputs, so the tagged channel does not
+    /// close (and end the run) before any source attaches.
+    tagged_tx: Option<Sender<(usize, PipelinePacket)>>,
+    new_input_rx: Receiver<InputRequest<'a>>,
+    new_arm_tx: Sender<BoxFuture<'a, Result<FaninArmOut, G2gError>>>,
+    tap: FaninTap,
+    probe: Arc<ElementProbe>,
+}
+
+#[cfg(feature = "std")]
+impl<'a> DynamicInputs<'a> {
+    /// The next packet of any input, its pad configured first when the packet
+    /// changes its caps. `None` once the handle is gone and every input has ended.
+    async fn next(
+        &mut self,
+        element: &mut dyn DynMultiInputElement,
+    ) -> Result<Option<(usize, PipelinePacket)>, G2gError> {
+        let received = loop {
+            let Some(tagged_tx) = &self.tagged_tx else {
+                break self.tagged_rx.recv().await;
+            };
+            // Attach every input queued so far BEFORE draining the next packet,
+            // so an input requested before a frame is never missed (select2
+            // below is left-biased toward the data channel; mirrors the M310
+            // fan-out drain-first gotcha).
+            let request = match self.new_input_rx.try_recv() {
+                Some(request) => Some(request),
+                None => match select2(self.tagged_rx.recv(), self.new_input_rx.recv()).await {
+                    Either::Left(received) => break received,
+                    Either::Right(request) => request,
+                },
+            };
+            match request {
+                Some(request) => {
+                    attach_input(request, element, tagged_tx, &self.new_arm_tx, &mut self.tap)
+                        .await?;
+                }
+                None => self.tagged_tx = None,
+            }
+        };
+        if let Some((pad, packet)) = &received {
+            log_received(self.probe.log_name(), packet);
+            if let PipelinePacket::CapsChanged(caps) = packet {
+                configure_pad(element, *pad, caps, Some(self.probe.name()))?;
+            }
+        }
+        Ok(received)
+    }
+}
+
 /// Drives `N sources -> dynamic aggregator` (fan-in request pads), where
 /// inputs can be added at runtime through the returned [`DynamicFaninHandle`].
 /// The fan-in dual of
@@ -2309,11 +2365,17 @@ where
                 Vec::new(),
             );
         }
-        let mut tap = FaninTap {
-            obs: observer,
-            namer,
+        let mut inputs = DynamicInputs {
+            tagged_rx,
+            tagged_tx: Some(tagged_tx),
+            new_input_rx,
+            new_arm_tx,
+            tap: FaninTap {
+                obs: observer,
+                namer,
+            },
+            probe: agg_probe.clone(),
         };
-        let probe_for_agg = agg_probe.clone();
 
         let aggregator_arm: BoxFuture<'a, Result<FaninArmOut, G2gError>> = Box::pin(async move {
             // Coerce once so configure / process go through the boxed-future Dyn
@@ -2321,88 +2383,20 @@ where
             let aggregator: &mut dyn DynMultiInputElement = aggregator;
             let mut null = NullSink;
             let mut consumed = 0u64;
-            let mut accepting = true;
-            // Hold one tagged sender open while we still accept inputs, so the
-            // tagged channel does not close (and end the run) before any source
-            // attaches. Dropped the moment the handle goes away.
-            let mut keepalive: Option<Sender<(usize, PipelinePacket)>> = Some(tagged_tx);
-            loop {
-                // Attach every input queued so far BEFORE draining the next packet,
-                // so an input requested before a frame is never missed (select2
-                // below is left-biased toward the data channel; mirrors the M310
-                // fan-out drain-first gotcha).
-                while let Some(request) = new_input_rx.try_recv() {
-                    let tx = keepalive.as_ref().expect("keepalive held while accepting");
-                    attach_input(request, aggregator, tx, &new_arm_tx, &mut tap).await?;
+            while let Some((pad, packet)) = inputs.next(aggregator).await? {
+                let stamp = frame_stamp(&packet);
+                if stamp.is_some() {
+                    consumed += 1;
+                    inputs.probe.record_fill(inputs.tagged_rx.fill_percent());
                 }
-
-                if accepting {
-                    let next = select2(tagged_rx.recv(), new_input_rx.recv()).await;
-                    if let Either::Left(Some((_, packet))) = &next {
-                        log_received(probe_for_agg.log_name(), packet);
-                    }
-                    match next {
-                        Either::Left(Some((pad, PipelinePacket::Eos))) => {
-                            // Per-input end: let the aggregator flush that pad. It
-                            // must not forward Eos; the run owns the end.
-                            aggregator
-                                .process(pad, PipelinePacket::Eos, &mut null)
-                                .await?;
-                        }
-                        Either::Left(Some((pad, packet))) => {
-                            let stamp = frame_stamp(&packet);
-                            if stamp.is_some() {
-                                consumed += 1;
-                                probe_for_agg.record_fill(tagged_rx.fill_percent());
-                            }
-                            let t0 = stamp.and_then(|_| ElementProbe::mark());
-                            aggregator.process(pad, packet, &mut null).await?;
-                            if let Some(stamp) = stamp {
-                                probe_for_agg.record_frame_processed(stamp, 0, t0);
-                            }
-                        }
-                        // Unreachable while `keepalive` is held (a live sender keeps
-                        // the channel open), but folded into the end path for safety.
-                        Either::Left(None) => return Ok(FaninArmOut::Aggregator(consumed)),
-                        Either::Right(Some(request)) => {
-                            let tx = keepalive.as_ref().expect("keepalive held while accepting");
-                            attach_input(request, aggregator, tx, &new_arm_tx, &mut tap).await?;
-                        }
-                        // Handle dropped: stop accepting and release the keepalive
-                        // so the tagged channel can close once every attached input
-                        // has ended.
-                        Either::Right(None) => {
-                            accepting = false;
-                            keepalive = None;
-                        }
-                    }
-                } else {
-                    let next = tagged_rx.recv().await;
-                    if let Some((_, packet)) = &next {
-                        log_received(probe_for_agg.log_name(), packet);
-                    }
-                    match next {
-                        Some((pad, PipelinePacket::Eos)) => {
-                            aggregator
-                                .process(pad, PipelinePacket::Eos, &mut null)
-                                .await?;
-                        }
-                        Some((pad, packet)) => {
-                            let stamp = frame_stamp(&packet);
-                            if stamp.is_some() {
-                                consumed += 1;
-                                probe_for_agg.record_fill(tagged_rx.fill_percent());
-                            }
-                            let t0 = stamp.and_then(|_| ElementProbe::mark());
-                            aggregator.process(pad, packet, &mut null).await?;
-                            if let Some(stamp) = stamp {
-                                probe_for_agg.record_frame_processed(stamp, 0, t0);
-                            }
-                        }
-                        None => return Ok(FaninArmOut::Aggregator(consumed)),
-                    }
+                let t0 = stamp.and_then(|_| ElementProbe::mark());
+                // The aggregator flushes a pad on its `Eos` and must not forward it.
+                aggregator.process(pad, packet, &mut null).await?;
+                if let Some(stamp) = stamp {
+                    inputs.probe.record_frame_processed(stamp, 0, t0);
                 }
             }
+            Ok(FaninArmOut::Aggregator(consumed))
         });
 
         // The aggregator arm owns `new_arm_tx`; when it returns (run end) the arm
@@ -2555,11 +2549,17 @@ where
                 Vec::new(),
             );
         }
-        let mut tap = FaninTap {
-            obs: observer,
-            namer,
+        let mut inputs = DynamicInputs {
+            tagged_rx,
+            tagged_tx: Some(tagged_tx),
+            new_input_rx,
+            new_arm_tx,
+            tap: FaninTap {
+                obs: observer,
+                namer,
+            },
+            probe: mux_probe.clone(),
         };
-        let probe_for_mux = mux_probe.clone();
         let probe_for_sink = sink_probe.clone();
 
         // Sink arm: configure on the muxer's output `CapsChanged`, then process
@@ -2603,82 +2603,50 @@ where
             let mux: &mut dyn DynMultiInputElement = mux;
             let mut out = SenderSink::new(out_tx);
             // M947: downstream backpressure is push-wait, not muxing work.
-            out.set_push_wait_probe(Some(probe_for_mux.clone()));
+            out.set_push_wait_probe(Some(inputs.probe.clone()));
             let mut merged_tap = Some(out_tap);
             let mut current_output: Option<Caps> = None;
             let mut consumed = 0u64;
-            let mut accepting = true;
-            let mut keepalive: Option<Sender<(usize, PipelinePacket)>> = Some(tagged_tx);
-            loop {
-                while let Some(request) = new_input_rx.try_recv() {
-                    let tx = keepalive.as_ref().expect("keepalive held while accepting");
-                    attach_input(request, mux, tx, &new_arm_tx, &mut tap).await?;
+            while let Some((pad, packet)) = inputs.next(mux).await? {
+                // An input's caps are not the merged ones, which go out ahead of
+                // the next frame.
+                if matches!(packet, PipelinePacket::CapsChanged(_)) && !mux.forwards_caps_changes()
+                {
+                    continue;
                 }
-
-                let next = if accepting {
-                    match select2(tagged_rx.recv(), new_input_rx.recv()).await {
-                        Either::Left(packet) => packet,
-                        Either::Right(Some(request)) => {
-                            let tx = keepalive.as_ref().expect("keepalive held while accepting");
-                            attach_input(request, mux, tx, &new_arm_tx, &mut tap).await?;
-                            continue;
-                        }
-                        Either::Right(None) => {
-                            // Handle dropped: stop accepting, release the keepalive
-                            // so the tagged channel closes once inputs end.
-                            accepting = false;
-                            keepalive = None;
-                            continue;
-                        }
-                    }
-                } else {
-                    tagged_rx.recv().await
-                };
-                if let Some((_, packet)) = &next {
-                    log_received(probe_for_mux.log_name(), packet);
-                }
-
-                match next {
-                    Some((pad, PipelinePacket::Eos)) => {
-                        // Per-input end: let the muxer flush that pad. It must not
-                        // forward Eos; this runner owns the merged end.
-                        mux.process(pad, PipelinePacket::Eos, &mut out).await?;
-                    }
-                    Some((pad, packet)) => {
-                        let stamp = frame_stamp(&packet);
-                        if stamp.is_some() {
-                            // Couple the merged output to the sink: emit one
-                            // `CapsChanged` whenever the derived output firms up or
-                            // shifts (a newly attached pad can change it), before
-                            // the frame it qualifies.
-                            if let Ok(oc) = mux.output_caps() {
-                                if current_output.as_ref() != Some(&oc) {
-                                    if let Some(obs) = &tap.obs {
-                                        // First solved output: the merged edge can
-                                        // now be registered with real caps.
-                                        if let Some(t) = merged_tap.take() {
-                                            obs.add_edge(
-                                                DYN_FANIN_NODE,
-                                                DYN_FANIN_SINK_NODE,
-                                                oc.clone(),
-                                                t,
-                                            );
-                                        }
-                                    }
-                                    out.push(PipelinePacket::CapsChanged(oc.clone())).await?;
-                                    current_output = Some(oc);
+                let stamp = frame_stamp(&packet);
+                if stamp.is_some() {
+                    // Couple the merged output to the sink: emit one
+                    // `CapsChanged` whenever the derived output firms up or
+                    // shifts (a newly attached pad can change it), before
+                    // the frame it qualifies.
+                    if let Ok(oc) = mux.output_caps() {
+                        if current_output.as_ref() != Some(&oc) {
+                            if let Some(obs) = &inputs.tap.obs {
+                                // First solved output: the merged edge can
+                                // now be registered with real caps.
+                                if let Some(t) = merged_tap.take() {
+                                    obs.add_edge(
+                                        DYN_FANIN_NODE,
+                                        DYN_FANIN_SINK_NODE,
+                                        oc.clone(),
+                                        t,
+                                    );
                                 }
                             }
-                            consumed += 1;
-                            probe_for_mux.record_fill(tagged_rx.fill_percent());
-                        }
-                        let t0 = stamp.and_then(|_| ElementProbe::mark());
-                        mux.process(pad, packet, &mut out).await?;
-                        if let Some(stamp) = stamp {
-                            probe_for_mux.record_frame_processed(stamp, 0, t0);
+                            out.push(PipelinePacket::CapsChanged(oc.clone())).await?;
+                            current_output = Some(oc);
                         }
                     }
-                    None => break,
+                    consumed += 1;
+                    inputs.probe.record_fill(inputs.tagged_rx.fill_percent());
+                }
+                let t0 = stamp.and_then(|_| ElementProbe::mark());
+                // The muxer flushes a pad on its `Eos` and must not forward it:
+                // this runner owns the merged end.
+                mux.process(pad, packet, &mut out).await?;
+                if let Some(stamp) = stamp {
+                    inputs.probe.record_frame_processed(stamp, 0, t0);
                 }
             }
             // Close the merged link so the sink arm ends.
