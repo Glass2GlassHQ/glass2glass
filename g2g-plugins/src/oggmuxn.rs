@@ -81,6 +81,7 @@ use crate::opusparse::{
 use crate::streamtags::StreamTags;
 use crate::vorbiscomment::{empty_vorbis_comment, vorbis_comment, OPUS_TAGS_MAGIC, VENDOR};
 use g2g_core::log::short_type_name;
+use g2g_core::time::ns_to_ticks;
 
 /// Default serial number of the first logical bitstream, overridable via the
 /// `serial` property. Any value identifies a stream as long as it is unique
@@ -137,6 +138,11 @@ struct OggStreamMux {
     /// Whether upstream left an audio packet untimed, which voids `declared_ns`
     /// as a bound on the granule position.
     untimed: bool,
+    first_pts_ns: Option<u64>,
+    // what granule position 0 is on the input's timeline, settled with the headers
+    origin_ns: i128,
+    // the late start and the gaps the granule positions step over
+    skipped_samples: u64,
     /// Vorbis packet-duration tables, parsed once ident + setup have landed.
     vorbis: Option<VorbisLapping>,
 }
@@ -156,6 +162,9 @@ impl OggStreamMux {
             natural_samples: 0,
             declared_ns: 0,
             untimed: false,
+            first_pts_ns: None,
+            origin_ns: 0,
+            skipped_samples: 0,
             vorbis: None,
         }
     }
@@ -248,9 +257,30 @@ impl OggStreamMux {
     }
 
     /// Queue one audio packet, returning whatever pages completed.
-    fn push_audio(&mut self, packet: &[u8], duration_ns: u64) -> Vec<u8> {
-        let granule = self.advance_granule(packet, duration_ns);
-        self.writer.push_packet(packet.to_vec(), granule)
+    fn push_audio(&mut self, packet: &[u8], timing: &FrameTiming) -> Vec<u8> {
+        // gst's qtmux moves raw audio that drifts further than this from its timestamps
+        const MAX_DRIFT_NS: u64 = 40_000_000;
+        let mut pages = Vec::new();
+        let mut follows_gap = false;
+        if let Some(pts_ns) = timing.pts() {
+            let since_origin_ns = u64::try_from(i128::from(pts_ns) - self.origin_ns).unwrap_or(0);
+            let ahead = ns_to_ticks(since_origin_ns, self.granule_rate())
+                .saturating_sub(self.granule_position());
+            if ahead > ns_to_ticks(MAX_DRIFT_NS, self.granule_rate()) {
+                // a page has one granule position, so the packets on both sides of a gap cannot share one
+                pages = self.writer.flush(false);
+                self.skipped_samples += ahead;
+                follows_gap = true;
+            }
+        }
+        self.advance_granule(packet, timing.duration_ns);
+        let granule = self.granule_position();
+        pages.extend(self.writer.push_packet(packet.to_vec(), granule));
+        if follows_gap {
+            // gst's oggdemux puts a gap ahead of the last packet of the page that has its position
+            pages.extend(self.writer.flush(false));
+        }
+        pages
     }
 
     /// Flush the queued packets; `eos` closes the logical bitstream.
@@ -326,13 +356,12 @@ impl OggStreamMux {
         }
     }
 
-    /// Advance the granule position by `packet`, returning where the stream now
-    /// stands. The natural sample count comes from the codec mapping; when
+    /// Advance the granule position by `packet`. The natural sample count comes from the codec mapping; when
     /// upstream times every packet, the position is also held to the total
     /// duration declared so far, which is how a remux inherits the source's
     /// end-of-stream trim (the tail of a Vorbis / Opus stream is padding the
     /// encoder wrote but the granule does not cover).
-    fn advance_granule(&mut self, packet: &[u8], duration_ns: u64) -> u64 {
+    fn advance_granule(&mut self, packet: &[u8], duration_ns: u64) {
         let natural = match self.format {
             Some(AudioFormat::Opus) => u64::from(opus_packet_samples(packet)),
             Some(AudioFormat::Flac) => crate::flacparse::parse_frame_header(packet)
@@ -352,10 +381,14 @@ impl OggStreamMux {
             self.untimed = true;
         }
         self.declared_ns = self.declared_ns.saturating_add(duration_ns);
-        match declared_samples(self.declared_ns, self.granule_rate()) {
+    }
+
+    fn granule_position(&self) -> u64 {
+        let samples = match declared_samples(self.declared_ns, self.granule_rate()) {
             Some(declared) if !self.untimed => self.natural_samples.min(declared),
             _ => self.natural_samples,
-        }
+        };
+        self.skipped_samples.saturating_add(samples)
     }
 
     /// The sample rate the granule position counts in: 48 kHz for Opus whatever
@@ -553,6 +586,24 @@ impl OggMuxN {
         serial
     }
 
+    // the file starts with its first packet, and the streams line up where their segments start
+    fn place_streams(&mut self) {
+        let starts_ns = || {
+            self.timelines
+                .iter()
+                .map(|t| i128::from(t.first_start_ns()))
+        };
+        let first_packets_ns = self.streams.iter().map(|stream| stream.first_pts_ns);
+        let file_lead_ns = first_packets_ns
+            .zip(starts_ns())
+            .filter_map(|(pts_ns, start_ns)| Some(i128::from(pts_ns?) - start_ns))
+            .min()
+            .unwrap_or(0);
+        for (stream, start_ns) in self.streams.iter_mut().zip(starts_ns()) {
+            stream.origin_ns = start_ns + file_lead_ns;
+        }
+    }
+
     /// Write the grouped header block: every stream's beginning-of-stream page in
     /// pad order, then each stream's remaining header pages (RFC 3533 §4).
     fn write_headers(&mut self) -> Vec<u8> {
@@ -743,6 +794,8 @@ impl MultiInputElement for OggMuxN {
                         return Ok(());
                     }
                     self.timelines[input].move_to_first_segment(&mut frame.timing);
+                    let stream = &mut self.streams[input];
+                    stream.first_pts_ns = stream.first_pts_ns.or(frame.timing.pts());
                     self.deadline.note_arrival(input, &frame, now_ns);
                     self.agg.push(input, frame);
                 }
@@ -822,14 +875,13 @@ impl MultiInputElement for OggMuxN {
                 .take_earliest_or_due_by(|f| f.timing.pts_ns, |f| self.deadline.is_due(f, now_ns))
             {
                 if !self.headers_written {
+                    self.place_streams();
                     bytes.extend_from_slice(&self.write_headers());
                 }
                 let slice = frame
                     .domain
                     .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                bytes.extend_from_slice(
-                    &self.streams[stream].push_audio(slice, frame.timing.duration_ns),
-                );
+                bytes.extend_from_slice(&self.streams[stream].push_audio(slice, &frame.timing));
             }
             // Once every pad has ended and drained, close each logical bitstream.
             if self.headers_written

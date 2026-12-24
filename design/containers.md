@@ -1414,6 +1414,10 @@ tables, the inverse of the demux-side durations. They are held to the total
 `duration_ns` the input declared when every packet is timed. That last bound
 carries a source's end-of-stream trim through a remux, so ffmpeg decodes a
 remuxed Opus, Vorbis or FLAC stream to the source's samples bit for bit.
+A packet whose timestamp is more than 40 ms ahead of the position moves the position to
+its time on a new page, so a stream that starts after the others and a gap keep their
+places, as gst and ffmpeg write them (`m3299_ogg_late_streams`). The first packet of the
+file is at position 0.
 
 `OggMuxN` holds one `OggStreamMux` per input pad, each its own logical
 bitstream with its own serial, packets interleaved by PTS through the same
@@ -1916,6 +1920,7 @@ no frame of the first segment.
 
 AVI has no timestamps, only one time slot per video chunk, so `avimux` gives a picture the
 slot nearest its time. The slot length is the mean step between pictures without the gaps.
+A few late pictures do not change it, and each takes the slot it was late for.
 An empty chunk fills each slot without a picture, ahead of the first one too, as ffmpeg
 writes them inside a stream. The times are sorted first, since AVI stores B-frames in decode order.
 Late audio gets its start in `dwStart`, which ffmpeg reads and gst's `avidemux` ignores. A gap
