@@ -260,7 +260,7 @@ async fn tsdemux_seeks_to_the_target_keyframe_over_filesrc() {
 }
 
 #[tokio::test]
-async fn a_non_flushing_seek_carries_running_time_on_from_the_last_frame_out() {
+async fn a_non_flushing_seek_carries_running_time_on_from_the_end_of_the_last_frame() {
     let frames_before_seek = 2;
     let time = SeekController::new();
     let capture = Capture {
@@ -280,12 +280,14 @@ async fn a_non_flushing_seek_carries_running_time_on_from_the_last_frame_out() {
     let (_, opening) = capture.segments[0];
     let &(frames_out, seek_segment) = capture.segments.last().expect("the seek sent a segment");
     assert!(frames_out >= frames_before_seek);
+    // a transport stream has no durations, so the last frame lasts as long as the one before it
+    let frame_period_ns = capture.frame_pts_ns[1] - capture.frame_pts_ns[0];
     assert_eq!(
         seek_segment.base,
         opening
-            .to_running_time(capture.frame_pts_ns[frames_out - 1])
+            .to_running_time(capture.frame_pts_ns[frames_out - 1] + frame_period_ns)
             .expect("the frame played inside the opening segment"),
-        "running time carries on from the last frame out"
+        "running time carries on from the end of the last frame out"
     );
     assert_eq!(capture.frames.len() - frames_out, SECOND_GOP_FRAMES);
 }

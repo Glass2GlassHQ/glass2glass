@@ -82,11 +82,13 @@ fn opus_head(channels: u8) -> Vec<u8> {
     h
 }
 
-/// OpusHead (BOS) + OpusTags + five 20 ms audio packets (TOC 0x08 = SILK NB
-/// 20 ms, one frame), each tagged with a distinct second byte.
+const SYNTHETIC_PACKETS: u8 = 40;
+
+/// OpusHead (BOS) + OpusTags + 40 20 ms audio packets (TOC 0x08 = SILK NB
+/// 20 ms, one frame), each tagged with its number as the second byte.
 fn synthetic_ogg() -> Vec<u8> {
     let serial = 0x0BAD_F00D;
-    let pkts: Vec<Vec<u8>> = (0..5u8).map(|i| vec![0x08, 0xA0 + i]).collect();
+    let pkts: Vec<Vec<u8>> = (0..SYNTHETIC_PACKETS).map(|i| vec![0x08, i]).collect();
     let refs: Vec<&[u8]> = pkts.iter().map(|p| p.as_slice()).collect();
     let mut s = Vec::new();
     s.extend_from_slice(&page(0x02, serial, 0, &[&opus_head(2)]));
@@ -98,6 +100,10 @@ fn synthetic_ogg() -> Vec<u8> {
 /// Samples one 20 ms Opus packet decodes to at 48 kHz.
 const PACKET_SAMPLES: u64 = 960;
 const PACKET_NS: u64 = 20_000_000;
+
+// what each decoder needs ahead of a seek target for the samples of an uninterrupted decode
+const OPUS_PREROLL_NS: u64 = 500_000_000;
+const VORBIS_PREROLL_NS: u64 = 200_000_000;
 
 /// A 20 ms Opus packet (TOC 0x08) of `payload` bytes carrying `index`.
 fn audio_packet(index: u32, payload: usize) -> Vec<u8> {
@@ -323,15 +329,16 @@ async fn play_through(
     (capture, bytes, requested)
 }
 
-/// What a seek to `target_ns` must deliver: the codec config, then every packet
-/// from the last one at or before the target, exactly as a full scan produced them.
-fn expected_after(reference: &[Emitted], target_ns: u64) -> Vec<Emitted> {
+/// What a seek must deliver whose preroll starts at `decode_start_ns`: the codec
+/// config, then every packet from the last one at or before that time, exactly as
+/// a full scan produced them.
+fn expected_after(reference: &[Emitted], decode_start_ns: u64) -> Vec<Emitted> {
     let first_pts_ns = reference
         .iter()
-        .filter(|e| !e.is_config() && e.pts_ns <= target_ns)
+        .filter(|e| !e.is_config() && e.pts_ns <= decode_start_ns)
         .map(|e| e.pts_ns)
         .max()
-        .expect("a packet at or before the target");
+        .expect("a packet at or before the preroll");
     reference
         .iter()
         .filter(|e| e.is_config() || e.pts_ns >= first_pts_ns)
@@ -357,8 +364,8 @@ async fn oggdemux_seeks_to_the_target_packet_over_filesrc() {
 
     let byte = SeekController::new();
     let time = SeekController::new();
-    // Seek to 50 ms: resume from the last packet at/before it, the 40 ms one.
-    let target_ns = 50_000_000;
+    // Seek to 650 ms: resume from the last packet at/before 150 ms, the 140 ms one.
+    let target_ns = 650_000_000;
     time.seek(Seek::flush_to(target_ns));
 
     let mut src = FileSrc::new(
@@ -405,18 +412,14 @@ async fn oggdemux_seeks_to_the_target_packet_over_filesrc() {
         "the resume segment starts at the target"
     );
     // The demuxer forwards OpusHead in-band (the decoder's pre-skip source),
-    // then the packets from the last one at/before the target: 0 and 20 ms
-    // dropped, resume from 40 ms (0xA2), then 60 ms (0xA3) and 80 ms (0xA4).
+    // then the packets from the last one at/before the preroll: the first 7
+    // dropped, resume from 140 ms.
     let payloads: Vec<Vec<u8>> = capture.frames.iter().map(|e| e.payload.clone()).collect();
+    let mut expected = vec![opus_head(2)];
+    expected.extend((7..SYNTHETIC_PACKETS).map(|i| vec![0x08, i]));
     assert_eq!(
-        payloads,
-        vec![
-            opus_head(2),
-            vec![0x08u8, 0xA2],
-            vec![0x08u8, 0xA3],
-            vec![0x08u8, 0xA4]
-        ],
-        "resumed from the 40 ms packet, earlier packets discarded"
+        payloads, expected,
+        "resumed from the 140 ms packet, earlier packets discarded"
     );
     let _ = std::fs::remove_file(&path);
 }
@@ -467,12 +470,13 @@ async fn guessed_seek_matches_a_full_scan_without_rereading<D: AsyncElement>(
     );
     assert_same_frames(
         &seeked.frames,
-        &expected_after(&reference.frames, target_ns),
+        &expected_after(&reference.frames, target_ns - OPUS_PREROLL_NS),
         "guessed landing",
     );
     assert_eq!(
-        seeked.frames[1].pts_ns, target_ns,
-        "resumed on the packet at the target"
+        seeked.frames[1].pts_ns,
+        target_ns - OPUS_PREROLL_NS,
+        "resumed on the packet at the start of the preroll"
     );
     assert!(
         bytes < file_len,
@@ -518,7 +522,7 @@ async fn oggdemux_recovers_when_the_guess_lands_past_the_target() {
     );
     assert_same_frames(
         &seeked.frames,
-        &expected_after(&reference.frames, target_ns),
+        &expected_after(&reference.frames, target_ns - OPUS_PREROLL_NS),
         "recovered seek",
     );
 }
@@ -565,7 +569,7 @@ async fn oggdemux_guess_clamps_to_the_reported_byte_length() {
     }
     assert_same_frames(
         &seeked.frames,
-        &expected_after(&reference.frames, target_ns),
+        &expected_after(&reference.frames, target_ns - OPUS_PREROLL_NS),
         "clamped landing",
     );
     let _ = std::fs::remove_file(&path);
@@ -596,7 +600,7 @@ async fn oggdemux_chained_seek_falls_back_to_the_rescan() {
 
     assert_same_frames(
         &seeked.frames,
-        &expected_after(&reference.frames, target_ns),
+        &expected_after(&reference.frames, target_ns - OPUS_PREROLL_NS),
         "chained seek",
     );
     assert!(
@@ -650,7 +654,7 @@ async fn oggdemux_guessed_seek_is_exact_on_an_encoded_vorbis_file() {
     assert_eq!(seeked.flushes, 1, "one byte-seek, no fallback re-scan");
     assert_same_frames(
         &seeked.frames,
-        &expected_after(&reference.frames, target_ns),
+        &expected_after(&reference.frames, target_ns - VORBIS_PREROLL_NS),
         "guessed landing",
     );
     assert!(

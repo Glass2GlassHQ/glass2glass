@@ -96,6 +96,7 @@ impl OutputSink for Bytes {
 struct Capture {
     frames: Vec<Vec<u8>>,
     frame_pts: Vec<u64>,
+    frame_ends: Vec<u64>,
     flushes: usize,
     segment_starts: Vec<u64>,
     // each segment with the number of frames out before it
@@ -120,6 +121,7 @@ impl OutputSink for Capture {
                 }) => {
                     self.frames.push(s.as_slice().to_vec());
                     self.frame_pts.push(timing.pts_ns);
+                    self.frame_ends.push(timing.pts_ns + timing.duration_ns);
                     if let Some((frames, controller, seek)) = &self.seek_after_frames {
                         if self.frames.len() == *frames {
                             controller.seek(*seek);
@@ -325,7 +327,7 @@ async fn no_seek_demuxes_the_whole_clip_over_filesrc() {
 }
 
 #[tokio::test]
-async fn a_non_flushing_seek_carries_running_time_on_from_the_last_frame_out() {
+async fn a_non_flushing_seek_carries_running_time_on_from_the_end_of_the_last_frame() {
     let fmp4 = make_fmp4(&two_gop_access_units()).await;
     let path = temp_path("nonflushing");
     std::fs::write(&path, &fmp4).unwrap();
@@ -363,8 +365,8 @@ async fn a_non_flushing_seek_carries_running_time_on_from_the_last_frame_out() {
     assert_eq!(seek_segment.start, target_ns);
     assert_eq!(
         seek_segment.base,
-        cap.frame_pts[frames_out - 1],
-        "running time carries on from the last frame out, which played under a segment from 0"
+        cap.frame_ends[frames_out - 1],
+        "running time carries on from the end of the last frame out, which played under a segment from 0"
     );
     assert_eq!(cap.frames.len() - frames_out, SECOND_GOP_FRAMES);
     let _ = std::fs::remove_file(&path);

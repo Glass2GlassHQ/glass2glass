@@ -28,6 +28,8 @@ const FRAMES_PER_KEYFRAME: usize = 10;
 const TARGET_NS: u64 = 1_020_000_000;
 // av_seek_h264_aac.mp4 skips 1024 samples of AAC priming at 48 kHz with an edit list, av_seek_h264_aac.mkv with a CodecDelay
 const AAC_PRIMING_NS: u64 = 1_024 * 1_000_000_000 / 48_000;
+// what a Vorbis decoder needs ahead of the target for the samples of an uninterrupted decode
+const VORBIS_PREROLL_NS: u64 = 200_000_000;
 const LINK_CAPACITY: usize = 4;
 const BUS_CAPACITY: usize = 64;
 
@@ -131,13 +133,14 @@ async fn a_seek_restarts_every_port_at_the_target() {
         );
 
         let audio = assert_suffix(fixture, "audio", &seeked.audio, &whole.audio);
-        let audio_target_ns = match demux {
+        let audio_restart_ns = match demux {
             "qtdemux" | "matroskademux" => target_pts_ns + AAC_PRIMING_NS,
+            "oggdemux" => target_pts_ns - VORBIS_PREROLL_NS,
             _ => target_pts_ns,
         };
         assert!(
-            audio[0].0 <= audio_target_ns && audio[1].0 > audio_target_ns,
-            "{fixture}: audio restarts at its last unit at or before the target"
+            audio[0].0 <= audio_restart_ns && audio[1].0 > audio_restart_ns,
+            "{fixture}: audio restarts at its last unit at or before {audio_restart_ns}"
         );
     }
 }

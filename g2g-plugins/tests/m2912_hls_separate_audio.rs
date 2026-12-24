@@ -50,8 +50,8 @@ async fn playbin_plays_a_separate_audio_rendition_in_time_with_the_video() {
     }
 }
 
-// ffprobe 8 reads start_time=-0.021333 for the audio and 0.200000 for the video, from tools/shaka-late-video-fixture.sh
-const SHAKA_LATENESS_NS: u64 = 221_333_333;
+// ffprobe 8 reads start_time=0.200000 for the video, from tools/shaka-late-video-fixture.sh, and the first sound past the AAC priming is at 0
+const SHAKA_LATENESS_NS: u64 = 200_000_000;
 const ROUNDING_NS: u64 = 1_000;
 
 #[tokio::test]
