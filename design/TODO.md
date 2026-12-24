@@ -349,9 +349,6 @@ libraries installed.
   playback, the board clock, audio against video and VANC output have only run
   against a mock device.
 - An example that shows pipeline video inside a Qt/QML window.
-- Measure `wgpusink`'s first-frame startup on the Windows laptop (about 1.3 s
-  there) and move any part that does not need the window ahead of the first
-  frame.
 - **Dma-buf modifiers:** pass each consumer's accepted format and modifier pairs
   to the producer through `AllocationParams`, import tiled buffers in
   `dmabuftowgpu` and `hipupload`. First find which producers hand out

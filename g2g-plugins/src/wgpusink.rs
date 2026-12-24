@@ -33,6 +33,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use std::sync::OnceLock;
 use wgpu::util::DeviceExt;
 
 use g2g_core::element::{PresentationStats, QosMessage};
@@ -805,7 +806,7 @@ enum Target {
 /// ```
 pub struct WgpuSink {
     ctx: GpuContext,
-    renderer: VideoRenderer,
+    pub(crate) renderer: VideoRenderer,
     target: Target,
     presented: u64,
     /// PTS pacing + QoS late-drop: idle until the runner hands over a clock, and
@@ -837,15 +838,16 @@ pub struct VideoRenderer {
     ctx: GpuContext,
     /// One blit pipeline per source layout; which one runs is decided per frame
     /// from the texture, so a sink fed RGBA and NV12 in turn needs no rebuild.
-    rgba_blit: BlitPipeline,
-    nv12_blit: BlitPipeline,
+    // directx 12 compiles a pipeline in about 0.3 s, so each is built for the first frame it draws
+    rgba_blit: OnceLock<BlitPipeline>,
+    nv12_blit: OnceLock<BlitPipeline>,
     /// The two-plane NV12 blit, for a decoder-emitted `TextureFormat::NV12`
     /// frame. Same caps as `nv12_blit`, different bindings, so which one runs is
     /// decided per frame from the texture.
-    nv12_planes_blit: BlitPipeline,
+    nv12_planes_blit: OnceLock<BlitPipeline>,
     packed_yuv16_blit: Option<PackedYuv16Blit>,
-    /// Colorimetry both NV12 pipelines' shaders were built with, so a mid-stream
-    /// refinement rebuilds them.
+    /// Colorimetry of both NV12 pipelines' shaders, so a mid-stream refinement
+    /// rebuilds them.
     nv12_colorimetry: Colorimetry,
     // `nv12_planes_blit` samples P010 textures instead of NV12 ones
     planes_are_p010: bool,
@@ -861,8 +863,8 @@ pub struct VideoRenderer {
     upload: Option<wgpu::Texture>,
     pixel_aspect: PixelAspect,
     force_aspect_ratio: bool,
-    overlay_pipeline: wgpu::RenderPipeline,
-    image_blit: BlitPipeline,
+    overlay_pipeline: OnceLock<wgpu::RenderPipeline>,
+    image_blit: OnceLock<BlitPipeline>,
     image_upload: Option<UploadedImage>,
 }
 
@@ -958,38 +960,11 @@ impl VideoRenderer {
         dither_bits: Option<u32>,
     ) -> Self {
         let dither_step = dither_step(dither_bits);
-        let device = &ctx.device;
-        let resources = BlitResources::new(device);
-        let overlay_pipeline = overlay_pipeline(device, target_format);
-        let image_blit = BlitPipeline::build(
-            device,
-            target_format,
-            WgpuTextureLayout::Rgba.into(),
-            FRAGMENT_IMAGE,
-            BlitCompositing::OverTarget,
-        );
+        let resources = BlitResources::new(&ctx.device);
         Self {
-            rgba_blit: BlitPipeline::build(
-                device,
-                target_format,
-                WgpuTextureLayout::Rgba.into(),
-                FRAGMENT_RGBA,
-                BlitCompositing::ReplaceTarget,
-            ),
-            nv12_blit: BlitPipeline::build(
-                device,
-                target_format,
-                WgpuTextureLayout::PackedNv12.into(),
-                &fragment_nv12(Colorimetry::UNKNOWN, FRAGMENT_PACKED_NV12, dither_step),
-                BlitCompositing::ReplaceTarget,
-            ),
-            nv12_planes_blit: BlitPipeline::build(
-                device,
-                target_format,
-                WgpuTextureLayout::MultiplanarNv12.into(),
-                &fragment_nv12(Colorimetry::UNKNOWN, FRAGMENT_MULTIPLANAR_NV12, dither_step),
-                BlitCompositing::ReplaceTarget,
-            ),
+            rgba_blit: OnceLock::new(),
+            nv12_blit: OnceLock::new(),
+            nv12_planes_blit: OnceLock::new(),
             packed_yuv16_blit: None,
             nv12_colorimetry: Colorimetry::UNKNOWN,
             planes_are_p010: false,
@@ -1001,8 +976,8 @@ impl VideoRenderer {
             upload: None,
             pixel_aspect: PixelAspect::Any,
             force_aspect_ratio: true,
-            overlay_pipeline,
-            image_blit,
+            overlay_pipeline: OnceLock::new(),
+            image_blit: OnceLock::new(),
             image_upload: None,
         }
     }
@@ -1011,34 +986,50 @@ impl VideoRenderer {
         self.target_format
     }
 
-    /// Rebuild both NV12 blits for a new colorimetry or plane depth. The weights are compiled
+    /// Drop both NV12 blits for a new colorimetry or plane depth. The weights are compiled
     /// into the shader, so a mid-stream refinement means new pipelines.
     fn set_nv12_colorimetry(&mut self, colorimetry: Colorimetry, negotiated: RawVideoFormat) {
         let planes_are_p010 = negotiated == RawVideoFormat::P010;
         if (colorimetry, planes_are_p010) == (self.nv12_colorimetry, self.planes_are_p010) {
             return;
         }
-        let plane_fetch = if planes_are_p010 {
-            FRAGMENT_MULTIPLANAR_P010
-        } else {
-            FRAGMENT_MULTIPLANAR_NV12
-        };
-        self.nv12_blit = BlitPipeline::build(
-            &self.ctx.device,
-            self.target_format,
-            WgpuTextureLayout::PackedNv12.into(),
-            &fragment_nv12(colorimetry, FRAGMENT_PACKED_NV12, self.dither_step),
-            BlitCompositing::ReplaceTarget,
-        );
-        self.nv12_planes_blit = BlitPipeline::build(
-            &self.ctx.device,
-            self.target_format,
-            WgpuTextureLayout::MultiplanarNv12.into(),
-            &fragment_nv12(colorimetry, plane_fetch, self.dither_step),
-            BlitCompositing::ReplaceTarget,
-        );
+        self.nv12_blit = OnceLock::new();
+        self.nv12_planes_blit = OnceLock::new();
         self.nv12_colorimetry = colorimetry;
         self.planes_are_p010 = planes_are_p010;
+    }
+
+    fn build_blit(&self, layout: WgpuTextureLayout) -> BlitPipeline {
+        let nv12 =
+            |plane_fetch| fragment_nv12(self.nv12_colorimetry, plane_fetch, self.dither_step);
+        let fragment_stage = match layout {
+            WgpuTextureLayout::Rgba => FRAGMENT_RGBA.into(),
+            WgpuTextureLayout::PackedNv12 => nv12(FRAGMENT_PACKED_NV12),
+            WgpuTextureLayout::MultiplanarNv12 if self.planes_are_p010 => {
+                nv12(FRAGMENT_MULTIPLANAR_P010)
+            }
+            WgpuTextureLayout::MultiplanarNv12 => nv12(FRAGMENT_MULTIPLANAR_NV12),
+        };
+        BlitPipeline::build(
+            &self.ctx.device,
+            self.target_format,
+            layout.into(),
+            &fragment_stage,
+            BlitCompositing::ReplaceTarget,
+        )
+    }
+
+    fn blit(&self, layout: BlitLayout) -> Result<&BlitPipeline, G2gError> {
+        let BlitLayout::Gpu(layout) = layout else {
+            let packed = self.packed_yuv16_blit.as_ref();
+            return Ok(&packed.ok_or(G2gError::NotConfigured)?.pipeline);
+        };
+        let built = match layout {
+            WgpuTextureLayout::Rgba => &self.rgba_blit,
+            WgpuTextureLayout::PackedNv12 => &self.nv12_blit,
+            WgpuTextureLayout::MultiplanarNv12 => &self.nv12_planes_blit,
+        };
+        Ok(built.get_or_init(|| self.build_blit(layout)))
     }
 
     fn build_packed_yuv16_blit(&mut self, format: RawVideoFormat, colorimetry: Colorimetry) {
@@ -1114,6 +1105,20 @@ impl VideoRenderer {
         Ok(())
     }
 
+    // `texture` is the layout of a GPU frame, `None` for a frame in system memory
+    #[cfg(all(
+        any(target_os = "linux", target_os = "windows"),
+        feature = "wgpu-present"
+    ))]
+    pub(crate) fn build_blit_for(
+        &self,
+        texture: Option<WgpuTextureLayout>,
+    ) -> Result<(), G2gError> {
+        let source = self.source.ok_or(G2gError::NotConfigured)?;
+        self.blit(texture.map_or(source.layout, BlitLayout::Gpu))
+            .map(drop)
+    }
+
     #[cfg(all(
         any(target_os = "linux", target_os = "windows"),
         feature = "wgpu-present"
@@ -1174,18 +1179,7 @@ impl VideoRenderer {
                 self.upload_system(slice)?
             }
         };
-        let blit = match layout {
-            BlitLayout::Gpu(WgpuTextureLayout::Rgba) => &self.rgba_blit,
-            BlitLayout::Gpu(WgpuTextureLayout::PackedNv12) => &self.nv12_blit,
-            BlitLayout::Gpu(WgpuTextureLayout::MultiplanarNv12) => &self.nv12_planes_blit,
-            BlitLayout::PackedYuv16 => {
-                &self
-                    .packed_yuv16_blit
-                    .as_ref()
-                    .ok_or(G2gError::NotConfigured)?
-                    .pipeline
-            }
-        };
+        let blit = self.blit(layout)?;
         let mut encoder = self
             .ctx
             .device
@@ -1246,6 +1240,9 @@ impl VideoRenderer {
             return;
         }
         let device = &self.ctx.device;
+        let overlay = self
+            .overlay_pipeline
+            .get_or_init(|| overlay_pipeline(device, self.target_format));
         let bytes: Vec<u8> = vertices
             .iter()
             .flat_map(|value| value.to_le_bytes())
@@ -1277,7 +1274,7 @@ impl VideoRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.overlay_pipeline);
+            pass.set_pipeline(overlay);
             pass.set_vertex_buffer(0, buffer.slice(..));
             let vertex_count =
                 (vertices.len() / crate::filled_rectangles::FLOATS_PER_VERTEX) as u32;
@@ -1358,7 +1355,16 @@ impl VideoRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("wgpu-sink-image"),
             });
-        self.image_blit.encode(
+        let blit = self.image_blit.get_or_init(|| {
+            BlitPipeline::build(
+                &self.ctx.device,
+                self.target_format,
+                WgpuTextureLayout::Rgba.into(),
+                FRAGMENT_IMAGE,
+                BlitCompositing::OverTarget,
+            )
+        });
+        blit.encode(
             &self.ctx.device,
             &mut encoder,
             texture,

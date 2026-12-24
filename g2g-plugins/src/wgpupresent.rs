@@ -59,7 +59,7 @@ use std::sync::mpsc::{channel, Sender as CommandSender};
 
 use crate::clock::wait_to_present;
 use crate::display_aspect::{display_size, FORCE_ASPECT_RATIO_NAME, FORCE_ASPECT_RATIO_PROPERTY};
-use crate::gpu::GpuContext;
+use crate::gpu::{texture_layout, texture_of, GpuContext, WgpuTextureLayout};
 #[cfg(feature = "metadata")]
 use crate::overlaycomposition::{RENDER_OVERLAYS_NAME, RENDER_OVERLAYS_PROPERTY};
 #[cfg(target_os = "linux")]
@@ -81,9 +81,9 @@ use g2g_core::memory::{DomainSet, MemoryDomainKind};
 use g2g_core::metrics::{LatencyHistogram, LatencySnapshot};
 use g2g_core::{
     g2g_error, AsyncElement, BusHandle, Caps, CapsConstraint, ClockCandidate, ClockPriority,
-    ClockSync, ConfigureOutcome, ElementMetadata, Frame, G2gError, HardwareError, MonotonicClock,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect, PresentationPacer,
-    PropError, PropKind, PropValue, PropertySpec, MAX_LATENESS_PROPERTY,
+    ClockSync, ConfigureOutcome, ElementMetadata, Frame, G2gError, HardwareError, MemoryDomain,
+    MonotonicClock, OutputSink, PadTemplate, PadTemplates, PipelinePacket, PixelAspect,
+    PresentationPacer, PropError, PropKind, PropValue, PropertySpec, MAX_LATENESS_PROPERTY,
     PROCESSING_DEADLINE_PROPERTY, QOS_INTERVAL_PROPERTY, SYNC_PROPERTY,
 };
 
@@ -336,11 +336,17 @@ impl WgpuPresentSink {
     /// frame on purpose: a launch line negotiates a placeholder geometry and only
     /// learns the real one when the decoder has read the stream, so opening at
     /// `configure_pipeline` time would map a window a few pixels across.
-    fn open_window(&mut self) -> Result<(), G2gError> {
+    fn open_window(&mut self, first_frame: &MemoryDomain) -> Result<(), G2gError> {
         if self.cmd_tx.is_some() {
             return Ok(());
         }
-        let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
+        let video = PresentedVideo {
+            caps: self.caps.clone().ok_or(G2gError::NotConfigured)?,
+            texture: match first_frame {
+                MemoryDomain::WgpuTexture(owned) => texture_of(owned).and_then(texture_layout),
+                _ => None,
+            },
+        };
         let (tx, rx) = channel::<WorkerCmd<Frame>>();
         let presented = Arc::clone(&self.frames_presented);
         let window_closed = Arc::clone(&self.window_closed);
@@ -396,7 +402,7 @@ impl WgpuPresentSink {
                         |instance: &wgpu::Instance| create_surface_on(instance, conn, surface),
                         window_width,
                         window_height,
-                        &caps,
+                        &video,
                         force_aspect_ratio,
                         present_mode,
                     )
@@ -408,7 +414,7 @@ impl WgpuPresentSink {
                             |instance: &wgpu::Instance| create_surface_on(instance, window),
                             window_width,
                             window_height,
-                            &caps,
+                            &video,
                             force_aspect_ratio,
                             present_mode,
                         )
@@ -672,7 +678,7 @@ impl AsyncElement for WgpuPresentSink {
             }
             match packet {
                 PipelinePacket::DataFrame(frame) => {
-                    self.open_window()?;
+                    self.open_window(&frame.domain)?;
                     if !admit_frame(
                         &mut self.window_startup,
                         &self.pacer,
@@ -796,6 +802,12 @@ fn no_device_reason(instance: &wgpu::Instance, surface: &wgpu::Surface<'static>)
     alloc::format!("no wgpu device for this window: {}", reasons.join(", "))
 }
 
+struct PresentedVideo {
+    caps: Caps,
+    // `None` when the first frame is in system memory
+    texture: Option<WgpuTextureLayout>,
+}
+
 /// Build the surface + device + sink on the worker thread (a wgpu device and its
 /// surface are bound to the thread that made them, and device creation is async,
 /// so this blocks rather than spreading the setup back over the pipeline task).
@@ -805,7 +817,7 @@ fn build_renderer(
     ) -> Result<wgpu::Surface<'static>, Box<dyn std::error::Error>>,
     width: u32,
     height: u32,
-    caps: &Caps,
+    video: &PresentedVideo,
     force_aspect_ratio: bool,
     present_mode: wgpu::PresentMode,
 ) -> Result<SurfaceRenderer, Box<dyn std::error::Error>> {
@@ -853,8 +865,12 @@ fn build_renderer(
     }
     let mut sink = WgpuSink::with_surface(ctx, wgpu_surface, config)
         .with_force_aspect_ratio(force_aspect_ratio);
-    sink.configure_pipeline(caps)
+    sink.configure_pipeline(&video.caps)
         .map_err(|e| alloc::format!("the sink rejected the negotiated caps: {e:?}"))?;
+    // frames that wait for a pipeline build after the window is up are dropped as late
+    sink.renderer
+        .build_blit_for(video.texture)
+        .map_err(|e| alloc::format!("the sink cannot draw the first frame: {e:?}"))?;
     Ok(SurfaceRenderer { sink })
 }
 
