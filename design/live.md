@@ -1360,7 +1360,9 @@ handshake, and `tsdemux` continues the timeline across the next caller's stream.
 5 s without a packet from the peer and, with `auto-reconnect` (default on, as
 gst's srtsink), connects again on the next frame, dropping frames until a
 handshake completes and waiting 1 s after a failed one. A listening `SrtSink`
-waits for the next caller instead. The caller resends an unanswered
+waits for the next caller instead. Between frames a task of `SrtSink` answers the
+peer's packets, so a loss right before a pause is still resent, and sends a
+KEEPALIVE after 1 s without another packet, as libsrt does. The caller resends an unanswered
 handshake packet every 250 ms, as libsrt does, so a call made during an outage
 completes as soon as the link returns. Packet timestamps count from the first
 frame of each connection, because a listener schedules TSBPD from the start of

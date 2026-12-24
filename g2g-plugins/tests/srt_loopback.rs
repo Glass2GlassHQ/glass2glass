@@ -1044,3 +1044,72 @@ async fn srtsrc_holds_packets_for_the_larger_latency_of_the_two_ends() {
     assert_eq!(delivery.reported_latency_ns, [caller_latency_ns]);
     assert_eq!(src.latency().min_ns, caller_latency_ns);
 }
+
+#[tokio::test]
+async fn a_pause_longer_than_the_peer_idle_timeout_keeps_the_connection() {
+    let pause = std::time::Duration::from_nanos(srt::PEER_IDLE_TIMEOUT_NS + 1_000_000_000);
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(2);
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{listener_addr}"));
+        send_tagged(&mut sink, 0).await.expect("send");
+        tokio::time::sleep(pause).await;
+        send_tagged(&mut sink, 1).await.expect("send");
+        sink
+    };
+    let (result, _sink) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("streams within the timeout");
+    assert_eq!(result, Ok(2));
+    assert_eq!(
+        log.events,
+        [Received::Data(0), Received::Data(1), Received::Eos]
+    );
+}
+
+#[tokio::test]
+async fn a_loss_right_before_a_pause_is_resent_during_the_pause() {
+    const LATENCY_MS: u16 = 500;
+    const SENT: u8 = 3;
+    // the caller's first sequence is 1
+    const LOST: DroppedSequence = DroppedSequence { seq: 2, copies: 1 };
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(SENT.into());
+    let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    tokio::spawn(lossy_proxy(
+        proxy,
+        listener_addr,
+        Some(LOST),
+        Arc::default(),
+    ));
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{proxy_addr}?latency={LATENCY_MS}"));
+        for tag in 0..SENT {
+            send_tagged(&mut sink, tag).await.expect("send");
+        }
+        sink
+    };
+    let (result, sink) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("the lost payload comes during the pause");
+    assert_eq!(result, Ok(SENT.into()));
+    assert!(sink.retransmits() >= 1);
+    let expected: Vec<Received> = (0..SENT)
+        .map(Received::Data)
+        .chain([Received::Eos])
+        .collect();
+    assert_eq!(log.events, expected);
+}
