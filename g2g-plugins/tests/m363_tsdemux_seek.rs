@@ -192,9 +192,14 @@ async fn run_chain(name: &str, time: SeekController, capture: Capture) -> Captur
     std::fs::write(&path, &ts).unwrap();
 
     let byte = SeekController::new();
-    let mut src = FileSrc::new(&path, Caps::ByteStream { encoding: ByteStreamEncoding::MpegTs })
-        .with_chunk_size(188) // one TS packet per chunk: byte-seek observed mid-read
-        .with_seek(byte.clone());
+    let mut src = FileSrc::new(
+        &path,
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::MpegTs,
+        },
+    )
+    .with_chunk_size(188) // one TS packet per chunk: byte-seek observed mid-read
+    .with_seek(byte.clone());
     let mut demux = TsDemux::new().with_seek(time, byte);
 
     let caps = {

@@ -30,10 +30,31 @@ fn d10_audio_matches_the_pcm_ffmpeg_extracts() {
         let mux = Command::new("ffmpeg")
             .args(["-v", "error", "-y", "-f", "lavfi", "-i", &picture])
             .args(["-f", "lavfi", "-i", sound, "-c:v", "mpeg2video"])
-            .args(["-pix_fmt", "yuv422p", "-g", "1", "-bf", "0", "-flags", "+ildct+ilme", "-vf", "setfield=tff"])
+            .args([
+                "-pix_fmt",
+                "yuv422p",
+                "-g",
+                "1",
+                "-bf",
+                "0",
+                "-flags",
+                "+ildct+ilme",
+                "-vf",
+                "setfield=tff",
+            ])
             // D-10 requires one constant-size CBR picture in each edit unit.
             .args(["-b:v", "30M", "-minrate", "30M", "-maxrate", "30M"])
-            .args(["-bufsize", vbv, "-rc_init_occupancy", vbv, "-c:a", packing, "-f", "mxf_d10", &input])
+            .args([
+                "-bufsize",
+                vbv,
+                "-rc_init_occupancy",
+                vbv,
+                "-c:a",
+                packing,
+                "-f",
+                "mxf_d10",
+                &input,
+            ])
             .output()
             .expect("ffmpeg starts");
         assert!(

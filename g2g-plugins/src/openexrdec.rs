@@ -240,7 +240,9 @@ fn decode(file: &[u8]) -> Result<Picture, G2gError> {
         .optional("A", 1.0f32)
         .collect_pixels(
             |size, _| vec![[0u16; 4]; size.area()],
-            move |samples: &mut Vec<[u16; 4]>, position, (r, g, b, y, a): (f32, f32, f32, f32, f32)| {
+            move |samples: &mut Vec<[u16; 4]>,
+                  position,
+                  (r, g, b, y, a): (f32, f32, f32, f32, f32)| {
                 let [r, g, b] = if has_color { [r, g, b] } else { [y; 3] };
                 samples[position.y() * row_len + position.x()] = [r, g, b, a].map(to_16_bits);
             },

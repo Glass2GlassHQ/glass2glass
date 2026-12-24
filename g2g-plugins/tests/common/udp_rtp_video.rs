@@ -127,7 +127,15 @@ pub(crate) async fn receive(
         let url = format!("rtp://127.0.0.1:{port}?rtcpport={port}&pkt_size={DATAGRAM_BYTES}");
         let output = copy_frames(fixture, true, FRAME_COUNT)
             // FFmpeg still gates its VP9 and AV1 RTP packetizers behind this flag.
-            .args(["-strict", "experimental", "-payload_type", "96", "-f", "rtp", &url])
+            .args([
+                "-strict",
+                "experimental",
+                "-payload_type",
+                "96",
+                "-f",
+                "rtp",
+                &url,
+            ])
             .output()
             .expect("FFmpeg RTP sender starts");
         assert!(

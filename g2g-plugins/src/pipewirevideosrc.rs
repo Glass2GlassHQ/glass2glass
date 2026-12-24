@@ -1144,11 +1144,9 @@ fn build_and_run(
                     g2g_core::log::Target::category("PipeWireVideoSrc"),
                     "capture stream failed: {message}"
                 );
-                let _ = user_data
-                    .tx
-                    .send(FromWorker::Failed(G2gError::Hardware(
-                        HardwareError::PipeWire(-1),
-                    )));
+                let _ = user_data.tx.send(FromWorker::Failed(G2gError::Hardware(
+                    HardwareError::PipeWire(-1),
+                )));
             }
         })
         .param_changed(|stream, user_data, id, param| {

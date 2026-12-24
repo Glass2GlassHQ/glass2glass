@@ -229,9 +229,14 @@ async fn mkvdemux_seeks_to_the_target_keyframe_over_filesrc() {
     let target_ns = 140_000_000;
     let ticket = time.seek(Seek::flush_to(target_ns));
 
-    let mut src = FileSrc::new(&path, Caps::ByteStream { encoding: ByteStreamEncoding::Matroska })
-        .with_chunk_size(16) // small chunks: byte-seek observed mid-read
-        .with_seek(byte.clone());
+    let mut src = FileSrc::new(
+        &path,
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::Matroska,
+        },
+    )
+    .with_chunk_size(16) // small chunks: byte-seek observed mid-read
+    .with_seek(byte.clone());
     let mut demux = MkvDemux::new()
         .with_stream(MkvStream::Vp9)
         .with_seek(time.clone(), byte.clone());

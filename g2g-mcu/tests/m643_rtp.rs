@@ -184,7 +184,13 @@ fn ffmpeg_depacketizes_the_rtp_stream() {
     .expect("write sdp");
     drop(sdp);
     let mut ffmpeg = Command::new("ffmpeg")
-        .args(["-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,udp,rtp"])
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file,udp,rtp",
+        ])
         .args(["-i", sdp_path.to_str().unwrap()])
         // Two seconds of media, then ffmpeg closes the output and exits.
         .args(["-t", "2", "-f", "mulaw", "-y", out_path.to_str().unwrap()])

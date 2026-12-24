@@ -242,9 +242,14 @@ async fn fmp4demux_seeks_to_the_target_keyframe_over_filesrc() {
     let time = SeekController::new();
     time.seek(Seek::flush_to(target_ns));
 
-    let mut src = FileSrc::new(&path, Caps::ByteStream { encoding: ByteStreamEncoding::IsoBmff })
-        .with_chunk_size(64) // many chunks: FileSrc observes the byte-seek mid-read
-        .with_seek(byte.clone());
+    let mut src = FileSrc::new(
+        &path,
+        Caps::ByteStream {
+            encoding: ByteStreamEncoding::IsoBmff,
+        },
+    )
+    .with_chunk_size(64) // many chunks: FileSrc observes the byte-seek mid-read
+    .with_seek(byte.clone());
     let mut demux = Fmp4Demux::new().with_seek(time.clone(), byte.clone());
 
     let cap = run_chain(&mut src, &mut demux).await;
