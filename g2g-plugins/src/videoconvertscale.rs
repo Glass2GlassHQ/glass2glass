@@ -246,7 +246,6 @@ fn retarget(
     }
 }
 
-/// The colorimetry a raw-video caps declares, unknown for anything else.
 /// A fully fixed raw-video caps as `(format, width, height)`.
 fn fixed_video(caps: &Caps) -> Option<(RawVideoFormat, usize, usize)> {
     match caps {
