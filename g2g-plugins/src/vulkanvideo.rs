@@ -4085,15 +4085,47 @@ async fn open_decode_device_for(
     Ok(MultiCodecDecodeDevice { device, codec_caps })
 }
 
-/// An H.264 `VkVideoSessionKHR` + `VkVideoSessionParametersKHR`, with the
-/// session-backing device memory. Destroys them (params, session, memory) on
-/// drop.
-pub struct H264DecodeSession {
+// a video session, its parameters and the memory bound to it, destroyed on drop
+struct SessionHandles {
     session: vk::VideoSessionKHR,
+    // null until they are created
     parameters: vk::VideoSessionParametersKHR,
     memories: alloc::vec::Vec<vk::DeviceMemory>,
     raw_device: ash::Device,
     video_fns: ash::khr::video_queue::Device,
+}
+
+impl Drop for SessionHandles {
+    fn drop(&mut self) {
+        // SAFETY: all handles were created from `raw_device` / `video_fns` and
+        // are destroyed exactly once here, params before session before memory,
+        // with no in-flight decode (the caller holds the session for the decode
+        // and drops it after).
+        unsafe {
+            if self.parameters != vk::VideoSessionParametersKHR::null() {
+                (self.video_fns.fp().destroy_video_session_parameters_khr)(
+                    self.raw_device.handle(),
+                    self.parameters,
+                    core::ptr::null(),
+                );
+            }
+            (self.video_fns.fp().destroy_video_session_khr)(
+                self.raw_device.handle(),
+                self.session,
+                core::ptr::null(),
+            );
+            for &mem in &self.memories {
+                self.raw_device.free_memory(mem, None);
+            }
+        }
+    }
+}
+
+/// An H.264 `VkVideoSessionKHR` + `VkVideoSessionParametersKHR`, with the
+/// session-backing device memory. Destroys them (params, session, memory) on
+/// drop.
+pub struct H264DecodeSession {
+    handles: SessionHandles,
     /// The decode picture format chosen at session creation (e.g. NV12).
     pub picture_format: vk::Format,
     /// The DPB reference picture format. Equal to `picture_format` unless the
@@ -4113,32 +4145,8 @@ impl core::fmt::Debug for H264DecodeSession {
         f.debug_struct("H264DecodeSession")
             .field("picture_format", &self.picture_format)
             .field("coded_extent", &self.coded_extent)
-            .field("memory_bindings", &self.memories.len())
+            .field("memory_bindings", &self.handles.memories.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for H264DecodeSession {
-    fn drop(&mut self) {
-        // SAFETY: all handles were created from `raw_device` / `video_fns` and
-        // are destroyed exactly once here, params before session before memory,
-        // with no in-flight decode (the caller holds the session for the decode
-        // and drops it after).
-        unsafe {
-            (self.video_fns.fp().destroy_video_session_parameters_khr)(
-                self.raw_device.handle(),
-                self.parameters,
-                core::ptr::null(),
-            );
-            (self.video_fns.fp().destroy_video_session_khr)(
-                self.raw_device.handle(),
-                self.session,
-                core::ptr::null(),
-            );
-            for &mem in &self.memories {
-                self.raw_device.free_memory(mem, None);
-            }
-        }
     }
 }
 
@@ -4294,11 +4302,7 @@ fn create_h265_session_parameters_from_std(
 /// VPS/SPS/PPS), with the session-backing device memory. The HEVC sibling of
 /// [`H264DecodeSession`]; destroys them (params, session, memory) on drop.
 pub struct H265DecodeSession {
-    session: vk::VideoSessionKHR,
-    parameters: vk::VideoSessionParametersKHR,
-    memories: alloc::vec::Vec<vk::DeviceMemory>,
-    raw_device: ash::Device,
-    video_fns: ash::khr::video_queue::Device,
+    handles: SessionHandles,
     /// The decode picture format chosen at session creation (e.g. NV12).
     pub picture_format: vk::Format,
     /// The DPB reference picture format. Equal to `picture_format` unless the
@@ -4317,41 +4321,15 @@ impl core::fmt::Debug for H265DecodeSession {
         f.debug_struct("H265DecodeSession")
             .field("picture_format", &self.picture_format)
             .field("coded_extent", &self.coded_extent)
-            .field("memory_bindings", &self.memories.len())
+            .field("memory_bindings", &self.handles.memories.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for H265DecodeSession {
-    fn drop(&mut self) {
-        // SAFETY: all handles were created from `raw_device` / `video_fns` and
-        // are destroyed exactly once here, params before session before memory.
-        unsafe {
-            (self.video_fns.fp().destroy_video_session_parameters_khr)(
-                self.raw_device.handle(),
-                self.parameters,
-                core::ptr::null(),
-            );
-            (self.video_fns.fp().destroy_video_session_khr)(
-                self.raw_device.handle(),
-                self.session,
-                core::ptr::null(),
-            );
-            for &mem in &self.memories {
-                self.raw_device.free_memory(mem, None);
-            }
-        }
     }
 }
 
 /// An AV1 Vulkan Video decode session + parameters, the AV1 sibling of
 /// [`H265DecodeSession`].
 pub struct Av1DecodeSession {
-    session: vk::VideoSessionKHR,
-    parameters: vk::VideoSessionParametersKHR,
-    memories: alloc::vec::Vec<vk::DeviceMemory>,
-    raw_device: ash::Device,
-    video_fns: ash::khr::video_queue::Device,
+    handles: SessionHandles,
     /// The decode picture format chosen at session creation (e.g. NV12).
     pub picture_format: vk::Format,
     /// The DPB reference picture format. Equal to `picture_format` unless the
@@ -4385,30 +4363,8 @@ impl core::fmt::Debug for Av1DecodeSession {
         f.debug_struct("Av1DecodeSession")
             .field("picture_format", &self.picture_format)
             .field("coded_extent", &self.coded_extent)
-            .field("memory_bindings", &self.memories.len())
+            .field("memory_bindings", &self.handles.memories.len())
             .finish_non_exhaustive()
-    }
-}
-
-impl Drop for Av1DecodeSession {
-    fn drop(&mut self) {
-        // SAFETY: all handles were created from `raw_device` / `video_fns` and
-        // are destroyed exactly once here, params before session before memory.
-        unsafe {
-            (self.video_fns.fp().destroy_video_session_parameters_khr)(
-                self.raw_device.handle(),
-                self.parameters,
-                core::ptr::null(),
-            );
-            (self.video_fns.fp().destroy_video_session_khr)(
-                self.raw_device.handle(),
-                self.session,
-                core::ptr::null(),
-            );
-            for &mem in &self.memories {
-                self.raw_device.free_memory(mem, None);
-            }
-        }
     }
 }
 
@@ -4711,67 +4667,17 @@ impl VulkanVideoDevice {
             .max_active_reference_pictures(self.caps.max_active_reference_pictures)
             .std_header_version(&self.caps.std_header_version);
 
-        let mut session = vk::VideoSessionKHR::null();
-        // SAFETY: `session_ci` (with its chained profile) outlives the call.
-        let ret = unsafe {
-            (self.video_fns.fp().create_video_session_khr)(
-                self.raw_device.handle(),
-                &session_ci,
-                core::ptr::null(),
-                &mut session,
-            )
-        };
-        if ret != vk::Result::SUCCESS {
-            return Err(VulkanVideoError::QueryFailed(ret));
-        }
+        let mut handles = self.open_session(&session_ci)?;
 
-        // Bind the session's device memory (one allocation per requirement).
-        let memories = match self.bind_session_memory(session) {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: session was created above; destroy on the error path.
-                unsafe {
-                    (self.video_fns.fp().destroy_video_session_khr)(
-                        self.raw_device.handle(),
-                        session,
-                        core::ptr::null(),
-                    );
-                }
-                return Err(e);
-            }
-        };
-
-        let created = create_h264_session_parameters(
+        handles.parameters = create_h264_session_parameters(
             &self.raw_device,
             &self.video_fns,
-            session,
+            handles.session,
             &H264ParameterSetTable::of(ps),
-        );
-        let parameters = match created {
-            Ok(parameters) => parameters,
-            Err(err) => {
-                for &mem in &memories {
-                    // SAFETY: allocated in bind_session_memory, freed once here.
-                    unsafe { self.raw_device.free_memory(mem, None) };
-                }
-                // SAFETY: session created above, destroyed once on this error path.
-                unsafe {
-                    (self.video_fns.fp().destroy_video_session_khr)(
-                        self.raw_device.handle(),
-                        session,
-                        core::ptr::null(),
-                    );
-                }
-                return Err(err);
-            }
-        };
+        )?;
 
         Ok(H264DecodeSession {
-            session,
-            parameters,
-            memories,
-            raw_device: self.raw_device.clone(),
-            video_fns: self.video_fns.clone(),
+            handles,
             picture_format,
             reference_format,
             coded_extent: (w, h),
@@ -4832,70 +4738,21 @@ impl VulkanVideoDevice {
             .max_active_reference_pictures(self.caps.max_active_reference_pictures)
             .std_header_version(&self.caps.std_header_version);
 
-        let mut session = vk::VideoSessionKHR::null();
-        // SAFETY: `session_ci` (with its chained profile) outlives the call.
-        let ret = unsafe {
-            (self.video_fns.fp().create_video_session_khr)(
-                self.raw_device.handle(),
-                &session_ci,
-                core::ptr::null(),
-                &mut session,
-            )
-        };
-        if ret != vk::Result::SUCCESS {
-            return Err(VulkanVideoError::QueryFailed(ret));
-        }
-
-        let memories = match self.bind_session_memory(session) {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: session was created above; destroy on the error path.
-                unsafe {
-                    (self.video_fns.fp().destroy_video_session_khr)(
-                        self.raw_device.handle(),
-                        session,
-                        core::ptr::null(),
-                    );
-                }
-                return Err(e);
-            }
-        };
+        let mut handles = self.open_session(&session_ci)?;
 
         // The Std structs reference `std`'s owned pointee blocks, which outlive
         // the call.
-        let created = create_h265_session_parameters_from_std(
+        handles.parameters = create_h265_session_parameters_from_std(
             &self.raw_device,
             &self.video_fns,
-            session,
+            handles.session,
             &[std.vps],
             &[std.sps],
             &[std.pps],
-        );
-        let parameters = match created {
-            Ok(parameters) => parameters,
-            Err(err) => {
-                for &mem in &memories {
-                    // SAFETY: allocated in bind_session_memory, freed once here.
-                    unsafe { self.raw_device.free_memory(mem, None) };
-                }
-                // SAFETY: session created above, destroyed once on this error path.
-                unsafe {
-                    (self.video_fns.fp().destroy_video_session_khr)(
-                        self.raw_device.handle(),
-                        session,
-                        core::ptr::null(),
-                    );
-                }
-                return Err(err);
-            }
-        };
+        )?;
 
         Ok(H265DecodeSession {
-            session,
-            parameters,
-            memories,
-            raw_device: self.raw_device.clone(),
-            video_fns: self.video_fns.clone(),
+            handles,
             picture_format,
             reference_format,
             coded_extent: (w, h),
@@ -4940,34 +4797,7 @@ impl VulkanVideoDevice {
             .max_active_reference_pictures(self.caps.max_active_reference_pictures)
             .std_header_version(&self.caps.std_header_version);
 
-        let mut session = vk::VideoSessionKHR::null();
-        // SAFETY: `session_ci` (with its chained profile) outlives the call.
-        let ret = unsafe {
-            (self.video_fns.fp().create_video_session_khr)(
-                self.raw_device.handle(),
-                &session_ci,
-                core::ptr::null(),
-                &mut session,
-            )
-        };
-        if ret != vk::Result::SUCCESS {
-            return Err(VulkanVideoError::QueryFailed(ret));
-        }
-
-        let memories = match self.bind_session_memory(session) {
-            Ok(m) => m,
-            Err(e) => {
-                // SAFETY: session was created above; destroy on the error path.
-                unsafe {
-                    (self.video_fns.fp().destroy_video_session_khr)(
-                        self.raw_device.handle(),
-                        session,
-                        core::ptr::null(),
-                    );
-                }
-                return Err(e);
-            }
-        };
+        let mut handles = self.open_session(&session_ci)?;
 
         // Session parameters carry the Std sequence header. The driver retains
         // the pointer past creation (see `StdAv1Params::deep_clone_boxed`), so
@@ -4976,7 +4806,7 @@ impl VulkanVideoDevice {
         let mut av1_params = vk::VideoDecodeAV1SessionParametersCreateInfoKHR::default()
             .std_sequence_header(&own_std.0.seq_header);
         let params_ci = vk::VideoSessionParametersCreateInfoKHR::default()
-            .video_session(session)
+            .video_session(handles.session)
             .push_next(&mut av1_params);
 
         let mut parameters = vk::VideoSessionParametersKHR::null();
@@ -4993,27 +4823,12 @@ impl VulkanVideoDevice {
             )
         };
         if ret != vk::Result::SUCCESS {
-            for &mem in &memories {
-                // SAFETY: allocated in bind_session_memory, freed once here.
-                unsafe { self.raw_device.free_memory(mem, None) };
-            }
-            // SAFETY: session created above, destroyed once on this error path.
-            unsafe {
-                (self.video_fns.fp().destroy_video_session_khr)(
-                    self.raw_device.handle(),
-                    session,
-                    core::ptr::null(),
-                );
-            }
             return Err(VulkanVideoError::QueryFailed(ret));
         }
+        handles.parameters = parameters;
 
         Ok(Av1DecodeSession {
-            session,
-            parameters,
-            memories,
-            raw_device: self.raw_device.clone(),
-            video_fns: self.video_fns.clone(),
+            handles,
             picture_format,
             reference_format,
             coded_extent: (w, h),
@@ -5021,6 +4836,34 @@ impl VulkanVideoDevice {
             output_offset: (0, 0),
             _std: own_std,
         })
+    }
+
+    fn open_session(
+        &self,
+        create_info: &vk::VideoSessionCreateInfoKHR<'_>,
+    ) -> Result<SessionHandles, VulkanVideoError> {
+        let mut session = vk::VideoSessionKHR::null();
+        // SAFETY: `create_info` (with its chained profile) outlives the call.
+        let ret = unsafe {
+            (self.video_fns.fp().create_video_session_khr)(
+                self.raw_device.handle(),
+                create_info,
+                core::ptr::null(),
+                &mut session,
+            )
+        };
+        if ret != vk::Result::SUCCESS {
+            return Err(VulkanVideoError::QueryFailed(ret));
+        }
+        let mut handles = SessionHandles {
+            session,
+            parameters: vk::VideoSessionParametersKHR::null(),
+            memories: alloc::vec::Vec::new(),
+            raw_device: self.raw_device.clone(),
+            video_fns: self.video_fns.clone(),
+        };
+        handles.memories = self.bind_session_memory(session)?;
+        Ok(handles)
     }
 
     /// Query the session's memory requirements and allocate + bind one
@@ -5100,10 +4943,6 @@ impl VulkanVideoDevice {
             )
         };
         if ret != vk::Result::SUCCESS {
-            for &mem in &memories {
-                // SAFETY: freed once on this error path.
-                unsafe { self.raw_device.free_memory(mem, None) };
-            }
             return Err(VulkanVideoError::QueryFailed(ret));
         }
         Ok(memories)
@@ -5447,8 +5286,8 @@ impl VulkanVideoDevice {
             .picture_resource(&picres)
             .push_next(&mut dpb_cur);
         let begin_info = vk::VideoBeginCodingInfoKHR::default()
-            .video_session(session.session)
-            .video_session_parameters(session.parameters)
+            .video_session(session.handles.session)
+            .video_session_parameters(session.handles.parameters)
             .reference_slots(core::slice::from_ref(&begin_slot));
         let control_info =
             vk::VideoCodingControlInfoKHR::default().flags(vk::VideoCodingControlFlagsKHR::RESET);
@@ -6336,8 +6175,8 @@ impl VulkanVideoDevice {
             h,
         );
         let core = self.build_dpb_core(
-            session.session,
-            session.parameters,
+            session.handles.session,
+            session.handles.parameters,
             (w, h),
             session.output_offset,
             session.output_extent,
@@ -6430,8 +6269,8 @@ impl VulkanVideoDevice {
             h,
         );
         let core = self.build_dpb_core(
-            session.session,
-            session.parameters,
+            session.handles.session,
+            session.handles.parameters,
             (w, h),
             session.output_offset,
             session.output_extent,
@@ -6523,8 +6362,8 @@ impl VulkanVideoDevice {
         };
         let color = VideoColorSpace::from_cicp(mc, tc, seq.color.color_range, h);
         let core = self.build_dpb_core(
-            session.session,
-            session.parameters,
+            session.handles.session,
+            session.handles.parameters,
             (w, h),
             session.output_offset,
             session.output_extent,
@@ -7982,11 +7821,7 @@ impl H264DpbDecoder {
     /// starts fresh.
     pub fn decode_flush(&mut self) -> Result<alloc::vec::Vec<Nv12Frame>, VulkanVideoError> {
         self.core.drain()?;
-        let mut frames = alloc::vec::Vec::new();
-        while let Some(f) = self.core.ready.pop_front() {
-            frames.push(f);
-        }
-        Ok(frames)
+        Ok(self.core.ready.drain(..).collect())
     }
 
     /// Decode an entire Annex-B / AVCC elementary stream in one call, returning one
@@ -8624,11 +8459,7 @@ impl H265DpbDecoder {
     /// Drain the ring at end of stream (see [`H264DpbDecoder::decode_flush`]).
     pub fn decode_flush(&mut self) -> Result<alloc::vec::Vec<Nv12Frame>, VulkanVideoError> {
         self.core.drain()?;
-        let mut frames = alloc::vec::Vec::new();
-        while let Some(f) = self.core.ready.pop_front() {
-            frames.push(f);
-        }
-        Ok(frames)
+        Ok(self.core.ready.drain(..).collect())
     }
 
     /// Index every coded picture without decoding: one [`PictureMeta`] per picture
@@ -9167,11 +8998,7 @@ impl Av1DpbDecoder {
     /// Drain the ring at end of stream (see [`H264DpbDecoder::decode_flush`]).
     pub fn decode_flush(&mut self) -> Result<alloc::vec::Vec<Nv12Frame>, VulkanVideoError> {
         self.core.drain()?;
-        let mut out = alloc::vec::Vec::new();
-        while let Some(f) = self.core.ready.pop_front() {
-            out.push(f);
-        }
-        Ok(out)
+        Ok(self.core.ready.drain(..).collect())
     }
 
     /// Decode an entire AV1 bitstream in one call (see
