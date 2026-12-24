@@ -858,7 +858,6 @@ impl SrtHandshake {
         match (self.role, hs.hs_type) {
             // Listener: a caller's induction -> reply induction with our cookie.
             (Role::Listener, t) if t == URQ_INDUCTION => {
-                self.peer_socket_id = hs.srt_socket_id;
                 let mut resp = Handshake::induction(self.socket_id, 0);
                 resp.version = HS_VERSION_5;
                 resp.syn_cookie = self.cookie;
@@ -866,7 +865,7 @@ impl SrtHandshake {
                     reply: Some(build_control(
                         &Control::Handshake(resp),
                         0,
-                        self.peer_socket_id,
+                        hs.srt_socket_id,
                     )),
                     established: false,
                 }

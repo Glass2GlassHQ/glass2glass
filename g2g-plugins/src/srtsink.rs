@@ -38,8 +38,6 @@ use crate::srt::{self, LiveCc, SrtHandshake, SrtSender, CC_DEFAULT_OVERHEAD};
 use crate::srtcrypto::{AesKeySize, SrtCrypto, KM_KK_EVEN};
 use crate::srturi::{bind_toward, parse_host, parse_srt_uri, SrtMode, SrtPeer};
 
-/// Our SRT socket id.
-const SOCKET_ID: u32 = 0x6732_7363; // "g2sc"
 /// Initial data sequence number.
 const INIT_SEQ: u32 = 1;
 /// Send-buffer depth for retransmission.
@@ -84,6 +82,7 @@ struct PendingKm {
 
 #[derive(Debug)]
 struct SrtLink {
+    mode: SrtMode,
     handshake: SrtHandshake,
     sender: SrtSender,
     connection_start: Option<ConnectionStart>,
@@ -161,7 +160,12 @@ impl SrtLink {
             srt::Control::Shutdown => Err(G2gError::Network(NetworkFailure::Stream)),
             // a peer that missed our last handshake packet sends its own again
             srt::Control::Handshake(_) => {
-                Ok(self.handshake.on_packet(packet).reply.into_iter().collect())
+                let peer_socket_id = self.handshake.peer_socket_id();
+                let reply = self.handshake.on_packet(packet).reply;
+                if self.handshake.peer_socket_id() != peer_socket_id {
+                    self.start_over()?;
+                }
+                Ok(reply.into_iter().collect())
             }
             // A KMRSP acknowledges the outstanding rekey: stop
             // retransmitting the KM once its blob matches.
@@ -174,6 +178,20 @@ impl SrtLink {
                 Ok(self.sender.on_control(&control, timestamp))
             }
         }
+    }
+
+    // the peer restarted and connected again from the same address
+    fn start_over(&mut self) -> Result<(), G2gError> {
+        // only a listener is called, a rendezvous has to meet again
+        if self.mode != SrtMode::Listener {
+            return Err(G2gError::Network(NetworkFailure::Stream));
+        }
+        self.sender = new_sender(&self.handshake, self.handshake.stream_key()?);
+        self.connection_start = None;
+        self.timestamp = 0;
+        self.pending_km = None;
+        self.connected_at_ns = self.last_peer_packet_ns;
+        Ok(())
     }
 
     // control packets carry the microseconds since the connection, wrapping at 32 bits
@@ -474,11 +492,15 @@ impl SrtSink {
     fn new_handshake(&self, km: Option<Vec<u8>>) -> SrtHandshake {
         let stream_id = self.stream_id.clone();
         match self.mode {
-            SrtMode::Caller => {
-                SrtHandshake::new_caller(SOCKET_ID, INIT_SEQ, self.latency_ms, stream_id, km)
-            }
+            SrtMode::Caller => SrtHandshake::new_caller(
+                unpredictable_socket_id(),
+                INIT_SEQ,
+                self.latency_ms,
+                stream_id,
+                km,
+            ),
             SrtMode::Rendezvous => SrtHandshake::new_rendezvous(
-                SOCKET_ID,
+                unpredictable_socket_id(),
                 INIT_SEQ,
                 self.latency_ms,
                 stream_id,
@@ -486,8 +508,11 @@ impl SrtSink {
                 unpredictable_cookie(),
             ),
             SrtMode::Listener => {
-                let mut handshake =
-                    SrtHandshake::new_listener(SOCKET_ID, self.latency_ms, unpredictable_cookie());
+                let mut handshake = SrtHandshake::new_listener(
+                    unpredictable_socket_id(),
+                    self.latency_ms,
+                    unpredictable_cookie(),
+                );
                 handshake.admit_only(stream_id, None);
                 handshake
             }
@@ -545,6 +570,7 @@ impl SrtSink {
         };
         let connected_at_ns = g2g_core::metrics::monotonic_ns();
         let link = SrtLink {
+            mode: self.mode,
             sender: new_sender(&hs, crypto),
             handshake: hs,
             connection_start: None,
@@ -677,6 +703,11 @@ impl SrtSink {
 pub(crate) fn unpredictable_cookie() -> u32 {
     let t = g2g_core::metrics::monotonic_ns();
     ((t ^ (t >> 29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as u32 | 1
+}
+
+// libsrt uses the bit above these 30 for its socket groups
+pub(crate) fn unpredictable_socket_id() -> u32 {
+    unpredictable_cookie() & 0x3FFF_FFFF
 }
 
 // answers callers until one completes the handshake, returning its address

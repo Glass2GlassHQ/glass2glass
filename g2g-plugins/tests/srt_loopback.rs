@@ -996,6 +996,125 @@ async fn keep_listening_refuses_a_caller_with_the_wrong_key_and_takes_the_next()
     }
 }
 
+// calls as a libsrt peer with `socket_id` does, on a socket that outlives the caller
+async fn call_from(
+    socket: &tokio::net::UdpSocket,
+    listener: SocketAddr,
+    socket_id: u32,
+    initial_sequence: u32,
+) -> srt::SrtHandshake {
+    let mut handshake =
+        srt::SrtHandshake::new_caller(socket_id, initial_sequence, LATENCY_MS, None, None);
+    let mut packet = handshake.start().expect("a caller opens the handshake");
+    let mut buf = [0u8; 2048];
+    loop {
+        socket.send_to(&packet, listener).await.unwrap();
+        loop {
+            let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+            // the connection before this one is still answered
+            let Some(srt::Control::Handshake(_)) = srt::parse_control(&buf[..n]) else {
+                continue;
+            };
+            let step = handshake.on_packet(&buf[..n]);
+            if step.established {
+                return handshake;
+            }
+            if let Some(reply) = step.reply {
+                packet = reply;
+                break;
+            }
+        }
+    }
+}
+
+const FIRST_SOCKET_ID: u32 = 77;
+const RESTARTED_SOCKET_ID: u32 = 78;
+
+#[tokio::test]
+async fn srtsrc_takes_a_caller_that_restarts_on_the_same_port() {
+    // far ahead of the restarted caller's, so its packets look late to the first receiver
+    const FIRST_SEQUENCE: u32 = 1_000_000_000;
+    let (mut src, listener_addr) = listening_source(true);
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for (socket_id, sequence, tags) in [
+            (FIRST_SOCKET_ID, FIRST_SEQUENCE, 0..PER_CALLER),
+            (RESTARTED_SOCKET_ID, 5, PER_CALLER..2 * PER_CALLER),
+        ] {
+            let handshake = call_from(&socket, listener_addr, socket_id, sequence).await;
+            let mut sender = srt::SrtSender::new(
+                handshake.peer_socket_id(),
+                handshake.init_seq(),
+                usize::from(PER_CALLER),
+            );
+            for tag in tags {
+                let packet = sender.send(&[tag; 100], 0);
+                socket.send_to(&packet, listener_addr).await.unwrap();
+            }
+            tokio::time::sleep(DELIVERY_WAIT).await;
+        }
+    };
+    let (result, ()) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("the restarted caller streams within the timeout");
+    assert_eq!(result, Ok(2 * u64::from(PER_CALLER)));
+    assert_eq!(log.events, both_callers_then_eos());
+}
+
+#[tokio::test]
+async fn a_listening_srtsink_serves_a_receiver_that_restarts_on_the_same_port() {
+    const FIRST_SEQUENCE: u32 = 1_000;
+    const RESTARTED_SEQUENCE: u32 = 5;
+    let port = free_port();
+    let mut sink = sink_with_uri(format!("srt://127.0.0.1:{port}?mode=listener"));
+    let receiving = async {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut buf = [0u8; 2048];
+        let mut first_packets = Vec::new();
+        for (socket_id, sequence) in [
+            (FIRST_SOCKET_ID, FIRST_SEQUENCE),
+            (RESTARTED_SOCKET_ID, RESTARTED_SEQUENCE),
+        ] {
+            call_from(&socket, ([127, 0, 0, 1], port).into(), socket_id, sequence).await;
+            let first = loop {
+                let (n, _) = socket.recv_from(&mut buf).await.unwrap();
+                if let Some(data) = srt::parse_data_packet(&buf[..n]) {
+                    break data;
+                }
+            };
+            first_packets.push((first.dst_socket_id, first.seq, first.timestamp));
+        }
+        first_packets
+    };
+    let sending = async {
+        for tag in 0..=u8::MAX {
+            send_tagged(&mut sink, tag).await.expect("send");
+            tokio::time::sleep(PAYLOAD_SPACING).await;
+        }
+    };
+    let first_packets = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::select! {
+            first_packets = receiving => first_packets,
+            () = sending => panic!("the restarted receiver never got data"),
+        }
+    })
+    .await
+    .expect("streams within the timeout");
+    assert_eq!(
+        first_packets,
+        [
+            (FIRST_SOCKET_ID, FIRST_SEQUENCE, 0),
+            (RESTARTED_SOCKET_ID, RESTARTED_SEQUENCE, 0)
+        ]
+    );
+}
+
 #[derive(Default)]
 struct FirstDelivery {
     at: Option<std::time::Instant>,

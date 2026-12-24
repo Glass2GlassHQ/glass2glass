@@ -35,12 +35,11 @@ use crate::filesink::io_err;
 use crate::srt::{self, Control, SrtHandshake, SrtReceiver};
 use crate::srtcrypto::{AesKeySize, SrtCrypto, KM_KK_EVEN};
 use crate::srtsink::{
-    accept_call, complete_handshake, unpredictable_cookie, RECONNECT_INTERVAL_NS,
+    accept_call, complete_handshake, unpredictable_cookie, unpredictable_socket_id,
+    RECONNECT_INTERVAL_NS,
 };
 use crate::srturi::{bind_toward, parse_srt_uri, SrtMode, SrtPeer};
 
-/// Our SRT socket id.
-const SOCKET_ID: u32 = 0x6732_736C; // "g2sl"
 /// Default advertised target latency (ms).
 const DEFAULT_LATENCY_MS: u16 = 120;
 /// UDP receive buffer.
@@ -55,6 +54,8 @@ const LOG_CATEGORY: &str = "srtsrc";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CallerEnd {
     Shutdown,
+    // the peer restarted and connected again from the same address
+    Replaced,
     PeerIdle,
     FrameLimit,
 }
@@ -378,12 +379,17 @@ impl SourceLoop for SrtSrc {
 
             let mut emitted = 0u64;
             let mut first_caller = true;
+            let mut replacement = None;
             loop {
+                let connection = match replacement.take() {
+                    Some(connection) => Ok(connection),
+                    None => self.connect(&mut socket).await,
+                };
                 let SrtConnection {
                     mut handshake,
                     peer,
                     crypto,
-                } = match self.connect(&mut socket).await {
+                } = match connection {
                     Ok(connection) => connection,
                     Err(error) if self.mode != SrtMode::Listener && self.auto_reconnect => {
                         g2g_core::g2g_debug!(
@@ -407,6 +413,10 @@ impl SourceLoop for SrtSrc {
                 let end = self
                     .receive_caller(connected, &mut handshake, peer, crypto, out, &mut emitted)
                     .await?;
+                // a listener already answered the new call, a rendezvous has to meet again
+                if end == CallerEnd::Replaced && self.mode == SrtMode::Listener {
+                    replacement = Some(SrtConnection::established(handshake, peer)?);
+                }
                 g2g_core::g2g_debug!(
                     Target::category(LOG_CATEGORY),
                     "caller {peer} ended: {end:?}"
@@ -414,11 +424,11 @@ impl SourceLoop for SrtSrc {
                 match end {
                     CallerEnd::FrameLimit => break,
                     CallerEnd::Shutdown if !self.reconnects() => break,
-                    CallerEnd::PeerIdle if !self.reconnects() => {
+                    CallerEnd::PeerIdle | CallerEnd::Replaced if !self.reconnects() => {
                         return Err(G2gError::Network(NetworkFailure::Stream));
                     }
                     // the next caller sends a new transport stream, a source restart downstream
-                    CallerEnd::Shutdown | CallerEnd::PeerIdle => {
+                    CallerEnd::Shutdown | CallerEnd::PeerIdle | CallerEnd::Replaced => {
                         out.push(PipelinePacket::Flush).await?;
                     }
                 }
@@ -516,7 +526,7 @@ impl SrtSrc {
     ) -> Result<SrtHandshake, G2gError> {
         // a receiver sends no data, so its initial sequence number is never read
         let mut handshake = SrtHandshake::new_caller(
-            SOCKET_ID,
+            unpredictable_socket_id(),
             0,
             self.latency_ms,
             self.stream_id.clone(),
@@ -532,7 +542,7 @@ impl SrtSrc {
         remote: SocketAddr,
     ) -> Result<SrtHandshake, G2gError> {
         let mut handshake = SrtHandshake::new_rendezvous(
-            SOCKET_ID,
+            unpredictable_socket_id(),
             0,
             self.latency_ms,
             self.stream_id.clone(),
@@ -547,8 +557,11 @@ impl SrtSrc {
         &self,
         socket: &tokio::net::UdpSocket,
     ) -> Result<(SrtHandshake, SocketAddr), G2gError> {
-        let mut handshake =
-            SrtHandshake::new_listener(SOCKET_ID, self.latency_ms, unpredictable_cookie());
+        let mut handshake = SrtHandshake::new_listener(
+            unpredictable_socket_id(),
+            self.latency_ms,
+            unpredictable_cookie(),
+        );
         handshake.admit_only(self.stream_id.clone(), self.key_size.map(AesKeySize::bytes));
         handshake.admit_key_from(self.passphrase.clone());
         let caller = accept_call(socket, &mut handshake, self.reconnects()).await?;
@@ -666,8 +679,15 @@ impl SrtSrc {
                                 }
                                 // a peer that missed our last handshake packet sends its own again
                                 Some(Control::Handshake(_)) => {
-                                    if let Some(reply) = handshake.on_packet(&buf[..n]).reply {
+                                    let reply = handshake.on_packet(&buf[..n]).reply;
+                                    let replaced = handshake.peer_socket_id() != peer_socket_id;
+                                    if let Some(reply) = reply
+                                        .filter(|_| !replaced || self.mode == SrtMode::Listener)
+                                    {
                                         socket.send_to(&reply, peer).await.map_err(io_err)?;
+                                    }
+                                    if replaced {
+                                        return Ok(CallerEnd::Replaced);
                                     }
                                 }
                                 // Keepalive: ignored.

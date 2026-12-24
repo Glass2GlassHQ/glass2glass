@@ -1350,6 +1350,11 @@ latency's worth.
 Both ends apply the larger of the two latencies in the handshake. `SrtSrc`
 reports it as its latency once a caller connects.
 
+Each connection has its own random socket id. A conclusion from the address of the
+connected peer with another socket id means that the peer restarted: a listener
+answers it and starts over with the new sequence numbers and key, `SrtSrc` behind
+a `Flush` and only with `keep-listening`. A rendezvous meets again instead.
+
 `SrtSrc` ends a connection after 5 s without a packet from the peer, libsrt's
 `SRTO_PEERIDLETIMEO` default, and fails the run with a network error, where gst's
 listener posts a warning and ends the stream. With `keep-listening`, a SHUTDOWN or
