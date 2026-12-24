@@ -1371,7 +1371,10 @@ KEEPALIVE after 1 s without another packet, as libsrt does. The caller resends a
 handshake packet every 250 ms, as libsrt does, so a call made during an outage
 completes as soon as the link returns. Packet timestamps count from the first
 frame of each connection, because a listener schedules TSBPD from the start of
-the call and holds packets stamped minutes ahead.
+the call and holds packets stamped minutes ahead. A frame whose time is not past the last
+timestamp, as every frame of `tcpclientsrc` or `udpsrc` with MPEG-TS, gets the time
+since the first frame was sent: with a constant timestamp the receiver finds each
+packet due on arrival and skips every gap.
 
 On EOS `SrtSink` waits until the peer has acknowledged every packet, then one
 latency plus however far the last timestamp ran ahead of the clock, before it

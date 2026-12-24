@@ -1232,3 +1232,59 @@ async fn a_loss_right_before_a_pause_is_resent_during_the_pause() {
         .collect();
     assert_eq!(log.events, expected);
 }
+
+async fn lose_every_tenth_packet_once(proxy: tokio::net::UdpSocket, listener_addr: SocketAddr) {
+    let mut caller = None;
+    let mut buf = [0u8; 2048];
+    loop {
+        let (n, from) = proxy.recv_from(&mut buf).await.unwrap();
+        if from == listener_addr {
+            if let Some(caller) = caller {
+                proxy.send_to(&buf[..n], caller).await.unwrap();
+            }
+            continue;
+        }
+        caller = Some(from);
+        let lost = srt::parse_data_packet(&buf[..n])
+            .is_some_and(|data| data.seq % 10 == 0 && !data.retransmit);
+        if !lost {
+            proxy.send_to(&buf[..n], listener_addr).await.unwrap();
+        }
+    }
+}
+
+// a tcpclientsrc or a udpsrc carrying MPEG-TS stamps every frame 0
+#[tokio::test]
+async fn losses_in_a_stream_without_times_are_recovered() {
+    const DELIVERED: u8 = 100;
+    const SENT: u8 = DELIVERED + 5;
+    const LATENCY_MS: u16 = 500;
+    let (src, listener_addr) = listening_source(false);
+    let mut src = src.with_frame_limit(DELIVERED.into());
+    let proxy = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy.local_addr().unwrap();
+    tokio::spawn(lose_every_tenth_packet_once(proxy, listener_addr));
+    let mut log = ReceivedLog {
+        events: Vec::new(),
+        flushed: Arc::default(),
+    };
+    let caller = async {
+        let mut sink = sink_with_uri(format!("srt://{proxy_addr}?latency={LATENCY_MS}"));
+        for tag in 0..SENT {
+            send_tagged(&mut sink, tag).await.expect("send");
+            tokio::time::sleep(PAYLOAD_SPACING).await;
+        }
+        sink
+    };
+    let (result, _sink) = tokio::time::timeout(RUN_TIMEOUT, async {
+        tokio::join!(src.run(&mut log), caller)
+    })
+    .await
+    .expect("streams within the timeout");
+    assert_eq!(result, Ok(DELIVERED.into()));
+    let expected: Vec<Received> = (0..DELIVERED)
+        .map(Received::Data)
+        .chain([Received::Eos])
+        .collect();
+    assert_eq!(log.events, expected);
+}
