@@ -203,6 +203,21 @@ impl FileSrc {
         self
     }
 
+    // sniffed content can also be raw data, which a raw parser downstream picks
+    fn offered_caps(&self) -> CapsSet {
+        if let Some((_, set)) = &self.caps_override {
+            return set.clone();
+        }
+        let raw = Caps::ByteStream {
+            encoding: ByteStreamEncoding::Raw,
+        };
+        let is_sniffed = !self.format_explicit && caps_from_extension(&self.path).is_none();
+        if is_sniffed && self.caps != raw {
+            return CapsSet::from_alternatives(alloc::vec![self.caps.clone(), raw]);
+        }
+        CapsSet::one(self.caps.clone())
+    }
+
     fn stated_caps(&self) -> &Caps {
         match &self.caps_override {
             Some((_, set)) => &set.alternatives()[0],
@@ -236,10 +251,7 @@ impl SourceLoop for FileSrc {
         &'a mut self,
     ) -> impl Future<Output = Result<CapsConstraint<'a>, G2gError>> + 'a {
         let result = match self.resolve_auto_caps() {
-            Ok(()) => Ok(CapsConstraint::Produces(match &self.caps_override {
-                Some((_, set)) => set.clone(),
-                None => CapsSet::one(self.caps.clone()),
-            })),
+            Ok(()) => Ok(CapsConstraint::Produces(self.offered_caps())),
             Err(e) => Err(e),
         };
         core::future::ready(result)
