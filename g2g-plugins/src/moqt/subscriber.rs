@@ -239,6 +239,14 @@ impl Subscription {
     }
 }
 
+fn held_bytes(event: &DataEvent) -> usize {
+    let payload = match event {
+        DataEvent::Object { object, .. } => object.payload.len(),
+        _ => 0,
+    };
+    size_of::<DataEvent>().saturating_add(payload)
+}
+
 /// The subscriptions and the reorder state they share, identical whichever
 /// draft delivers the events: ordering is not version-specific.
 #[derive(Debug)]
@@ -385,18 +393,13 @@ impl SubsState {
     /// Hold a data event for an alias no subscription has yet, bounded by the
     /// same byte budget the reassembler uses.
     pub fn hold_orphan(&mut self, event: DataEvent) {
-        if let DataEvent::Object { object, .. } = &event {
-            self.orphan_bytes = self.orphan_bytes.saturating_add(object.payload.len());
-        }
+        self.orphan_bytes = self.orphan_bytes.saturating_add(held_bytes(&event));
         self.orphans.push_back(event);
         while self.orphan_bytes > self.max_bytes {
-            match self.orphans.pop_front() {
-                Some(DataEvent::Object { object, .. }) => {
-                    self.orphan_bytes = self.orphan_bytes.saturating_sub(object.payload.len());
-                }
-                Some(_) => {}
-                None => break,
-            }
+            let Some(dropped) = self.orphans.pop_front() else {
+                break;
+            };
+            self.orphan_bytes = self.orphan_bytes.saturating_sub(held_bytes(&dropped));
         }
     }
 
@@ -415,9 +418,7 @@ impl SubsState {
                 DataEvent::FetchObject { .. } | DataEvent::FetchClosed { .. } => false,
             };
             if matches {
-                if let DataEvent::Object { object, .. } = &event {
-                    self.orphan_bytes = self.orphan_bytes.saturating_sub(object.payload.len());
-                }
+                self.orphan_bytes = self.orphan_bytes.saturating_sub(held_bytes(&event));
                 self.apply(at, event);
             } else {
                 self.orphans.push_back(event);
@@ -1063,5 +1064,30 @@ impl AnyDriver {
             self.fetch_joining(at, catchup_groups).await?;
         }
         Ok(at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_without_a_payload_count_toward_the_orphan_budget() {
+        const MAX_BYTES: usize = 64 * 1024;
+        const UNKNOWN_TRACK: u64 = 7;
+        let namespace = TrackNamespace::from_path("g2g");
+        let mut state = SubsState::new(8, MAX_BYTES, namespace, Vec::new(), true);
+        for group_id in 0..100_000 {
+            state.handle_data(DataEvent::StreamOpened {
+                track_alias: UNKNOWN_TRACK,
+                group_id,
+            });
+        }
+        assert!(!state.orphans.is_empty());
+        assert!(state.orphans.len() * size_of::<DataEvent>() <= MAX_BYTES);
+
+        state.establish_published(1, "video", UNKNOWN_TRACK);
+        assert!(state.orphans.is_empty());
+        assert_eq!(state.orphan_bytes, 0);
     }
 }
