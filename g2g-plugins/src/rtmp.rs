@@ -1104,7 +1104,7 @@ impl RtmpPlayer {
         self.flv.take()
     }
 
-    pub(crate) fn play_sent(&self) -> bool {
+    pub fn play_sent(&self) -> bool {
         self.client.phase == ClientPhase::StreamCreated
     }
 
