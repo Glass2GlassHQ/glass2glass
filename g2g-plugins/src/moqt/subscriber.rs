@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 
 use g2g_core::frame::Frame;
 use g2g_core::log::LogSource;
-use g2g_core::{g2g_debug, FrameTiming, G2gError};
+use g2g_core::{g2g_debug, FrameTiming, G2gError, PropError, PropValue};
 
 use web_transport_quinn::SendStream;
 
@@ -75,6 +75,58 @@ impl Default for SubscriberConfig {
             catchup_groups: 0,
             timeout_ms: 15_000,
             wanted_tracks: Vec::new(),
+        }
+    }
+}
+
+impl SubscriberConfig {
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        let string = || {
+            value
+                .as_str()
+                .map(ToString::to_string)
+                .ok_or(PropError::Type)
+        };
+        let uint = || value.as_uint().ok_or(PropError::Type);
+        match name {
+            "location" => self.location = string()?,
+            "namespace" => self.namespace = string()?,
+            "init-track-name" => self.init_track = string()?,
+            "catalog-track-name" => self.catalog_track = string()?,
+            "server-certificate-hashes" => self.cert_hashes = string()?,
+            "catalog" => self.use_catalog = value.as_bool().ok_or(PropError::Type)?,
+            "max-request-id" => self.max_request_id = uint()?,
+            "versions" => {
+                let list = string()?;
+                parse_versions(&list).map_err(|_| PropError::Value)?;
+                self.versions = list;
+            }
+            "max-groups" => self.max_groups = uint()?,
+            "max-buffer-bytes" => self.max_buffer_bytes = uint()?,
+            "max-object-size" => self.max_object_bytes = uint()?,
+            "catchup-groups" => self.catchup_groups = uint()?,
+            "timeout" => self.timeout_ms = uint()?,
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "location" => Some(PropValue::Str(self.location.clone())),
+            "namespace" => Some(PropValue::Str(self.namespace.clone())),
+            "init-track-name" => Some(PropValue::Str(self.init_track.clone())),
+            "catalog-track-name" => Some(PropValue::Str(self.catalog_track.clone())),
+            "server-certificate-hashes" => Some(PropValue::Str(self.cert_hashes.clone())),
+            "catalog" => Some(PropValue::Bool(self.use_catalog)),
+            "max-request-id" => Some(PropValue::Uint(self.max_request_id)),
+            "versions" => Some(PropValue::Str(self.versions.clone())),
+            "max-groups" => Some(PropValue::Uint(self.max_groups)),
+            "max-buffer-bytes" => Some(PropValue::Uint(self.max_buffer_bytes)),
+            "max-object-size" => Some(PropValue::Uint(self.max_object_bytes)),
+            "catchup-groups" => Some(PropValue::Uint(self.catchup_groups)),
+            "timeout" => Some(PropValue::Uint(self.timeout_ms)),
+            _ => None,
         }
     }
 }
