@@ -53,6 +53,7 @@ use tokio_tungstenite::tungstenite::Message;
 use g2g_core::runtime::{LinkInterceptor, Observer, ProbeAction, ProbeSlot, TelemetrySnapshot};
 use g2g_core::{BusMessage, Caps, PipelinePacket};
 
+use crate::acceptclient::{accept_client, REQUEST_DEADLINE};
 use crate::preview::packet_preview;
 
 /// Per-connection edge subscriptions: edge index -> (the edge's probe slot with
@@ -245,8 +246,7 @@ async fn serve_on(
     let mut shutdown = pin!(shutdown);
     loop {
         tokio::select! {
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
+            stream = accept_client(&listener) => {
                 while connections.try_join_next().is_some() {}
                 let observer = observer.clone();
                 let ev_rx = events.subscribe();
@@ -270,13 +270,13 @@ async fn handle_conn(
     // Peek the request head (non-destructive) to branch HTTP vs WebSocket without
     // consuming the bytes the tungstenite handshake needs to re-read.
     let mut peek = [0u8; 1024];
-    let n = stream.peek(&mut peek).await?;
+    let n = tokio::time::timeout(REQUEST_DEADLINE, stream.peek(&mut peek)).await??;
     let head = String::from_utf8_lossy(&peek[..n]).to_ascii_lowercase();
 
     if head.contains("upgrade: websocket") {
-        let ws = match tokio_tungstenite::accept_async(stream).await {
-            Ok(ws) => ws,
-            Err(_) => return Ok(()),
+        let handshake = tokio_tungstenite::accept_async(stream);
+        let Ok(Ok(ws)) = tokio::time::timeout(REQUEST_DEADLINE, handshake).await else {
+            return Ok(());
         };
         stream_telemetry(ws, observer, ev_rx).await;
     } else {

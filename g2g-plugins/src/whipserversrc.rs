@@ -49,7 +49,7 @@ use str0m::media::MediaKind;
 use str0m::{Candidate, Event, IceConnectionState, IceCreds, Input, Output, Rtc, RtcConfig};
 
 use g2g_core::clock::ClockSync;
-use g2g_core::log::{short_type_name, LogName, LogSource, Target};
+use g2g_core::log::{short_type_name, LogName, LogSource};
 use g2g_core::query::LatencyReport;
 use g2g_core::{
     g2g_debug, g2g_info, g2g_warn, Caps, G2gError, HardwareError, MultiOutputSink,
@@ -57,6 +57,7 @@ use g2g_core::{
 };
 
 use crate::abortondrop::AbortOnDrop;
+use crate::acceptclient::{accept_client, REQUEST_DEADLINE};
 use crate::arrivalstamp::ArrivalStamp;
 use crate::datachannel::DataChannelEnds;
 use crate::filesink::io_err;
@@ -969,6 +970,7 @@ enum Status {
     Unauthorized,
     NotFound,
     MethodNotAllowed,
+    RequestTimeout,
     Conflict,
     PreconditionFailed,
     PayloadTooLarge,
@@ -987,6 +989,7 @@ impl Status {
             Status::Unauthorized => (401, "Unauthorized"),
             Status::NotFound => (404, "Not Found"),
             Status::MethodNotAllowed => (405, "Method Not Allowed"),
+            Status::RequestTimeout => (408, "Request Timeout"),
             Status::Conflict => (409, "Conflict"),
             Status::PreconditionFailed => (412, "Precondition Failed"),
             Status::PayloadTooLarge => (413, "Payload Too Large"),
@@ -1064,6 +1067,7 @@ impl RequestError {
         match self {
             RequestError::Malformed => HttpResponse::new(Status::BadRequest),
             RequestError::TooLarge => HttpResponse::new(Status::PayloadTooLarge),
+            RequestError::TimedOut => HttpResponse::new(Status::RequestTimeout),
         }
     }
 }
@@ -1107,29 +1111,21 @@ async fn accept_connections(
     requests: mpsc::Sender<PendingRequest>,
 ) {
     loop {
-        match listener.accept().await {
-            Ok((stream, _)) => {
-                let requests = requests.clone();
-                match tls.clone() {
-                    Some(acceptor) => {
-                        tokio::spawn(async move {
-                            // a failed handshake is the client's problem, nothing to answer
-                            if let Ok(stream) = acceptor.accept(stream).await {
-                                serve_connection(stream, requests).await;
-                            }
-                        });
+        let stream = accept_client(&listener).await;
+        let requests = requests.clone();
+        match tls.clone() {
+            Some(acceptor) => {
+                tokio::spawn(async move {
+                    let handshake = acceptor.accept(stream);
+                    // a failed handshake is the client's problem, nothing to answer
+                    if let Ok(Ok(stream)) = tokio::time::timeout(REQUEST_DEADLINE, handshake).await
+                    {
+                        serve_connection(stream, requests).await;
                     }
-                    None => {
-                        tokio::spawn(serve_connection(stream, requests));
-                    }
-                }
+                });
             }
-            Err(e) => {
-                g2g_warn!(
-                    &Target::category(short_type_name::<WhipServerSrc>()),
-                    "accept failed: {e}"
-                );
-                return;
+            None => {
+                tokio::spawn(serve_connection(stream, requests));
             }
         }
     }

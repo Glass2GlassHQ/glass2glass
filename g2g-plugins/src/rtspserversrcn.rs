@@ -54,6 +54,7 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec,
 };
 
+use crate::acceptclient::accept_client;
 use crate::filesink::io_err;
 use crate::padforward::{forward_pads, PadSink, PAD_QUEUE};
 use crate::rtpdepay::ADTS_AAC_CAPS;
@@ -282,11 +283,7 @@ async fn accept_loop(
     refused: &Cell<u64>,
 ) {
     loop {
-        let Ok((sock, _peer)) = listener.accept().await else {
-            // A listener that cannot accept right now must not spin the task.
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            continue;
-        };
+        let sock = accept_client(listener).await;
         // Refusals answer on a detached task: one must not delay the next accept,
         // and a publisher that connected as a pad freed up still gets an answer
         // rather than a silently closed connection.

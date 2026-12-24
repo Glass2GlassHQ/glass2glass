@@ -15,6 +15,7 @@ mod tls;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -53,6 +54,7 @@ const CODEC_MODES: u32 = 0x101;
 // moonlight skips HEVC when this is 0
 const MAX_LUMA_PIXELS_HEVC: u64 = 1_869_449_984;
 const PIN_WAIT: Duration = Duration::from_secs(5 * 60);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 const PIN_DIGITS: usize = 4;
 const SALT_BYTES: usize = 16;
 const SESSION_KEY_BYTES: usize = 16;
@@ -461,12 +463,16 @@ impl Host {
     }
 }
 
+async fn before_deadline<T>(step: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(REQUEST_DEADLINE, step).await?
+}
+
 async fn answer<S: AsyncRead + AsyncWrite + Unpin>(
     host: &Rc<Host>,
     stream: &mut S,
     connection: Connection<'_>,
 ) -> io::Result<()> {
-    let Some(request) = read_request(stream).await? else {
+    let Some(request) = before_deadline(read_request(stream)).await? else {
         return Ok(());
     };
     let reply = host.route(request, connection).await;
@@ -486,7 +492,7 @@ async fn answer_http(host: Rc<Host>, mut stream: TcpStream) -> io::Result<()> {
 async fn answer_https(host: Rc<Host>, acceptor: TlsAcceptor, stream: TcpStream) -> io::Result<()> {
     let local = stream.local_addr()?;
     let peer = stream.peer_addr()?;
-    let mut stream = acceptor.accept(stream).await?;
+    let mut stream = before_deadline(acceptor.accept(stream)).await?;
     let client_certificate = stream
         .get_ref()
         .1
@@ -512,7 +518,7 @@ async fn answer_rtsp(host: Rc<Host>, mut stream: TcpStream) -> io::Result<()> {
     if !from_client {
         return Ok(());
     }
-    let request = rtsp::read_request(&mut stream).await?;
+    let request = before_deadline(rtsp::read_request(&mut stream)).await?;
     let reply = host.answer_rtsp(&request);
     rtsp::write_reply(&mut stream, &request, reply).await
 }
