@@ -429,16 +429,13 @@ libraries installed.
 
 ## Colorimetry
 
-- Write the caps colorimetry into the colour description the MediaCodec encoders
-  emit, so a tagged stream survives a re-encode there too.
+- Run `mediacodecenc` on a device and check the colour description it writes.
 - `metalvideosink` converts with the BT.601 limited range matrix whatever the caps
   colorimetry is. Use `Colorimetry::yuv_conversion`.
 
 ## Pixel aspect ratio
 
-- Write the VUI sample aspect from `openh264enc` once the `openh264` crate can
-  set `bAspectRatioPresent`, and carry the caps ratio through
-  `mediacodecenc` and `webcodecsencode` into their bitstreams.
+- Carry the caps ratio through `webcodecsencode` into its bitstream.
 - `aspectratiocrop` ignores the pixel aspect ratio. gst crops 64x48 with 16:15 pixels to
   46x48 for 1/1, g2g to 48x48.
 
