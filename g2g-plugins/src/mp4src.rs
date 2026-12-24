@@ -354,11 +354,10 @@ impl SourceLoop for Mp4Src {
 
                 // Reverse: at the end of a GOP, step back to the previous one
                 // until the GOP holding the segment start has been emitted.
-                if reverse && i >= gop_end {
-                    if gop_start == 0 || samples[gop_start].pts_ns <= segment.start {
-                        out.push(PipelinePacket::Eos).await?;
-                        return Ok(sequence);
-                    }
+                let holds_segment_start =
+                    gop_start == 0 || samples[gop_start].pts_ns <= segment.start;
+                let reverse_ended = reverse && i >= gop_end && holds_segment_start;
+                if reverse && i >= gop_end && !reverse_ended {
                     gop_end = gop_start;
                     gop_start = prev_keyframe_before(&samples, gop_start);
                     i = gop_start;
@@ -370,16 +369,20 @@ impl SourceLoop for Mp4Src {
 
                 // End of the stream, or past the active segment's stop: a SEGMENT
                 // segment reports segment-done and parks for the next loop seek;
-                // anything else ends with Eos. Reverse ends on its own GOP walk
-                // above, and deliberately emits past `stop` (decode references).
+                // anything else ends with Eos. Reverse ends once the GOP holding
+                // the segment start is out, and deliberately emits past `stop`
+                // (decode references).
                 let at_end = !reverse && i >= samples.len();
                 let past_stop = !reverse
                     && !at_end
                     && segment.stop.is_some_and(|stop| samples[i].dts_ns > stop);
-                if at_end || past_stop {
+                if at_end || past_stop || reverse_ended {
                     if segment_mode {
                         if let Some(ctl) = self.seek.as_ref() {
-                            let done_pos = segment.stop.unwrap_or(position);
+                            let done_pos = match reverse {
+                                true => segment.start,
+                                false => segment.stop.unwrap_or(position),
+                            };
                             // Anchor the next loop's accumulation at the segment
                             // end, so a gapless loop advances base by a full span.
                             position = done_pos;
