@@ -786,15 +786,15 @@ impl SourceLoop for UdpSrc {
         }
         match name {
             "width" => {
-                self.width = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.width = value.unsigned::<u32>()?;
                 Ok(())
             }
             "height" => {
-                self.height = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.height = value.unsigned::<u32>()?;
                 Ok(())
             }
             "framerate" => {
-                self.fps = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.fps = value.unsigned::<u32>()?;
                 Ok(())
             }
             "sdp" => {
@@ -899,8 +899,7 @@ impl SourceLoop for UdpSrc {
                 Ok(())
             }
             "skip-first-bytes" => {
-                let bytes = value.as_uint().ok_or(PropError::Type)?;
-                self.udp.skip_first_bytes = usize::try_from(bytes).map_err(|_| PropError::Value)?;
+                self.udp.skip_first_bytes = value.unsigned::<usize>()?;
                 Ok(())
             }
             _ => Err(PropError::Unknown),

@@ -162,16 +162,14 @@ impl RouteSession {
             "protocol" => self.protocol = SessionProtocol::from_property(value)?,
             "address" => self.address = value.as_str().ok_or(PropError::Type)?.into(),
             "port" => {
-                let port = value.as_uint().ok_or(PropError::Type)?;
-                self.port = u16::try_from(port).map_err(|_| PropError::Value)?;
+                self.port = value.unsigned::<u16>()?;
             }
             "multicast-iface" => {
                 self.multicast_ifaces = comma_list(value.as_str().ok_or(PropError::Type)?);
             }
             "low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
             "atsc-service-id" => {
-                let id = value.as_uint().ok_or(PropError::Type)?;
-                self.atsc_service_id = u16::try_from(id).map_err(|_| PropError::Value)?;
+                self.atsc_service_id = value.unsigned::<u16>()?;
             }
             "mabr-service-id" => {
                 self.mabr_service_id = value.as_str().ok_or(PropError::Type)?.into();

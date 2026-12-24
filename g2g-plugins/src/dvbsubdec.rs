@@ -319,8 +319,7 @@ impl AsyncElement for DvbSubDec {
             }
             return Ok(());
         }
-        let v = value.as_uint().ok_or(PropError::Type)?;
-        let v = u32::try_from(v).map_err(|_| PropError::Value)?;
+        let v = value.unsigned::<u32>()?;
         match name {
             "width" | "height" if v == 0 || v > MAX_DISPLAY_DIM => Err(PropError::Value),
             "width" => {

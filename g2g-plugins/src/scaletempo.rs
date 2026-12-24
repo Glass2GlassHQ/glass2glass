@@ -577,7 +577,7 @@ impl AsyncElement for ScaleTempo {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "stride" => {
-                self.stride_ms = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.stride_ms = value.unsigned::<u32>()?;
                 self.windows_stale = true;
             }
             "overlap" => {
@@ -585,7 +585,7 @@ impl AsyncElement for ScaleTempo {
                 self.windows_stale = true;
             }
             "search" => {
-                self.search_ms = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.search_ms = value.unsigned::<u32>()?;
                 self.windows_stale = true;
             }
             "rate" => return Err(PropError::Value),

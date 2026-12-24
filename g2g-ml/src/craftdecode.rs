@@ -470,8 +470,7 @@ impl AsyncElement for CraftDecoder {
                 self.tensor_name = String::from(value.as_str().ok_or(PropError::Type)?);
             }
             "label" => {
-                let label = value.as_uint().ok_or(PropError::Type)?;
-                self.label = u32::try_from(label).map_err(|_| PropError::Value)?;
+                self.label = value.unsigned::<u32>()?;
             }
             _ => return Err(PropError::Unknown),
         }

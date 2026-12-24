@@ -280,7 +280,7 @@ pub(crate) fn set_pcm_shape_property(
             *format = audio_format_from_str(text).ok_or(PropError::Value)?;
         }
         "rate" => {
-            let value = value.as_uint().ok_or(PropError::Type)? as u32;
+            let value = value.unsigned::<u32>()?;
             if value == 0 {
                 return Err(PropError::Value);
             }
@@ -536,7 +536,7 @@ impl AsyncElement for AudioConvert {
                 Ok(())
             }
             "channels" => {
-                let c = value.as_uint().ok_or(PropError::Type)? as u8;
+                let c = value.unsigned::<u8>()?;
                 if c == 0 {
                     return Err(PropError::Value);
                 }

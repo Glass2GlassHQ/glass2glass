@@ -394,8 +394,7 @@ impl SourceLoop for RistSrc {
             "receiver-buffer" => &mut self.receiver_buffer_ms,
             "reorder-section" => &mut self.reorder_section_ms,
             "max-rtx-retries" => {
-                let retries = value.as_uint().ok_or(PropError::Type)?;
-                self.max_rtx_retries = u32::try_from(retries).map_err(|_| PropError::Value)?;
+                self.max_rtx_retries = value.unsigned::<u32>()?;
                 return Ok(());
             }
             _ => return Err(PropError::Unknown),

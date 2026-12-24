@@ -537,15 +537,15 @@ impl SourceLoop for St2110VideoSrc {
                 Ok(())
             }
             "width" => {
-                self.width = value.as_uint().ok_or(PropError::Type)? as usize;
+                self.width = value.unsigned::<usize>()?;
                 Ok(())
             }
             "height" => {
-                self.height = value.as_uint().ok_or(PropError::Type)? as usize;
+                self.height = value.unsigned::<usize>()?;
                 Ok(())
             }
             "framerate" => {
-                self.framerate_fps = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.framerate_fps = value.unsigned::<u32>()?;
                 Ok(())
             }
             "redundant" => {
@@ -564,8 +564,7 @@ impl SourceLoop for St2110VideoSrc {
                 Ok(())
             }
             "classification-extension-id" | "detection-extension-id" => {
-                let id = value.as_uint().ok_or(PropError::Type)?;
-                let id = NonZeroU8::new(u8::try_from(id).map_err(|_| PropError::Value)?);
+                let id = NonZeroU8::new(value.unsigned::<u8>()?);
                 if name == "classification-extension-id" {
                     self.analytics_extensions.classification = id;
                 } else {

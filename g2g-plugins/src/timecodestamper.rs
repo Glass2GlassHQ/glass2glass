@@ -361,8 +361,7 @@ impl AsyncElement for TimecodeStamper {
                 self.drop_frame = drop_frame;
             }
             "timecode-offset" => {
-                self.offset = i32::try_from(value.as_int().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
+                self.offset = value.signed::<i32>()?;
             }
             "set-internal-timecode" => {
                 let value = value.as_str().ok_or(PropError::Type)?;

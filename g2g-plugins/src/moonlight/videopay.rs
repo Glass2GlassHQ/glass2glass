@@ -534,12 +534,10 @@ impl AsyncElement for MoonlightVideoPay {
                     .ok_or(PropError::Value)?;
             }
             "fec-percentage" => {
-                let percentage = value.as_uint().ok_or(PropError::Type)?;
-                self.fec_percentage = u8::try_from(percentage).map_err(|_| PropError::Value)?;
+                self.fec_percentage = value.unsigned::<u8>()?;
             }
             "min-required-fec-packets" => {
-                let packets = value.as_uint().ok_or(PropError::Type)?;
-                self.minimum_fec_packets = u32::try_from(packets).map_err(|_| PropError::Value)?;
+                self.minimum_fec_packets = value.unsigned::<u32>()?;
             }
             "key" => {
                 let text = value.as_str().ok_or(PropError::Type)?;

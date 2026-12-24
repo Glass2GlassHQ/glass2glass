@@ -389,11 +389,11 @@ impl AsyncElement for VtEncode {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "bitrate" => {
-                self.bitrate = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.bitrate = value.unsigned::<u32>()?;
                 Ok(())
             }
             "max-keyframe-interval" => {
-                self.keyframe_interval = (value.as_uint().ok_or(PropError::Type)? as u32).max(1);
+                self.keyframe_interval = value.unsigned::<u32>()?.max(1);
                 Ok(())
             }
             _ => Err(PropError::Unknown),

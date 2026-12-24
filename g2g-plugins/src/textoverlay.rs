@@ -2324,7 +2324,7 @@ impl AsyncElement for TextOverlay {
                 Ok(())
             }
             "font-size" => {
-                self.font_px = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.font_px = value.unsigned::<u32>()?;
                 Ok(())
             }
             _ => Err(PropError::Unknown),

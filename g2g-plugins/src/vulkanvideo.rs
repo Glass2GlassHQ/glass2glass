@@ -11926,8 +11926,7 @@ impl AsyncElement for VulkanVideoDec {
                 if self.device.is_some() || self.assigned_device.is_some() {
                     return Err(PropError::ReadOnly);
                 }
-                let i = value.as_uint().ok_or(PropError::Type)?;
-                self.device_index = Some(u32::try_from(i).map_err(|_| PropError::Value)?);
+                self.device_index = Some(value.unsigned::<u32>()?);
                 Ok(())
             }
             "num-dpb-slots" => {

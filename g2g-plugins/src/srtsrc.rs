@@ -303,8 +303,7 @@ impl SourceLoop for SrtSrc {
                 Ok(())
             }
             "lossmaxttl" => {
-                let packets = value.as_uint().ok_or(PropError::Type)?;
-                self.loss_max_ttl = u32::try_from(packets).map_err(|_| PropError::Value)?;
+                self.loss_max_ttl = value.unsigned::<u32>()?;
                 Ok(())
             }
             "uri" => self.set_uri(value.as_str().ok_or(PropError::Type)?),

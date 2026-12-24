@@ -359,8 +359,8 @@ impl SourceLoop for PulseSrc {
                 self.capture.set_property(name, &value)?;
                 self.channels_pinned = true;
             }
-            "buffer-time" => self.buffer_us = value.as_uint().ok_or(PropError::Type)? as u32,
-            "latency-time" => self.latency_us = value.as_uint().ok_or(PropError::Type)? as u32,
+            "buffer-time" => self.buffer_us = value.unsigned::<u32>()?,
+            "latency-time" => self.latency_us = value.unsigned::<u32>()?,
             _ => self.capture.set_property(name, &value)?,
         }
         Ok(())

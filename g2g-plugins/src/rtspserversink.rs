@@ -894,7 +894,7 @@ impl RtspServerSink {
                 Ok(())
             }
             "ssrc" => {
-                self.ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.ssrc = value.unsigned::<u32>()?;
                 Ok(())
             }
             "rtcp-sr-interval" => {

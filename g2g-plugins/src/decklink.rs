@@ -356,11 +356,6 @@ pub(crate) fn mode_property_value(mode: Option<&'static DisplayMode>) -> PropVal
     PropValue::Str(mode.map_or(AUTO_MODE, |mode| mode.name).into())
 }
 
-pub(crate) fn device_number_from_property(value: &PropValue) -> Result<u32, PropError> {
-    let device_number = value.as_int().ok_or(PropError::Type)?;
-    u32::try_from(device_number).map_err(|_| PropError::Value)
-}
-
 pub fn mode_for_caps(
     width: u32,
     height: u32,

@@ -835,8 +835,7 @@ impl AsyncElement for UdpSink {
                 Ok(())
             }
             "bind-port" => {
-                let port = value.as_uint().ok_or(PropError::Type)?;
-                self.bind_port = u16::try_from(port).map_err(|_| PropError::Value)?;
+                self.bind_port = value.unsigned::<u16>()?;
                 Ok(())
             }
             "ttl-mc" => {
@@ -882,7 +881,7 @@ impl AsyncElement for UdpSink {
                 Ok(())
             }
             "fec-ssrc" => {
-                self.fec_config.ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.fec_config.ssrc = value.unsigned::<u32>()?;
                 Ok(())
             }
             "max-payload" => {
@@ -907,7 +906,8 @@ impl AsyncElement for UdpSink {
             }
             "rtcp-sr-interval" => {
                 let ms = value.as_uint().ok_or(PropError::Type)?;
-                self.rtcp_sr_interval_ns = (ms != 0).then(|| ms * 1_000_000);
+                let interval_ns = ms.checked_mul(1_000_000).ok_or(PropError::Value)?;
+                self.rtcp_sr_interval_ns = (ms != 0).then_some(interval_ns);
                 Ok(())
             }
             // rtx needs both legs; either may be set first (the other leg keeps
@@ -924,7 +924,7 @@ impl AsyncElement for UdpSink {
                 Ok(())
             }
             "rtx-ssrc" => {
-                let ssrc = value.as_uint().ok_or(PropError::Type)? as u32;
+                let ssrc = value.unsigned::<u32>()?;
                 let pt = self.rtx.map(|(p, _)| p).unwrap_or(0);
                 self.rtx = Some((pt, ssrc));
                 Ok(())

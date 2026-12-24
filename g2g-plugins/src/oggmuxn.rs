@@ -755,8 +755,7 @@ impl MultiInputElement for OggMuxN {
                 if self.headers_written || self.link > 0 {
                     return Err(PropError::ReadOnly);
                 }
-                let raw = value.as_uint().ok_or(PropError::Type)?;
-                self.set_serials(u32::try_from(raw).map_err(|_| PropError::Value)?);
+                self.set_serials(value.unsigned::<u32>()?);
                 Ok(())
             }
             _ => self.deadline.set_property(name, value),

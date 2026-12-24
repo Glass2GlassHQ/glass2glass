@@ -345,11 +345,7 @@ impl AsyncElement for VideoCrop {
         }
         // GStreamer `videocrop` props are gint; `-1` means auto-crop, which we
         // don't implement, so negatives are rejected.
-        let v = value.as_int().ok_or(PropError::Type)?;
-        if v < 0 {
-            return Err(PropError::Value);
-        }
-        let v = v as u32;
+        let v = value.signed::<u32>()?;
         match name {
             "top" => self.top = v,
             "bottom" => self.bottom = v,

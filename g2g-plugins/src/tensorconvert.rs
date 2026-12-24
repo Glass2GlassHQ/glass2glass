@@ -616,13 +616,10 @@ impl AsyncElement for TensorConvert {
                 }
                 _ => Err(PropError::Type),
             },
-            "zero-point" => match value {
-                PropValue::Int(v) => {
-                    self.zero_point = v as i32;
-                    Ok(())
-                }
-                _ => Err(PropError::Type),
-            },
+            "zero-point" => {
+                self.zero_point = value.signed()?;
+                Ok(())
+            }
             _ => Err(PropError::Unknown),
         }
     }

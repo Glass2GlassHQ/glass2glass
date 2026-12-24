@@ -165,8 +165,7 @@ impl FallbackSwitch {
 
     fn set_priority(&mut self, input: usize, value: &PropValue) -> Result<(), PropError> {
         let slot = self.priorities.get_mut(input).ok_or(PropError::Value)?;
-        *slot =
-            u32::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)?;
+        *slot = value.unsigned::<u32>()?;
         Ok(())
     }
 
@@ -363,7 +362,7 @@ impl MultiInputElement for FallbackSwitch {
         }
         match name {
             "active-pad" => {
-                let index = value.as_uint().ok_or(PropError::Type)? as usize;
+                let index = value.unsigned::<usize>()?;
                 if index >= self.inputs {
                     return Err(PropError::Value);
                 }

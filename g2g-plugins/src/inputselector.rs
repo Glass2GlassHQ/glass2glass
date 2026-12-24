@@ -107,7 +107,7 @@ impl MultiInputElement for InputSelector {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "active-pad" => {
-                let idx = value.as_uint().ok_or(PropError::Type)? as usize;
+                let idx = value.unsigned::<usize>()?;
                 if idx >= self.inputs {
                     return Err(PropError::Value);
                 }

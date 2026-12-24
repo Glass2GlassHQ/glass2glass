@@ -1672,8 +1672,7 @@ impl MultiInputElement for TsMux {
                 Ok(())
             }
             "dvbsub-page-id" => {
-                let v = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
+                let v = value.unsigned::<u16>()?;
                 self.dvbsub_page_id = v;
                 for decl in self.dvbsub.iter_mut().flatten() {
                     decl.page_id = v;

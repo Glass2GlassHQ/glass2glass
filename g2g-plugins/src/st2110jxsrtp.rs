@@ -471,15 +471,15 @@ impl St2110JxsSrc {
     pub fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "width" => {
-                self.width = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.width = value.unsigned::<u32>()?;
                 Ok(())
             }
             "height" => {
-                self.height = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.height = value.unsigned::<u32>()?;
                 Ok(())
             }
             "framerate" => {
-                self.framerate_fps = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.framerate_fps = value.unsigned::<u32>()?;
                 Ok(())
             }
             "idle-timeout" => {

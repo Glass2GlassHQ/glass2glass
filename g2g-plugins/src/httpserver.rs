@@ -842,8 +842,7 @@ impl AsyncElement for HttpServerSink {
         match name {
             "host" => self.host = value.as_str().ok_or(PropError::Type)?.into(),
             "port" => {
-                let port = value.as_uint().ok_or(PropError::Type)?;
-                self.port = u16::try_from(port).map_err(|_| PropError::Value)?;
+                self.port = value.unsigned::<u16>()?;
             }
             _ => return Err(PropError::Unknown),
         }

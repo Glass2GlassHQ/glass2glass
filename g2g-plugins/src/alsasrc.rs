@@ -249,8 +249,8 @@ impl SourceLoop for AlsaSrc {
         match name {
             "device" => self.device = value.as_str().ok_or(PropError::Type)?.to_string(),
             "format" => self.capture.set_format(&value)?,
-            "buffer-time" => self.buffer_us = value.as_uint().ok_or(PropError::Type)? as u32,
-            "latency-time" => self.latency_us = value.as_uint().ok_or(PropError::Type)? as u32,
+            "buffer-time" => self.buffer_us = value.unsigned::<u32>()?,
+            "latency-time" => self.latency_us = value.unsigned::<u32>()?,
             "provide-clock" => self.provide_clock = value.as_bool().ok_or(PropError::Type)?,
             _ => self.capture.set_property(name, &value)?,
         }

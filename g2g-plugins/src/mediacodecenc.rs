@@ -434,15 +434,15 @@ impl AsyncElement for MediaCodecEnc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "bitrate" => {
-                self.bitrate = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.bitrate = value.unsigned::<u32>()?;
                 Ok(())
             }
             "framerate" => {
-                self.framerate = (value.as_uint().ok_or(PropError::Type)? as i32).max(1);
+                self.framerate = value.unsigned::<i32>()?.max(1);
                 Ok(())
             }
             "i-frame-interval" => {
-                self.keyframe_interval_s = value.as_uint().ok_or(PropError::Type)? as i32;
+                self.keyframe_interval_s = value.unsigned::<i32>()?;
                 Ok(())
             }
             _ => Err(PropError::Unknown),

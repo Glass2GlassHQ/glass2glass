@@ -571,8 +571,7 @@ impl AsyncElement for VpxEnc {
             // g2g exposes bitrate in bits/second (the project convention); libvpx
             // rate control is kbps, so fold down here.
             "bitrate" => {
-                let bps = value.as_uint().ok_or(PropError::Type)?;
-                self.bitrate_kbps = ((bps / 1000) as u32).max(1);
+                self.bitrate_kbps = (value.unsigned::<u32>()? / 1000).max(1);
                 Ok(())
             }
             _ => Err(PropError::Unknown),

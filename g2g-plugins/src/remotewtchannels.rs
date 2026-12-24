@@ -64,8 +64,7 @@ static COMMAND_SOURCE_PROPERTIES: &[PropertySpec] =
     &[JOINED_CONNECTION_PROP, COMMAND_ID_PROP, NUM_BUFFERS_PROP];
 
 fn set_id(id: &mut u16, value: &PropValue) -> Result<(), PropError> {
-    let wanted = value.as_uint().ok_or(PropError::Type)?;
-    *id = u16::try_from(wanted).map_err(|_| PropError::Value)?;
+    *id = value.unsigned::<u16>()?;
     Ok(())
 }
 

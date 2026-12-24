@@ -185,8 +185,7 @@ impl AsyncElement for BreakMyData {
                 Ok(())
             }
             "seed" => {
-                let seed = value.as_uint().ok_or(PropError::Type)?;
-                self.seed = u32::try_from(seed).map_err(|_| PropError::Value)?;
+                self.seed = value.unsigned::<u32>()?;
                 Ok(())
             }
             "set-to" => {

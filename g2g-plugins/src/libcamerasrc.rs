@@ -509,7 +509,7 @@ impl SourceLoop for LibCameraSrc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "camera" => {
-                self.camera_index = value.as_uint().ok_or(PropError::Type)? as usize;
+                self.camera_index = value.unsigned::<usize>()?;
                 Ok(())
             }
             "camera-id" => {
@@ -517,15 +517,15 @@ impl SourceLoop for LibCameraSrc {
                 Ok(())
             }
             "width" => {
-                self.req_width = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.req_width = value.unsigned::<u32>()?;
                 Ok(())
             }
             "height" => {
-                self.req_height = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.req_height = value.unsigned::<u32>()?;
                 Ok(())
             }
             "framerate" => {
-                self.req_fps = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.req_fps = value.unsigned::<u32>()?;
                 Ok(())
             }
             // "mjpeg" / "raw" select the output kind; raw auto-picks NV12/YUYV.
@@ -543,7 +543,7 @@ impl SourceLoop for LibCameraSrc {
             }
             // Manual exposure (us) / gain both imply auto-exposure off.
             "exposure" => {
-                self.exposure_us = Some(value.as_int().ok_or(PropError::Type)? as i32);
+                self.exposure_us = Some(value.signed::<i32>()?);
                 self.ae_enable = Some(false);
                 Ok(())
             }

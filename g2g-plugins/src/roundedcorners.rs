@@ -150,7 +150,7 @@ impl AsyncElement for RoundedCorners {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "border-radius-px" => {
-                self.border_radius_px = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.border_radius_px = value.unsigned::<u32>()?;
                 Ok(())
             }
             _ => Err(PropError::Unknown),

@@ -190,8 +190,7 @@ impl MkvMuxSettings {
                 self.subtitle_format = subtitle_format_from_str(v).ok_or(PropError::Value)?;
             }
             "dvbsub-page-id" => {
-                self.dvbsub_page_id = u16::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
+                self.dvbsub_page_id = value.unsigned::<u16>()?;
             }
             "dolby-vision-profile" => {
                 self.dolby_vision = DolbyVisionSignalling::from_property(&value)?;

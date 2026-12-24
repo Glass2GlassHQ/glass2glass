@@ -274,8 +274,7 @@ impl AsyncElement for VobSubDec {
     }
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
-        let v = value.as_uint().ok_or(PropError::Type)?;
-        let v = u32::try_from(v).map_err(|_| PropError::Value)?;
+        let v = value.unsigned::<u32>()?;
         match name {
             "width" | "height" if v == 0 || v > crate::vobsub::MAX_CUE_DIM => Err(PropError::Value),
             "width" => {

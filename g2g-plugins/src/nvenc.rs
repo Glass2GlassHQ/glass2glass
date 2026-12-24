@@ -1340,8 +1340,7 @@ impl AsyncElement for NvEnc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "bitrate" => {
-                let bps = value.as_uint().ok_or(PropError::Type)?;
-                self.bitrate_bps = (bps as u32).max(1);
+                self.bitrate_bps = value.unsigned::<u32>()?.max(1);
                 Ok(())
             }
             "codec" => {

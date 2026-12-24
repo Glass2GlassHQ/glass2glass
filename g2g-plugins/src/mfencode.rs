@@ -839,8 +839,7 @@ impl AsyncElement for MfEncode {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "bitrate" => {
-                let bitrate = value.as_uint().ok_or(PropError::Type)?;
-                self.bitrate = u32::try_from(bitrate).map_err(|_| PropError::Value)?;
+                self.bitrate = value.unsigned::<u32>()?;
                 Ok(())
             }
             "hardware" => {

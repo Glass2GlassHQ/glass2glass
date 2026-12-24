@@ -302,8 +302,7 @@ impl AsyncElement for MoonlightAudioPay {
                 self.key = Some(key.try_into().map_err(|_| PropError::Value)?);
             }
             "key-id" => {
-                let key_id = value.as_uint().ok_or(PropError::Type)?;
-                self.key_id = u32::try_from(key_id).map_err(|_| PropError::Value)?;
+                self.key_id = value.unsigned::<u32>()?;
             }
             "encrypt" => self.encrypt = value.as_bool().ok_or(PropError::Type)?,
             _ => return Err(PropError::Unknown),

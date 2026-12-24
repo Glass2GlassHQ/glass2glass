@@ -1088,7 +1088,7 @@ impl AsyncElement for AnalyticsOverlay {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "thickness" => {
-                self.thickness = (value.as_uint().ok_or(PropError::Type)? as u32).max(1);
+                self.thickness = value.unsigned::<u32>()?.max(1);
                 Ok(())
             }
             "mask-alpha" => {
@@ -1112,7 +1112,7 @@ impl AsyncElement for AnalyticsOverlay {
                 Ok(())
             }
             "trail-length" => {
-                self.trail_length = (value.as_uint().ok_or(PropError::Type)? as usize).max(2);
+                self.trail_length = value.unsigned::<usize>()?.max(2);
                 Ok(())
             }
             "keypoint-threshold" => {

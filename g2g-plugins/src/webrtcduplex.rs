@@ -150,11 +150,6 @@ static WEBRTCDUPLEX_PROPS: &[PropertySpec] = &[
     .with_default("false"),
 ];
 
-fn spare_track_count(value: &PropValue) -> Result<usize, PropError> {
-    let count = value.as_uint().ok_or(PropError::Type)?;
-    usize::try_from(count).map_err(|_| PropError::Value)
-}
-
 /// Which peer originates the SDP offer in the sendrecv handshake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalRole {
@@ -604,10 +599,10 @@ impl MultiDuplexSession for WebRtcDuplexSession {
                 };
             }
             "spare-video-tracks" => {
-                self.set_spare_tracks(spare_track_count(&value)?, self.spare_audio_tracks)
+                self.set_spare_tracks(value.unsigned::<usize>()?, self.spare_audio_tracks)
             }
             "spare-audio-tracks" => {
-                self.set_spare_tracks(self.spare_video_tracks, spare_track_count(&value)?)
+                self.set_spare_tracks(self.spare_video_tracks, value.unsigned::<usize>()?)
             }
             _ => return self.ice.set_property(name, &value),
         }

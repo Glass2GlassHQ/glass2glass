@@ -234,7 +234,7 @@ impl<C: QrContent> OverlayDrawing for QrDrawing<C> {
             "y" => self.y_percent = percent(&value)?,
             "size" => self.size_percent = percent(&value)?,
             "qrcode-error-correction" => {
-                let level = value.as_uint().ok_or(PropError::Type)? as usize;
+                let level = value.unsigned::<usize>()?;
                 if level >= ERROR_CORRECTION_LEVELS.len() {
                     return Err(PropError::Value);
                 }

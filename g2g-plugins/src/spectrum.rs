@@ -28,6 +28,8 @@ use g2g_core::{
     PropertySpec,
 };
 
+const MAX_BANDS: usize = 1 << 16;
+
 /// # Example
 ///
 /// ```no_run
@@ -212,8 +214,8 @@ impl AsyncElement for Spectrum {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "bands" => {
-                let b = value.as_uint().ok_or(PropError::Type)? as usize;
-                if b == 0 {
+                let b = value.unsigned::<usize>()?;
+                if !(1..=MAX_BANDS).contains(&b) {
                     return Err(PropError::Value);
                 }
                 self.bands = b;
@@ -235,7 +237,8 @@ impl AsyncElement for Spectrum {
 }
 
 static SPECTRUM_PROPS: &[PropertySpec] = &[
-    PropertySpec::new("bands", PropKind::Uint, "number of output frequency bands"),
+    PropertySpec::new("bands", PropKind::Uint, "number of output frequency bands")
+        .with_range("1", "65536"),
     PropertySpec::new(
         "post-messages",
         PropKind::Bool,

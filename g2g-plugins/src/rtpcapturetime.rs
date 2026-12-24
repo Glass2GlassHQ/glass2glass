@@ -59,8 +59,7 @@ fn set_extension_id(
     other: Option<NonZeroU8>,
     value: &PropValue,
 ) -> Result<(), PropError> {
-    let raw = value.as_uint().ok_or(PropError::Type)?;
-    let id = NonZeroU8::new(u8::try_from(raw).map_err(|_| PropError::Value)?);
+    let id = NonZeroU8::new(value.unsigned::<u8>()?);
     // RFC 8285 ids name one extension each
     if id.is_some() && id == other {
         return Err(PropError::Value);

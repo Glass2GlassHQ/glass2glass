@@ -853,8 +853,7 @@ impl AsyncElement for DetectionPostprocess {
                 Ok(())
             }
             "picture-width" | "picture-height" => {
-                let v = value.as_uint().ok_or(PropError::Type)?;
-                let v = u32::try_from(v).map_err(|_| PropError::Value)?;
+                let v = value.unsigned::<u32>()?;
                 if name == "picture-width" {
                     self.picture_w = v;
                 } else {

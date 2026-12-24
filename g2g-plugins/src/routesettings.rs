@@ -98,12 +98,8 @@ impl Default for RouteSettings {
     }
 }
 
-fn narrow<T: TryFrom<u64>>(value: &PropValue) -> Result<T, PropError> {
-    T::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
-}
-
 fn channel_number(value: &PropValue) -> Result<u16, PropError> {
-    let number = narrow(value)?;
+    let number = value.unsigned::<u16>()?;
     if number > MAX_CHANNEL_NUMBER {
         return Err(PropError::Value);
     }
@@ -205,9 +201,9 @@ impl RouteSettings {
         match name {
             "route-protocol" => self.protocol = SessionProtocol::from_property(value)?,
             "route-address" => self.address = text(value)?.into(),
-            "route-port" => self.port = narrow(value)?,
+            "route-port" => self.port = value.unsigned()?,
             "route-low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
-            "route-ttl-mc" => self.multicast_ttl = narrow(value)?,
+            "route-ttl-mc" => self.multicast_ttl = value.unsigned()?,
             "route-multicast-iface" => self.multicast_ifaces = comma_list(text(value)?),
             "mabr-service-id" => {
                 let id = text(value)?;
@@ -217,7 +213,7 @@ impl RouteSettings {
                 self.mabr_service_id = Some(id.into());
             }
             "mabr-repair-urls" => self.mabr_repair_urls = comma_list(text(value)?),
-            "atsc-service-id" => self.atsc_service_id = narrow(value)?,
+            "atsc-service-id" => self.atsc_service_id = value.unsigned()?,
             "atsc-service-name" => {
                 let name = text(value)?;
                 if name.chars().count() > MAX_SHORT_SERVICE_NAME_LEN {
@@ -225,10 +221,10 @@ impl RouteSettings {
                 }
                 self.atsc_service_name = name.into();
             }
-            "atsc-bsid" => self.atsc_broadcast_stream_id = narrow(value)?,
+            "atsc-bsid" => self.atsc_broadcast_stream_id = value.unsigned()?,
             "atsc-global-service-id" => self.atsc_global_service_id = text(value)?.into(),
             "atsc-service-category" => {
-                let category = narrow(value)?;
+                let category = value.unsigned()?;
                 if !MEDIA_SERVICE_CATEGORIES.contains(&category) {
                     return Err(PropError::Value);
                 }

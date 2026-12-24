@@ -74,10 +74,6 @@ fn set_ip(addr: &mut SocketAddr, value: &PropValue) -> Result<(), PropError> {
 }
 
 fn set_port(addr: &mut SocketAddr, value: &PropValue) -> Result<(), PropError> {
-    let p = value.as_uint().ok_or(PropError::Type)?;
-    if p > u16::MAX as u64 {
-        return Err(PropError::Value);
-    }
-    addr.set_port(p as u16);
+    addr.set_port(value.unsigned::<u16>()?);
     Ok(())
 }

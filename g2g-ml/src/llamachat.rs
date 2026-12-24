@@ -591,8 +591,7 @@ impl AsyncElement for LlamaChat {
                 Ok(())
             }
             "max-tokens" => {
-                let max_tokens = value.as_uint().ok_or(PropError::Type)?;
-                self.max_tokens = u32::try_from(max_tokens).map_err(|_| PropError::Value)?;
+                self.max_tokens = value.unsigned::<u32>()?;
                 Ok(())
             }
             "context-size" => {
@@ -612,18 +611,15 @@ impl AsyncElement for LlamaChat {
                 Ok(())
             }
             "seed" => {
-                let seed = value.as_uint().ok_or(PropError::Type)?;
-                self.seed = u32::try_from(seed).map_err(|_| PropError::Value)?;
+                self.seed = value.unsigned::<u32>()?;
                 Ok(())
             }
             "threads" => {
-                let threads = value.as_uint().ok_or(PropError::Type)?;
-                self.threads = u32::try_from(threads).map_err(|_| PropError::Value)?;
+                self.threads = value.unsigned::<u32>()?;
                 Ok(())
             }
             "history-turns" => {
-                let turns = value.as_uint().ok_or(PropError::Type)?;
-                self.set_history_turns(u32::try_from(turns).map_err(|_| PropError::Value)?);
+                self.set_history_turns(value.unsigned::<u32>()?);
                 Ok(())
             }
             "reset" => {

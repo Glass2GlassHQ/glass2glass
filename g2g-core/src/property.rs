@@ -171,6 +171,18 @@ impl PropValue {
         }
     }
 
+    /// The value of a [`Uint`](PropValue::Uint) as a narrower integer,
+    /// [`PropError::Value`] when it does not fit.
+    pub fn unsigned<T: TryFrom<u64>>(&self) -> Result<T, PropError> {
+        T::try_from(self.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
+    }
+
+    /// The value of an [`Int`](PropValue::Int) as a narrower integer,
+    /// [`PropError::Value`] when it does not fit.
+    pub fn signed<T: TryFrom<i64>>(&self) -> Result<T, PropError> {
+        T::try_from(self.as_int().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
+    }
+
     /// Borrow the value as `f64`, if it is a [`Double`](PropValue::Double).
     pub fn as_double(&self) -> Option<f64> {
         match self {

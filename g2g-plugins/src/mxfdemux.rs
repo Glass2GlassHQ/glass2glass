@@ -1459,8 +1459,7 @@ impl MultiOutputElement for MxfDemuxN {
                 Ok(())
             }
             "track-number" => {
-                let number = value.as_uint().ok_or(PropError::Type)?;
-                let number = u32::try_from(number).map_err(|_| PropError::Value)?;
+                let number = value.unsigned::<u32>()?;
                 selection.track_number = (number != 0).then_some(number);
                 Ok(())
             }

@@ -390,10 +390,8 @@ fn set_pad_knob(
     value: &PropValue,
 ) -> Result<(), PropError> {
     let pad = pads.get_mut(index).ok_or(PropError::Value)?;
-    let as_pos =
-        || i32::try_from(value.as_int().ok_or(PropError::Type)?).map_err(|_| PropError::Value);
-    let as_dim =
-        || u32::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value);
+    let as_pos = || value.signed::<i32>();
+    let as_dim = || value.unsigned::<u32>();
     match knob {
         "xpos" => pad.xpos = as_pos()?,
         "ypos" => pad.ypos = as_pos()?,
@@ -412,10 +410,7 @@ fn set_pad_knob(
                 _ => return Err(PropError::Value),
             }
         }
-        "alpha" => {
-            pad.alpha = u8::try_from(value.as_uint().ok_or(PropError::Type)?)
-                .map_err(|_| PropError::Value)?
-        }
+        "alpha" => pad.alpha = value.unsigned::<u8>()?,
         // A zero dimension is "native", so the pair carries whichever of the two
         // the line set (see `CompositorPad::dest_rect`).
         "width" | "height" => {
@@ -460,11 +455,6 @@ pub(crate) fn pad_property(pads: &[CompositorPad], name: &str) -> Option<PropVal
         "height" => PropValue::Uint(h as u64),
         _ => return None,
     })
-}
-
-/// A canvas dimension property value.
-pub(crate) fn dim_property(value: &PropValue) -> Result<u32, PropError> {
-    u32::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
 }
 
 /// A `framerate` property (`fps` or `num/den`) as the Q16 fps both elements store.
@@ -969,8 +959,8 @@ impl<P> CompositorCanvas<P> {
             return Some(applied);
         }
         let applied = match name {
-            "width" => dim_property(value).map(|width| self.out_w = width),
-            "height" => dim_property(value).map(|height| self.out_h = height),
+            "width" => value.unsigned::<u32>().map(|width| self.out_w = width),
+            "height" => value.unsigned::<u32>().map(|height| self.out_h = height),
             "framerate" => framerate_property(value).map(|rate| self.framerate_q16 = rate),
             "background-color" => color_property(value).map(|color| self.background = color),
             "timed-output" => value

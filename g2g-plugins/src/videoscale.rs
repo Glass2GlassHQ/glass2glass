@@ -341,11 +341,11 @@ impl AsyncElement for VideoScale {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "width" => {
-                self.target_w = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.target_w = value.unsigned::<u32>()?;
                 Ok(())
             }
             "height" => {
-                self.target_h = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.target_h = value.unsigned::<u32>()?;
                 Ok(())
             }
             "method" => {

@@ -206,12 +206,10 @@ impl AsyncElement for Smooth {
             "active" => self.active = value.as_bool().ok_or(PropError::Type)?,
             "luma-only" => self.luma_only = value.as_bool().ok_or(PropError::Type)?,
             "tolerance" => {
-                let v = value.as_int().ok_or(PropError::Type)?;
-                self.tolerance = i32::try_from(v).map_err(|_| PropError::Value)?;
+                self.tolerance = value.signed::<i32>()?;
             }
             "filter-size" => {
-                let v = value.as_int().ok_or(PropError::Type)?;
-                self.filter_size = i32::try_from(v).map_err(|_| PropError::Value)?;
+                self.filter_size = value.signed::<i32>()?;
             }
             _ => return Err(PropError::Unknown),
         }

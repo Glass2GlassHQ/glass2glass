@@ -349,8 +349,7 @@ impl AsyncElement for SrtpDec {
                 Ok(())
             }
             "replay-window-size" => {
-                let value = value.as_uint().ok_or(PropError::Type)?;
-                let packets = usize::try_from(value).map_err(|_| PropError::Value)?;
+                let packets = value.unsigned::<usize>()?;
                 self.receivers
                     .set_replay_window(packets)
                     .map_err(|_| PropError::Value)

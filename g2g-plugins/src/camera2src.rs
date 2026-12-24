@@ -436,8 +436,7 @@ impl SourceLoop for Camera2Src {
             "width" => self.width = positive_dimension(&value)?,
             "height" => self.height = positive_dimension(&value)?,
             "framerate" => {
-                let fps = u32::try_from(value.as_uint().ok_or(PropError::Type)?)
-                    .map_err(|_| PropError::Value)?;
+                let fps = value.unsigned::<u32>()?;
                 if fps == 0 || framerate_q16_from_fraction(fps, 1).is_none() {
                     return Err(PropError::Value);
                 }

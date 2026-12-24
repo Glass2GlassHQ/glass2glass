@@ -626,8 +626,7 @@ impl AsyncElement for MpeghDec {
         match name {
             // like gst, a new layout takes effect when the next stream opens the decoder
             "target-layout" => {
-                let layout = value.as_int().ok_or(PropError::Type)?;
-                let layout = u8::try_from(layout).map_err(|_| PropError::Value)?;
+                let layout = value.signed::<u8>()?;
                 cicp_channel_count(layout).ok_or(PropError::Value)?;
                 settings.target_layout = layout;
             }

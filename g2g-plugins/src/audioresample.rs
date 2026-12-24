@@ -484,7 +484,7 @@ impl AsyncElement for AudioResample {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "samplerate" => {
-                self.target_rate = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.target_rate = value.unsigned::<u32>()?;
                 Ok(())
             }
             "quality" => {

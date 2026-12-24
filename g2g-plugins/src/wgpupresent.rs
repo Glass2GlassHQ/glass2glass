@@ -585,11 +585,11 @@ impl AsyncElement for WgpuPresentSink {
                 Ok(())
             }
             "window-width" => {
-                self.window_width = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.window_width = value.unsigned::<u32>()?;
                 Ok(())
             }
             "window-height" => {
-                self.window_height = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.window_height = value.unsigned::<u32>()?;
                 Ok(())
             }
             FORCE_ASPECT_RATIO_NAME => {

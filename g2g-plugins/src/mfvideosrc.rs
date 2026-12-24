@@ -302,7 +302,7 @@ impl SourceLoop for MfVideoSrc {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "device-index" => self.device_index = value.as_uint().ok_or(PropError::Type)? as u32,
+            "device-index" => self.device_index = value.unsigned::<u32>()?,
             "device-path" => self.device_path = value.as_str().ok_or(PropError::Type)?.to_string(),
             "format" => {
                 let text = value.as_str().ok_or(PropError::Type)?;

@@ -229,10 +229,10 @@ impl AsyncElement for VideoBox {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             // Canonical GStreamer `videobox` props: signed (>0 crop, <0 border).
-            "top" => self.top = value.as_int().ok_or(PropError::Type)? as i32,
-            "bottom" => self.bottom = value.as_int().ok_or(PropError::Type)? as i32,
-            "left" => self.left = value.as_int().ok_or(PropError::Type)? as i32,
-            "right" => self.right = value.as_int().ok_or(PropError::Type)? as i32,
+            "top" => self.top = value.signed::<i32>()?,
+            "bottom" => self.bottom = value.signed::<i32>()?,
+            "left" => self.left = value.signed::<i32>()?,
+            "right" => self.right = value.signed::<i32>()?,
             "fill" => {
                 let s = value.as_str().ok_or(PropError::Type)?;
                 self.fill = fill_from_str(s).ok_or(PropError::Value)?;

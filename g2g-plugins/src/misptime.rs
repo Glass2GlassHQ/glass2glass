@@ -372,8 +372,7 @@ impl AsyncElement for MispTimeInsert {
                 Ok(())
             }
             "status" => {
-                let v = value.as_uint().ok_or(PropError::Type)?;
-                self.status = u8::try_from(v).map_err(|_| PropError::Value)?;
+                self.status = value.unsigned::<u8>()?;
                 Ok(())
             }
             _ => Err(PropError::Unknown),

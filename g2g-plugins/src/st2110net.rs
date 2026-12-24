@@ -49,10 +49,6 @@ pub(crate) const fn payload_type_property(default: &'static str) -> PropertySpec
         .with_default(default)
 }
 
-fn port_value(value: &PropValue) -> Result<u16, PropError> {
-    u16::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
-}
-
 // places a sink's frames on the PTP timeline, from 0 without an elected clock
 #[derive(Debug, Default)]
 pub(crate) struct SamplingInstants {
@@ -113,7 +109,7 @@ impl RtpDestination {
         let number = || value.as_uint().ok_or(PropError::Type);
         match name {
             "host" => self.host = value.as_str().ok_or(PropError::Type)?.into(),
-            "port" => self.port = port_value(value)?,
+            "port" => self.port = value.unsigned::<u16>()?,
             "payload-type" => self.payload_type = (number()? as u8) & 0x7f,
             "ssrc" => self.ssrc = number()? as u32,
             _ => return Err(PropError::Unknown),
@@ -180,7 +176,7 @@ impl PacedRtpOutput {
 
     pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
         match name {
-            "max-packet" => self.max_packet = value.as_uint().ok_or(PropError::Type)? as usize,
+            "max-packet" => self.max_packet = value.unsigned::<usize>()?,
             "pacing" => {
                 self.pacing = match value.as_str().ok_or(PropError::Type)? {
                     "off" => None,
@@ -254,7 +250,7 @@ impl RtpBinding {
     pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
         match name {
             "address" => self.address = value.as_str().ok_or(PropError::Type)?.into(),
-            "port" => self.port = port_value(value)?,
+            "port" => self.port = value.unsigned::<u16>()?,
             _ => return Err(PropError::Unknown),
         }
         Ok(())

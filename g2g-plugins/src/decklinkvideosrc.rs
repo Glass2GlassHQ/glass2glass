@@ -22,10 +22,9 @@ use g2g_core::{
 
 use crate::afd::{AfdBar, AfdBarMeta};
 use crate::decklink::{
-    any_mode_caps, device_number_from_property, log_target, mode_from_property,
-    mode_property_value, sdk_input_opener, video_connection, CapturedVideoFrame,
-    DeckLinkInputOpener, DisplayMode, InputEvent, TimecodeFormat, VideoConnection, AUTO_MODE,
-    DISPLAY_MODES, MODE_VALUES, PIXEL_FORMATS,
+    any_mode_caps, log_target, mode_from_property, mode_property_value, sdk_input_opener,
+    video_connection, CapturedVideoFrame, DeckLinkInputOpener, DisplayMode, InputEvent,
+    TimecodeFormat, VideoConnection, AUTO_MODE, DISPLAY_MODES, MODE_VALUES, PIXEL_FORMATS,
 };
 use crate::decklinkinput::{
     InputSubscription, SharedInput, VideoSettings, DEFAULT_BUFFER_SIZE, DEFAULT_BUFFER_SIZE_TEXT,
@@ -529,7 +528,7 @@ impl SourceLoop for DeckLinkVideoSrc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "device-number" => {
-                let device_number = device_number_from_property(&value)?;
+                let device_number = value.signed::<u32>()?;
                 self.reject_once_open()?;
                 self.device_number = device_number;
             }
@@ -561,8 +560,7 @@ impl SourceLoop for DeckLinkVideoSrc {
                 self.video_format = video_format;
             }
             "buffer-size" => {
-                let buffer_size = value.as_uint().ok_or(PropError::Type)?;
-                let buffer_size = usize::try_from(buffer_size).map_err(|_| PropError::Value)?;
+                let buffer_size = value.unsigned::<usize>()?;
                 if buffer_size == 0 {
                     return Err(PropError::Value);
                 }

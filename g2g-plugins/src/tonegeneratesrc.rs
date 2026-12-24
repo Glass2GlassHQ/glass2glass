@@ -183,11 +183,11 @@ impl SourceLoop for ToneGenerateSrc {
                 self.volume = v;
             }
             "samplesperbuffer" => {
-                let n = value.as_int().ok_or(PropError::Type)?;
-                if n < 1 {
+                let samples = value.signed::<u32>()?;
+                if samples == 0 {
                     return Err(PropError::Value);
                 }
-                self.samples_per_buffer = n as u32;
+                self.samples_per_buffer = samples;
             }
             "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.target_buffers, &value)?,
             _ => return Err(PropError::Unknown),

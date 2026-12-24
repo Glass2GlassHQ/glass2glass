@@ -445,8 +445,8 @@ impl AsyncElement for TrackCrop {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "width" => self.output_width = value_as_u32(value)?,
-            "height" => self.output_height = value_as_u32(value)?,
+            "width" => self.output_width = value.unsigned::<u32>()?,
+            "height" => self.output_height = value.unsigned::<u32>()?,
             "dead-zone" => self.limits.dead_zone = double_in_range(value, 0.0, 0.5)?,
             "max-pan-speed" => self.limits.max_pan_speed = double_in_range(value, 0.0, f64::MAX)?,
             "smoothing-time" => {
@@ -472,11 +472,6 @@ impl AsyncElement for TrackCrop {
             _ => None,
         }
     }
-}
-
-fn value_as_u32(value: PropValue) -> Result<u32, PropError> {
-    let value = value.as_uint().ok_or(PropError::Type)?;
-    u32::try_from(value).map_err(|_| PropError::Value)
 }
 
 #[cfg(test)]

@@ -488,8 +488,7 @@ impl AsyncElement for VideoTensorPreproc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "width" | "height" => {
-                let size = value.as_uint().ok_or(PropError::Type)?;
-                let size = u32::try_from(size).map_err(|_| PropError::Value)?;
+                let size = value.unsigned::<u32>()?;
                 if size == 0 {
                     return Err(PropError::Value);
                 }
@@ -500,8 +499,7 @@ impl AsyncElement for VideoTensorPreproc {
                 }
             }
             "label" => {
-                let label = value.as_uint().ok_or(PropError::Type)?;
-                self.label = Some(u32::try_from(label).map_err(|_| PropError::Value)?);
+                self.label = Some(value.unsigned::<u32>()?);
             }
             "keep-aspect" => self.keep_aspect = value.as_bool().ok_or(PropError::Type)?,
             "mean" => {

@@ -260,8 +260,7 @@ impl AsyncElement for PgsDec {
             self.dec.set_forced_only(self.forced_only);
             return Ok(());
         }
-        let v = value.as_uint().ok_or(PropError::Type)?;
-        let v = u32::try_from(v).map_err(|_| PropError::Value)?;
+        let v = value.unsigned::<u32>()?;
         match name {
             "width" | "height" if v == 0 || v > MAX_VIDEO_DIM => Err(PropError::Value),
             "width" => {

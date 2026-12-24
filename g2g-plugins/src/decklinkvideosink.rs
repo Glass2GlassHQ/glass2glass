@@ -19,9 +19,9 @@ use g2g_core::{
 };
 
 use crate::decklink::{
-    any_mode_caps, device_number_from_property, log_target, mode_for_caps_with_aspect,
-    mode_from_property, mode_property_value, sdk_opener, video_format_supported, DeckLinkOpener,
-    DisplayMode, AUTO_MODE, DISPLAY_MODES, MODE_VALUES, PIXEL_FORMATS,
+    any_mode_caps, log_target, mode_for_caps_with_aspect, mode_from_property, mode_property_value,
+    sdk_opener, video_format_supported, DeckLinkOpener, DisplayMode, AUTO_MODE, DISPLAY_MODES,
+    MODE_VALUES, PIXEL_FORMATS,
 };
 use crate::decklinkoutput::{claim_output, hold_until_due, sleep_ns, PictureLayout, SharedOutput};
 use crate::st291::AncillaryMeta;
@@ -295,7 +295,7 @@ impl AsyncElement for DeckLinkVideoSink {
                 Ok(())
             }
             "device-number" => {
-                let device_number = device_number_from_property(&value)?;
+                let device_number = value.signed::<u32>()?;
                 if self.layout.is_some() {
                     return Err(PropError::Value);
                 }

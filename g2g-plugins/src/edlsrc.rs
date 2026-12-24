@@ -619,8 +619,7 @@ impl SourceLoop for EdlSrc {
                 self.uri = uri.to_string();
             }
             "stream" => {
-                let index = value.as_uint().ok_or(PropError::Type)?;
-                self.stream_index = usize::try_from(index).map_err(|_| PropError::Value)?;
+                self.stream_index = value.unsigned::<usize>()?;
             }
             "media" => {
                 let media = value.as_str().ok_or(PropError::Type)?;

@@ -802,8 +802,7 @@ impl AsyncElement for SrtSink {
                 Ok(())
             }
             "port" => {
-                let port = value.as_uint().ok_or(PropError::Type)?;
-                self.remote.port = u16::try_from(port).map_err(|_| PropError::Value)?;
+                self.remote.port = value.unsigned::<u16>()?;
                 Ok(())
             }
             "latency" => {

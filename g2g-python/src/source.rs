@@ -297,12 +297,12 @@ impl SourceLoop for PySource {
                 Ok(())
             }
             "width" => {
-                let w = value.as_uint().ok_or(PropError::Type)? as u32;
+                let w = value.unsigned::<u32>()?;
                 self.edit_caps(|_, width, _, _| *width = Dim::Fixed(w));
                 Ok(())
             }
             "height" => {
-                let h = value.as_uint().ok_or(PropError::Type)? as u32;
+                let h = value.unsigned::<u32>()?;
                 self.edit_caps(|_, _, height, _| *height = Dim::Fixed(h));
                 Ok(())
             }

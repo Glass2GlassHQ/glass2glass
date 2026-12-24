@@ -341,7 +341,7 @@ impl AsyncElement for MjpegEnc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "quality" => {
-                self.quality = (value.as_uint().ok_or(PropError::Type)? as u8).min(100);
+                self.quality = value.unsigned::<u8>()?.min(100);
                 Ok(())
             }
             #[cfg(feature = "mozjpeg")]

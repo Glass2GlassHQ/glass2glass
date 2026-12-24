@@ -729,8 +729,7 @@ impl AsyncElement for WhisperTranscribe {
                 Ok(())
             }
             "threads" => {
-                let threads = value.as_uint().ok_or(PropError::Type)?;
-                self.threads = u32::try_from(threads).map_err(|_| PropError::Value)?;
+                self.threads = value.unsigned::<u32>()?;
                 Ok(())
             }
             "word-timestamps" => {
@@ -758,8 +757,7 @@ impl AsyncElement for WhisperTranscribe {
             }
             #[cfg(any(feature = "whisper-cuda", feature = "whisper-vulkan"))]
             "gpu-device" => {
-                let device = value.as_uint().ok_or(PropError::Type)?;
-                self.gpu_device = i32::try_from(device).map_err(|_| PropError::Value)?;
+                self.gpu_device = value.unsigned::<i32>()?;
                 self.reload_model()
             }
             _ => Err(PropError::Unknown),

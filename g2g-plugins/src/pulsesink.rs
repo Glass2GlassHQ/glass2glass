@@ -268,8 +268,7 @@ impl AsyncElement for PulseSink {
                 Ok(())
             }
             "buffer-time" => {
-                let microseconds = value.as_uint().ok_or(PropError::Type)?;
-                self.buffer_us = u32::try_from(microseconds).map_err(|_| PropError::Value)?;
+                self.buffer_us = value.unsigned::<u32>()?;
                 Ok(())
             }
             _ => Err(PropError::Unknown),

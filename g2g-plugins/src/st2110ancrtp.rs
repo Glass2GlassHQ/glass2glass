@@ -211,7 +211,7 @@ impl AsyncElement for St2110AncSink {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "cdp-frame-rate" => {
-                self.frame_rate_code = (value.as_uint().ok_or(PropError::Type)? as u8) & 0x0F;
+                self.frame_rate_code = (value.unsigned::<u8>()?) & 0x0F;
                 Ok(())
             }
             _ => self.destination.set_property(name, &value),

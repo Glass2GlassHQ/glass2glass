@@ -895,8 +895,7 @@ impl MultiInputElement for HlsMultivariantSink {
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
             "http-port" => {
-                let port = value.as_uint().ok_or(PropError::Type)?;
-                let port = u16::try_from(port).map_err(|_| PropError::Value)?;
+                let port = value.unsigned::<u16>()?;
                 self.http_port = (port != 0).then_some(port);
             }
             _ => return Err(PropError::Unknown),

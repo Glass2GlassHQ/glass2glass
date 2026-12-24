@@ -282,7 +282,7 @@ impl AsyncElement for St2110AudioSink {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "ptime-us" => {
-                self.ptime_us = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.ptime_us = value.unsigned::<u32>()?;
                 Ok(())
             }
             _ => self.destination.set_property(name, &value),

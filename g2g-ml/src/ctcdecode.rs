@@ -349,8 +349,7 @@ impl AsyncElement for CtcTextDecoder {
                 self.dictionary_file = String::from(path);
             }
             "blank-index" => {
-                let index = value.as_uint().ok_or(PropError::Type)?;
-                self.blank_index = usize::try_from(index).map_err(|_| PropError::Value)?;
+                self.blank_index = value.unsigned::<usize>()?;
             }
             "implicit-space" => self.implicit_space = value.as_bool().ok_or(PropError::Type)?,
             "tensor-name" => {
@@ -369,8 +368,7 @@ impl AsyncElement for CtcTextDecoder {
                 self.beam_width = usize::try_from(width).map_err(|_| PropError::Value)?;
             }
             "top-k" => {
-                let count = value.as_uint().ok_or(PropError::Type)?;
-                self.top_k = usize::try_from(count).map_err(|_| PropError::Value)?;
+                self.top_k = value.unsigned::<usize>()?;
             }
             _ => return Err(PropError::Unknown),
         }

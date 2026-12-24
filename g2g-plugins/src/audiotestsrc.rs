@@ -271,9 +271,9 @@ impl SourceLoop for AudioTestSrc {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "samplerate" => self.sample_rate = value.as_uint().ok_or(PropError::Type)? as u32,
-            "channels" => self.channels = value.as_uint().ok_or(PropError::Type)? as u8,
-            "freq" => self.tone_hz = value.as_uint().ok_or(PropError::Type)? as u32,
+            "samplerate" => self.sample_rate = value.unsigned::<u32>()?,
+            "channels" => self.channels = value.unsigned::<u8>()?,
+            "freq" => self.tone_hz = value.unsigned::<u32>()?,
             "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.target_buffers, &value)?,
             "is-live" => self.is_live = value.as_bool().ok_or(PropError::Type)?,
             "samplesperbuffer" => {

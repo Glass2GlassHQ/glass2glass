@@ -397,21 +397,20 @@ impl IngestServer {
             }
             _ => {}
         }
-        let number = || value.as_uint().ok_or(PropError::Type);
         match name {
             "payload-type" => {
-                let pt = number()?;
-                if pt > 127 {
+                let payload_type = value.unsigned::<u8>()?;
+                if payload_type > 127 {
                     return Err(PropError::Value);
                 }
-                self.payload_type = pt as u8;
+                self.payload_type = payload_type;
             }
-            "ssrc" => self.ssrc = number()? as u32,
-            "width" => self.width = number()? as u32,
-            "height" => self.height = number()? as u32,
-            "framerate" => self.fps = number()? as u32,
+            "ssrc" => self.ssrc = value.unsigned()?,
+            "width" => self.width = value.unsigned()?,
+            "height" => self.height = value.unsigned()?,
+            "framerate" => self.fps = value.unsigned()?,
             "timeout" => {
-                let secs = number()?;
+                let secs = value.as_uint().ok_or(PropError::Type)?;
                 if secs > 604_800 {
                     return Err(PropError::Value);
                 }

@@ -348,8 +348,7 @@ impl SourceLoop for D3D11ScreenCaptureSrc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "monitor-index" => {
-                let index = value.as_int().ok_or(PropError::Type)?;
-                self.monitor_index = i32::try_from(index).map_err(|_| PropError::Value)?;
+                self.monitor_index = value.signed::<i32>()?;
                 self.bounds = None;
             }
             "fps" => {

@@ -391,11 +391,11 @@ impl OverlayCore {
     ) -> Result<(), PropError> {
         match name {
             "scale" => {
-                let s = value.as_uint().ok_or(PropError::Type)?;
-                if s == 0 {
+                let scale = value.unsigned::<u32>()?;
+                if scale == 0 {
                     return Err(PropError::Value);
                 }
-                self.style.scale = s as u32;
+                self.style.scale = scale;
             }
             "halignment" => {
                 self.style.halign = match value.as_str().ok_or(PropError::Type)? {
@@ -413,8 +413,8 @@ impl OverlayCore {
                     _ => return Err(PropError::Value),
                 };
             }
-            "xpad" => self.style.xpad = value.as_uint().ok_or(PropError::Type)? as u32,
-            "ypad" => self.style.ypad = value.as_uint().ok_or(PropError::Type)? as u32,
+            "xpad" => self.style.xpad = value.unsigned::<u32>()?,
+            "ypad" => self.style.ypad = value.unsigned::<u32>()?,
             // 0xAARRGGBB packed color, the gst textoverlay convention. Stored
             // as [R, G, B, A].
             "color" => self.style.color = color_property(&value)?,

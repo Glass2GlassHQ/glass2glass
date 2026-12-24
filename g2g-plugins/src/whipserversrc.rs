@@ -437,7 +437,7 @@ impl MultiOutputSource for WhipServerSrc {
             return set_video_codec_property(&mut self.video_codec, &value);
         }
         if name == "max-publishers" {
-            let n = value.as_uint().ok_or(PropError::Type)? as usize;
+            let n = value.unsigned::<usize>()?;
             if !(1..=MAX_PUBLISHERS).contains(&n) {
                 return Err(PropError::Value);
             }

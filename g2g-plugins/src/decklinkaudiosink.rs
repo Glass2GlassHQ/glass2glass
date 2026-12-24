@@ -18,9 +18,7 @@ use g2g_core::{
     PropKind, PropValue, PropertySpec,
 };
 
-use crate::decklink::{
-    audio_caps, device_number_from_property, log_target, SoundLayout, AUDIO_SAMPLE_RATE,
-};
+use crate::decklink::{audio_caps, log_target, SoundLayout, AUDIO_SAMPLE_RATE};
 use crate::decklinkoutput::{find_output, hold_until_due, sleep_ns, SharedOutput};
 
 const ELEMENT_NAME: &str = "decklinkaudiosink";
@@ -179,7 +177,7 @@ impl AsyncElement for DeckLinkAudioSink {
                 Ok(())
             }
             "device-number" => {
-                let device_number = device_number_from_property(&value)?;
+                let device_number = value.signed::<u32>()?;
                 if self.layout.is_some() {
                     return Err(PropError::Value);
                 }

@@ -447,7 +447,7 @@ impl AsyncElement for Deinterleave {
 
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
-            "channel" => self.channel = value.as_uint().ok_or(PropError::Type)? as u8,
+            "channel" => self.channel = value.unsigned::<u8>()?,
             _ => return Err(PropError::Unknown),
         }
         Ok(())

@@ -917,13 +917,13 @@ impl MultiOutputSource for RtspSrcN {
             // width / height fill the expected-dims pair one leg at a time; the
             // pair only takes effect once both are nonzero (see video_caps).
             "width" => {
-                let w = value.as_uint().ok_or(PropError::Type)? as u32;
+                let w = value.unsigned::<u32>()?;
                 let h = self.expected_dims.map(|(_, h)| h).unwrap_or(0);
                 self.expected_dims = Some((w, h));
                 Ok(())
             }
             "height" => {
-                let h = value.as_uint().ok_or(PropError::Type)? as u32;
+                let h = value.unsigned::<u32>()?;
                 let w = self.expected_dims.map(|(w, _)| w).unwrap_or(0);
                 self.expected_dims = Some((w, h));
                 Ok(())

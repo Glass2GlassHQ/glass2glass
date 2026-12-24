@@ -206,8 +206,7 @@ impl AsyncElement for MpegTsLiveSrc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "window-size" => {
-                let size = value.as_uint().ok_or(PropError::Type)?;
-                let size = usize::try_from(size).map_err(|_| PropError::Value)?;
+                let size = value.unsigned::<usize>()?;
                 if !(MIN_WINDOW_SIZE..=MAX_WINDOW_SIZE).contains(&size) {
                     return Err(PropError::Value);
                 }

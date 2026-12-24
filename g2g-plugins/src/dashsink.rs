@@ -2580,8 +2580,7 @@ impl MultiInputElement for DashSink {
             }
             "low-latency" => self.low_latency = value.as_bool().ok_or(PropError::Type)?,
             "target-latency" => {
-                let target_ms = value.as_uint().ok_or(PropError::Type)?;
-                self.target_latency_ms = u32::try_from(target_ms).map_err(|_| PropError::Value)?;
+                self.target_latency_ms = value.unsigned::<u32>()?;
             }
             "dynamic" => self.dynamic = value.as_bool().ok_or(PropError::Type)?,
             "minimum-update-period" => {
@@ -2619,8 +2618,7 @@ impl MultiInputElement for DashSink {
             "http-address" => self.http_address = value.as_str().ok_or(PropError::Type)?.into(),
             #[cfg(feature = "http-server")]
             "http-port" => {
-                let port = value.as_uint().ok_or(PropError::Type)?;
-                let port = u16::try_from(port).map_err(|_| PropError::Value)?;
+                let port = value.unsigned::<u16>()?;
                 self.http_port = (port != 0).then_some(port);
             }
             #[cfg(feature = "route")]

@@ -162,8 +162,7 @@ impl AsyncElement for WavEnc {
     fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
         match name {
             "blockalign" => {
-                let bytes = value.as_uint().ok_or(PropError::Type)?;
-                let bytes = usize::try_from(bytes).map_err(|_| PropError::Value)?;
+                let bytes = value.unsigned::<usize>()?;
                 // A block smaller than its own header holds no samples, and the
                 // field is 16-bit in the chunk.
                 if bytes <= BLOCK_HEADER || u16::try_from(bytes).is_err() {

@@ -362,7 +362,7 @@ impl MultiInputElement for NetSim {
             "delay-probability" => self.delay_probability = probability(&value)?,
             "drop-probability" => self.drop_probability = probability(&value)?,
             "duplicate-probability" => self.duplicate_probability = probability(&value)?,
-            "drop-packets" => self.drop_packets = unsigned(&value)?,
+            "drop-packets" => self.drop_packets = value.unsigned::<u32>()?,
             "max-kbps" => self.max_kbps = integer(&value, UNLIMITED)?,
             "max-bucket-size" => {
                 self.max_bucket_kilobits = integer(&value, UNLIMITED)?;
@@ -372,7 +372,7 @@ impl MultiInputElement for NetSim {
                 self.allow_reordering = value.as_bool().ok_or(PropError::Type)?;
             }
             "seed" => {
-                self.seed = unsigned(&value)?;
+                self.seed = value.unsigned::<u32>()?;
                 self.random_state = seeded_state(self.seed);
             }
             _ => return Err(PropError::Unknown),
@@ -413,10 +413,6 @@ fn integer(value: &PropValue, lowest: i64) -> Result<i64, PropError> {
         .contains(&number)
         .then_some(number)
         .ok_or(PropError::Value)
-}
-
-fn unsigned(value: &PropValue) -> Result<u32, PropError> {
-    u32::try_from(value.as_uint().ok_or(PropError::Type)?).map_err(|_| PropError::Value)
 }
 
 fn probability(value: &PropValue) -> Result<f64, PropError> {

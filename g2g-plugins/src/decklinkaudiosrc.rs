@@ -16,8 +16,8 @@ use g2g_core::{
 };
 
 use crate::decklink::{
-    audio_caps, device_number_from_property, log_target, pcm_caps, AudioConnection, InputEvent,
-    SoundLayout, AUDIO_CHANNEL_COUNTS, AUDIO_SAMPLE_RATE, AUTO_MODE,
+    audio_caps, log_target, pcm_caps, AudioConnection, InputEvent, SoundLayout,
+    AUDIO_CHANNEL_COUNTS, AUDIO_SAMPLE_RATE, AUTO_MODE,
 };
 use crate::decklinkinput::{
     find_input, InputSubscription, DEFAULT_BUFFER_SIZE, DEFAULT_BUFFER_SIZE_TEXT,
@@ -232,7 +232,7 @@ impl SourceLoop for DeckLinkAudioSrc {
             return Err(PropError::ReadOnly);
         }
         match name {
-            "device-number" => self.device_number = device_number_from_property(&value)?,
+            "device-number" => self.device_number = value.signed::<u32>()?,
             "connection" => {
                 self.connection = match value.as_str().ok_or(PropError::Type)? {
                     AUTO_MODE => None,

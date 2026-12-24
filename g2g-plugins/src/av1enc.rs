@@ -724,7 +724,7 @@ impl AsyncElement for Av1Enc {
                 Ok(())
             }
             "speed" => {
-                self.speed = (value.as_uint().ok_or(PropError::Type)? as u8).min(10);
+                self.speed = value.unsigned::<u8>()?.min(10);
                 Ok(())
             }
             "max-key-frame-interval" => {
