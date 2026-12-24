@@ -8,6 +8,7 @@ use core::pin::Pin;
 use ::ort::session::Session;
 use ::ort::value::Tensor;
 
+use crate::attachedtensor::named_or_only;
 use crate::inference::{
     named_outputs, InferenceBackend, ModelOutput, MODEL_PROP, TENSOR_NAME_PROP,
 };
@@ -312,14 +313,6 @@ impl OrtTensorInference {
         self.tensor_name = String::from(name);
         self
     }
-
-    fn input<'f>(&self, tensors: &'f TensorMeta) -> Option<&'f NamedTensor> {
-        if self.input_tensor.is_empty() {
-            tensors.only()
-        } else {
-            tensors.get(&self.input_tensor)
-        }
-    }
 }
 
 impl AsyncElement for OrtTensorInference {
@@ -398,7 +391,7 @@ impl AsyncElement for OrtTensorInference {
                     let input = frame
                         .meta
                         .get::<TensorMeta>()
-                        .and_then(|tensors| self.input(tensors))
+                        .and_then(|tensors| named_or_only(tensors, &self.input_tensor))
                         .cloned();
                     let Some(input) = input else {
                         out.push(PipelinePacket::DataFrame(frame)).await?;

@@ -28,6 +28,7 @@ use core::future::Future;
 use core::pin::Pin;
 use std::sync::Arc;
 
+use crate::attachedtensor::named_or_only;
 use crate::tensor_bytes::TensorWords;
 
 use g2g_core::log::path_io_err;
@@ -926,12 +927,8 @@ impl AsyncElement for DetectionPostprocess {
                         // Unnamed takes the only tensor: with several on the
                         // frame the pipeline has to say which, rather than get
                         // whichever model happened to run first.
-                        let tensor = if self.tensor_name.is_empty() {
-                            tensors.only()
-                        } else {
-                            tensors.get(&self.tensor_name)
-                        }
-                        .ok_or(G2gError::CapsMismatch)?;
+                        let tensor = named_or_only(tensors, &self.tensor_name)
+                            .ok_or(G2gError::CapsMismatch)?;
                         let (channels, anchors) = Self::parse_dims(self.head, tensor.shape.dims())
                             .ok_or(G2gError::CapsMismatch)?;
                         let values = Self::tensor_words(
