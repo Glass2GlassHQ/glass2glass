@@ -638,7 +638,7 @@ both read the SPS VUI colour description from. `mfencode` rewrites the VUI of ea
 SPS the encoder MFT emits (`vui::sps_with_vui_head`), since the MFTs drop or
 miswrite colour attributes set on their media types. `openh264enc` and
 `mediacodecenc` rewrite theirs the same way. `vpxenc` sets VP9's colour space and
-range, and VP8 has neither, so its colorimetry is on the caps only. `vtencode` rewrites the SPS of
+range, and VP8 has neither, so its colorimetry is on the caps and in the container only. `vtencode` rewrites the SPS of
 each keyframe the same way, and a caps change that alters the description makes the
 next picture a keyframe. VideoToolbox converts the BGRA input of `vtenc_h265a` with the
 BT.709 matrix to limited range, and the stream is tagged with those. With `cv-output`
@@ -1192,6 +1192,9 @@ satisfy the empty `ElementBound`.
   string built from the in-band SPS (`avc1.` or `hev1.`, ISO/IEC 14496-15 Annex
   E.3), and chunks stay Annex-B, which is what a config without a `description`
   means. The build needs `--cfg=web_sys_unstable_apis`.
+- `WebCodecsEncode` (`web-codecs` feature): wraps the browser `VideoEncoder`, with RGBA in
+  and H.264 Annex-B out. The browser picks the matrix, and its caps colorimetry is the
+  `colorSpace` in the metadata of the first chunk, which arrives before the caps go out.
 - `CanvasSink`: presents decoded RGBA to an HTML canvas via a 2D context created
   with `willReadFrequently`, which keeps the canvas in CPU memory: Chrome's
   GPU-accelerated 2D canvas draws nothing on some Linux Vulkan setups. It

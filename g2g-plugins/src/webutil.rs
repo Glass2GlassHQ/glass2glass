@@ -12,10 +12,17 @@
 
 use alloc::collections::VecDeque;
 use alloc::rc::Rc;
+#[cfg(any(test, feature = "web-codecs"))]
+use alloc::string::String;
 use core::cell::RefCell;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
+
+#[cfg(any(test, feature = "web-codecs"))]
+use g2g_core::{
+    ColorPrimaries, ColorRange, Colorimetry, MatrixCoefficients, TransferCharacteristics,
+};
 
 #[cfg(any(test, feature = "web-codecs"))]
 use crate::ptsmap::PendingByPts;
@@ -52,6 +59,51 @@ impl ChunkTimestamps {
         self.pts_by_microsecond
             .take(microseconds)
             .unwrap_or(microseconds.saturating_mul(1000))
+    }
+}
+
+// the members of a WebCodecs VideoColorSpaceInit, None for a null one
+#[cfg(any(test, feature = "web-codecs"))]
+#[derive(Debug, Default)]
+pub(crate) struct ColorSpaceMembers {
+    pub(crate) primaries: Option<String>,
+    pub(crate) transfer: Option<String>,
+    pub(crate) matrix: Option<String>,
+    pub(crate) full_range: Option<bool>,
+}
+
+#[cfg(any(test, feature = "web-codecs"))]
+impl ColorSpaceMembers {
+    pub(crate) fn colorimetry(&self) -> Colorimetry {
+        Colorimetry {
+            range: match self.full_range {
+                Some(true) => ColorRange::Full,
+                Some(false) => ColorRange::Limited,
+                None => ColorRange::Unknown,
+            },
+            matrix: match self.matrix.as_deref() {
+                Some("rgb") => MatrixCoefficients::Identity,
+                Some("bt709") => MatrixCoefficients::Bt709,
+                Some("bt470bg" | "smpte170m") => MatrixCoefficients::Bt601,
+                Some("bt2020-ncl") => MatrixCoefficients::Bt2020Ncl,
+                _ => MatrixCoefficients::Unknown,
+            },
+            transfer: match self.transfer.as_deref() {
+                Some("bt709") => TransferCharacteristics::Bt709,
+                Some("smpte170m") => TransferCharacteristics::Bt601,
+                Some("iec61966-2-1") => TransferCharacteristics::Srgb,
+                Some("pq") => TransferCharacteristics::Pq,
+                Some("hlg") => TransferCharacteristics::Hlg,
+                _ => TransferCharacteristics::Unknown,
+            },
+            primaries: match self.primaries.as_deref() {
+                Some("bt709") => ColorPrimaries::Bt709,
+                Some("bt470bg") => ColorPrimaries::Bt470bg,
+                Some("smpte170m") => ColorPrimaries::Smpte170m,
+                Some("bt2020") => ColorPrimaries::Bt2020,
+                _ => ColorPrimaries::Unknown,
+            },
+        }
     }
 }
 
@@ -331,6 +383,46 @@ mod tests {
     fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
         let mut cx = Context::from_waker(Waker::noop());
         Pin::new(fut).poll(&mut cx)
+    }
+
+    #[test]
+    fn a_webcodecs_color_space_gives_the_colorimetry() {
+        let members = |primaries: &str, transfer: &str, matrix: &str, full_range| {
+            ColorSpaceMembers {
+                primaries: Some(primaries.into()),
+                transfer: Some(transfer.into()),
+                matrix: Some(matrix.into()),
+                full_range: Some(full_range),
+            }
+            .colorimetry()
+        };
+        assert_eq!(
+            members("bt709", "bt709", "bt709", false),
+            Colorimetry::BT709
+        );
+        assert_eq!(
+            members("smpte170m", "smpte170m", "smpte170m", false),
+            Colorimetry::BT601
+        );
+        assert_eq!(
+            members("bt709", "iec61966-2-1", "bt470bg", true),
+            Colorimetry::JPEG
+        );
+        assert_eq!(
+            members("bt2020", "pq", "bt2020-ncl", false),
+            Colorimetry::BT2100_PQ
+        );
+        assert_eq!(
+            members("smpte432", "linear", "", false),
+            Colorimetry {
+                range: ColorRange::Limited,
+                ..Colorimetry::UNKNOWN
+            }
+        );
+        assert_eq!(
+            ColorSpaceMembers::default().colorimetry(),
+            Colorimetry::UNKNOWN
+        );
     }
 
     #[test]
