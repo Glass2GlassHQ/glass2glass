@@ -170,6 +170,7 @@ mod fifobuffer;
 mod inputstamp;
 // The pts-keyed map behind `inputstamp` and the encoders' arrival stamps.
 #[cfg(any(
+    test,
     feature = "metadata",
     feature = "av1-encode",
     feature = "vpx",
@@ -1984,8 +1985,8 @@ pub mod mfencode;
     test,
     feature = "opus",
     all(target_os = "windows", feature = "mf-aac"),
-    all(
     all(target_os = "macos", feature = "audiotoolbox-aac"),
+    all(
         any(target_os = "linux", target_os = "macos", windows),
         any(feature = "ffmpeg", feature = "mp3-encode")
     )
@@ -2014,6 +2015,7 @@ pub mod mfaacencode;
     all(target_os = "linux", feature = "openh264"),
     all(target_os = "linux", feature = "v4l2"),
     all(target_os = "macos", feature = "audiotoolbox-aac"),
+    all(target_arch = "wasm32", feature = "web-codecs"),
     feature = "gstreamer"
 ))]
 mod encoder_base;

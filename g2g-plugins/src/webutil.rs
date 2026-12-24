@@ -17,6 +17,9 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
+#[cfg(any(test, feature = "web-codecs"))]
+use crate::ptsmap::PendingByPts;
+
 /// Convert a `performance.now()` millisecond delta to integer nanoseconds.
 /// Non-finite or non-positive readings clamp to 0 so a clock can never emit a
 /// garbage timestamp; the `as u64` cast saturates on overflow.
@@ -25,6 +28,30 @@ pub(crate) fn ms_to_ns(ms: f64) -> u64 {
         (ms * 1.0e6) as u64
     } else {
         0
+    }
+}
+
+// WebCodecs timestamps are microseconds, which most pts are not a whole number of
+#[cfg(any(test, feature = "web-codecs"))]
+#[derive(Debug, Default)]
+pub(crate) struct ChunkTimestamps {
+    pts_by_microsecond: PendingByPts<u64>,
+}
+
+#[cfg(any(test, feature = "web-codecs"))]
+impl ChunkTimestamps {
+    // f64 is exact up to 2^53 microseconds, 285 years. web-sys also takes an i32, which ends after 35 minutes
+    pub(crate) fn microseconds_for(&mut self, pts_ns: u64) -> f64 {
+        let microseconds = pts_ns.div_ceil(1000);
+        self.pts_by_microsecond.insert(microseconds, pts_ns);
+        microseconds as f64
+    }
+
+    pub(crate) fn pts_ns_of(&mut self, timestamp_us: f64) -> u64 {
+        let microseconds = timestamp_us as u64;
+        self.pts_by_microsecond
+            .take(microseconds)
+            .unwrap_or(microseconds.saturating_mul(1000))
     }
 }
 
@@ -299,6 +326,7 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     fn poll_once<F: Future + Unpin>(fut: &mut F) -> Poll<F::Output> {
         let mut cx = Context::from_waker(Waker::noop());
@@ -313,6 +341,24 @@ mod tests {
         assert_eq!(ms_to_ns(-5.0), 0);
         assert_eq!(ms_to_ns(f64::INFINITY), 0);
         assert_eq!(ms_to_ns(f64::NAN), 0);
+    }
+
+    #[test]
+    fn an_encoded_chunk_gets_the_pts_of_its_frame_back() {
+        const FRAME_NS: u64 = 33_333_333;
+        const HOUR_NS: u64 = 3_600_000_000_000;
+        let mut timestamps = ChunkTimestamps::default();
+        let pts_ns: Vec<u64> = (0..5).map(|index| HOUR_NS + index * FRAME_NS).collect();
+        let sent: Vec<f64> = pts_ns
+            .iter()
+            .map(|pts_ns| timestamps.microseconds_for(*pts_ns))
+            .collect();
+        assert_eq!(sent[0], 3.6e9, "microseconds, past what an i32 can count");
+        let returned: Vec<u64> = sent
+            .into_iter()
+            .map(|timestamp_us| timestamps.pts_ns_of(timestamp_us))
+            .collect();
+        assert_eq!(returned, pts_ns);
     }
 
     #[test]
