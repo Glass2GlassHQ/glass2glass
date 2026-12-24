@@ -996,6 +996,56 @@ async fn keep_listening_refuses_a_caller_with_the_wrong_key_and_takes_the_next()
     }
 }
 
+#[tokio::test]
+async fn a_listening_srtsink_waits_for_the_next_caller_after_it_rejects_one() {
+    const WRONG_PASSPHRASE: &str = "another_srt_passphrase";
+    for (listener_passphrase, rejected_passphrase) in [
+        (PASSPHRASE, ""),
+        (PASSPHRASE, WRONG_PASSPHRASE),
+        ("", PASSPHRASE),
+    ] {
+        let port = free_port();
+        let mut sink = sink_with_uri(format!("srt://127.0.0.1:{port}?mode=listener"));
+        sink.set_property("passphrase", passphrase_property(listener_passphrase))
+            .unwrap();
+        sink.set_property("auto-reconnect", PropValue::Bool(false))
+            .unwrap();
+        let calling = |passphrase| {
+            let mut src = source_with_uri(format!("srt://127.0.0.1:{port}"));
+            src.set_property("passphrase", passphrase_property(passphrase))
+                .unwrap();
+            src.set_property("auto-reconnect", PropValue::Bool(false))
+                .unwrap();
+            src
+        };
+        let mut log = ReceivedLog {
+            events: Vec::new(),
+            flushed: Arc::default(),
+        };
+        let receiving = async {
+            let rejected = calling(rejected_passphrase).run(&mut NullOut).await;
+            assert_eq!(rejected, Err(G2gError::Network(NetworkFailure::Connect)));
+            calling(listener_passphrase).run(&mut log).await
+        };
+        let sending = async {
+            for tag in 0..=u8::MAX {
+                send_tagged(&mut sink, tag).await.expect("send");
+                tokio::time::sleep(PAYLOAD_SPACING).await;
+            }
+        };
+        let received = tokio::time::timeout(RUN_TIMEOUT, async {
+            tokio::select! {
+                received = receiving => received,
+                () = sending => panic!("the second caller never got its payloads"),
+            }
+        })
+        .await
+        .expect("streams within the timeout");
+        assert_eq!(received, Ok(PAYLOADS.into()));
+        assert_eq!(log.events, payloads_then_eos());
+    }
+}
+
 // calls as a libsrt peer with `socket_id` does, on a socket that outlives the caller
 async fn call_from(
     socket: &tokio::net::UdpSocket,

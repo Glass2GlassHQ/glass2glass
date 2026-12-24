@@ -325,37 +325,54 @@ async fn key_rotation_rolls_the_cipher_mid_stream() {
 #[tokio::test]
 async fn wrong_passphrase_fails_to_decrypt() {
     const N: u8 = 6;
+    const OTHER_PASS: &str = "a different secret";
 
-    let listener_std = StdUdpSocket::bind("127.0.0.1:0").expect("bind listener");
-    let listener_addr = listener_std.local_addr().unwrap();
+    for (listener_pass, rejected_pass) in [
+        (Some(PASS), Some(OTHER_PASS)),
+        (Some(PASS), None),
+        (None, Some(PASS)),
+    ] {
+        let calling = |listener_addr, pass: Option<&str>| match pass {
+            Some(pass) => SrtSink::new(listener_addr).with_passphrase(pass),
+            None => SrtSink::new(listener_addr),
+        };
+        let listener_std = StdUdpSocket::bind("127.0.0.1:0").expect("bind listener");
+        let listener_addr = listener_std.local_addr().unwrap();
+        // without keep-listening, so the rejected caller must not count as its one connection
+        let mut src = SrtSrc::from_socket(listener_std)
+            .unwrap()
+            .with_frame_limit(N as u64);
+        if let Some(pass) = listener_pass {
+            src = src.with_passphrase(pass);
+        }
+        let mut sink_collect = TagSink::default();
+        let clock = ZeroClock;
 
-    // Listener's passphrase differs from the caller's: the KM unwrap (AES key
-    // wrap integrity check) fails, so the receive pipeline errors out.
-    let mut src = SrtSrc::from_socket(listener_std)
-        .unwrap()
-        .with_frame_limit(N as u64)
-        .with_passphrase("a different secret");
-    let mut sink_collect = TagSink::default();
-    let clock = ZeroClock;
+        let callers = async {
+            // every payload of the rejected caller has the tag 0
+            drive_caller(calling(listener_addr, rejected_pass), 1).await;
+            drive_caller(calling(listener_addr, listener_pass), N).await
+        };
+        let recv = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            run_simple_pipeline(
+                &mut src,
+                &mut sink_collect,
+                &clock,
+                LatencyProfile::Live.link_capacity(),
+            ),
+        );
+        let (recv_res, _) = tokio::join!(recv, callers);
 
-    let caller = drive_caller(SrtSink::new(listener_addr).with_passphrase(PASS), N);
-
-    let recv = tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        run_simple_pipeline(
-            &mut src,
-            &mut sink_collect,
-            &clock,
-            LatencyProfile::Live.link_capacity(),
-        ),
-    );
-    let (recv_res, _) = tokio::join!(recv, caller);
-
-    let inner = recv_res.expect("listener finishes within 15s");
-    assert!(
-        inner.is_err(),
-        "a wrong passphrase must fail the stream, not deliver garbage"
-    );
+        recv_res
+            .expect("the next caller is received within 15s")
+            .expect("a rejected caller does not end the run");
+        assert_eq!(
+            sink_collect.tags,
+            (0..N).collect::<Vec<u8>>(),
+            "only the next caller's payloads are delivered"
+        );
+    }
 }
 
 /// Relay caller<->listener, dropping the first KMREQ (rekey Keying Material)

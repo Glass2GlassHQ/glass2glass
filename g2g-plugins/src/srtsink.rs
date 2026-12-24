@@ -538,7 +538,7 @@ impl SrtSink {
             socket.connect(remote).await.map_err(io_err)?;
         }
         let peer = match remote {
-            None => accept_call(&socket, &mut hs, self.auto_reconnect).await?,
+            None => accept_call(&socket, &mut hs).await?,
             Some(remote) => {
                 if let Err(error) = complete_handshake(&socket, remote, &mut hs).await {
                     if let Some(rejection) = hs.rejection() {
@@ -703,7 +703,6 @@ pub(crate) fn unpredictable_socket_id() -> u32 {
 pub(crate) async fn accept_call(
     socket: &tokio::net::UdpSocket,
     handshake: &mut SrtHandshake,
-    waits_after_refused_key: bool,
 ) -> Result<SocketAddr, G2gError> {
     let mut buf = [0u8; 2048];
     loop {
@@ -714,9 +713,6 @@ pub(crate) async fn accept_call(
         }
         if step.established {
             return Ok(from);
-        }
-        if handshake.refused_key() && !waits_after_refused_key {
-            return Err(G2gError::Network(NetworkFailure::Connect));
         }
     }
 }
