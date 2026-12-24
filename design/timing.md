@@ -34,8 +34,11 @@ camera frame). The audio sources behind `run_capture` (`audiocapture.rs`) also
 compare each chunk's delivery time with its count of samples. `SkewAverage`, the
 average the sinks' skew slaving uses, moves the anchor once the two are 20 ms
 apart, so a sound card's drift and samples lost in an overrun do not stay in the
-timestamps. `AlsaSrc`, `PulseSrc`, `PipeWireSrc`, `PipeWireVideoSrc` and
-`V4l2Src` take that path. When no element offers a clock, the runner still hands
+timestamps. `AlsaSrc`, `PulseSrc`, `PipeWireSrc`, `WasapiSrc`, `CoreAudioSrc`,
+`AAudioSrc` and `AvfAudioSrc` take that path. `V4l2Src`, `LibCameraSrc`,
+`AvfVideoSrc` and `ScreenCaptureSrc` stamp through `VideoCaptureTimeline`
+(`videocapturetimeline.rs`), and `PipeWireVideoSrc` and `MfVideoSrc` use a
+`CaptureAnchor` directly. When no element offers a clock, the runner still hands
 every source one `ClockSync` on `MonotonicClock` based at startup (`std` builds),
 as gst gives live sources its system clock, so the sources of one graph share a
 running time while the sinks, handed nothing, present as fast as backpressure

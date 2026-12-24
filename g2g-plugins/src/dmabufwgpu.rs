@@ -15,14 +15,13 @@
 //! (`AppSrcFeed::push_dmabuf`): together they are the `GstDmaBufMemory` -> g2g
 //! GPU zero-copy path of design/README.md.
 //!
-//! Hardware note (measured, see also `libcamera_dmabuf`): a discrete GPU imports
-//! only *GPU-visible* dma-bufs (allocated by a GPU / CSI-ISP, or GPU-exported),
-//! not a CPU/vmalloc-backed one (a USB webcam, a udmabuf). An integrated GPU
-//! binds those too, its memory being the same system RAM, so which GPU the import
-//! opens is a real choice: [`ImportAdapter`] (the `import-adapter` property).
-//! Whichever is picked, the import reports a clear error (`UnsupportedDomain`)
-//! when the driver cannot bind the fd, so the caller can fall back to a CPU
-//! download path.
+//! Hardware note (measured): a discrete GPU imports only *GPU-visible* dma-bufs
+//! (allocated by a GPU / CSI-ISP, or GPU-exported), not a CPU/vmalloc-backed one
+//! (a USB webcam, a udmabuf). An integrated GPU binds those too, its memory being
+//! the same system RAM, so which GPU the import opens is a real choice:
+//! [`ImportAdapter`] (the `import-adapter` property). Whichever is picked, the
+//! import reports a clear error (`UnsupportedDomain`) when the driver cannot bind
+//! the fd, so the caller can fall back to a CPU download path.
 
 use core::any::Any;
 use core::future::Future;
@@ -506,48 +505,16 @@ pub async fn create_import_device() -> Result<(wgpu::Device, wgpu::Queue), G2gEr
 pub async fn create_import_device_on(
     choice: ImportAdapter,
 ) -> Result<(wgpu::Device, wgpu::Queue), G2gError> {
-    let instance = crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
-        backends: wgpu::Backends::VULKAN,
-        flags: wgpu::InstanceFlags::default(),
-        memory_budget_thresholds: Default::default(),
-        backend_options: Default::default(),
-        display: None,
-    });
+    let instance = crate::gpu::new_vulkan_instance();
     let adapter = import_adapter(&instance, choice).await?;
-    // SAFETY: read the hal adapter only to open a device carrying the dma-buf
-    // import extensions; the guard outlives the open call.
-    let open = unsafe {
-        let hal_adapter = adapter
-            .as_hal::<wgpu_hal::api::Vulkan>()
-            .ok_or_else(gpu_err)?;
-        hal_adapter.open_with_callback(
-            wgpu::Features::empty(),
-            &wgpu::Limits::default(),
-            &wgpu::MemoryHints::default(),
-            Some(Box::new(
-                |args: wgpu_hal::vulkan::CreateDeviceCallbackArgs| {
-                    args.extensions.push(ash::khr::external_memory_fd::NAME);
-                    args.extensions
-                        .push(ash::ext::external_memory_dma_buf::NAME);
-                    // For the optional zero-stall timeline-semaphore import path.
-                    args.extensions.push(ash::khr::external_semaphore_fd::NAME);
-                },
-            )),
-        )
-    }
-    .map_err(|_| gpu_err())?;
-    // SAFETY: `open` came from this adapter's hal.
-    let (device, queue) = unsafe {
-        adapter.create_device_from_hal(
-            open,
-            &wgpu::DeviceDescriptor {
-                label: Some("dmabuftowgpu"),
-                ..Default::default()
-            },
-        )
-    }
-    .map_err(|_| gpu_err())?;
-    Ok((device, queue))
+    crate::gpu::open_vulkan_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("dmabuftowgpu"),
+            ..Default::default()
+        },
+        crate::gpu::DMABUF_DEVICE_EXTENSIONS,
+    )
 }
 
 /// The Vulkan adapter `choice` names. `Integrated` searches the enumerated

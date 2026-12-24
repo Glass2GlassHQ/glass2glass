@@ -26,8 +26,7 @@ use g2g_core::{
     OutputSink, PipelinePacket, Rate, RawVideoFormat,
 };
 
-use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::JsFuture;
+use crate::wasmclock::sleep_ms;
 
 /// # Example
 ///
@@ -107,7 +106,7 @@ impl SourceLoop for PatternSrc {
             }
             let (w, h) = (self.width as usize, self.height as usize);
             let frame_ns = 1_000_000_000u64 / (self.fps.max(1) as u64);
-            let delay_ms = (1000.0 / self.fps.max(1) as f64) as i32;
+            let delay_ms = 1000.0 / self.fps.max(1) as f64;
 
             out.push(PipelinePacket::CapsChanged(self.caps())).await?;
 
@@ -151,18 +150,4 @@ fn fill_pattern(buf: &mut [u8], w: usize, h: usize, i: u64) {
             buf[o + 3] = 255;
         }
     }
-}
-
-/// Await `setTimeout(ms)` as a future (paces + yields to the event loop). Resolves
-/// immediately if there is no `window`.
-async fn sleep_ms(ms: i32) {
-    let promise = js_sys::Promise::new(&mut |resolve, _reject| match web_sys::window() {
-        Some(win) => {
-            let _ = win.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
-        }
-        None => {
-            let _ = resolve.call0(&JsValue::NULL);
-        }
-    });
-    let _ = JsFuture::from(promise).await;
 }

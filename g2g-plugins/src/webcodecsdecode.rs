@@ -100,10 +100,7 @@ impl Drop for WebCodecsDecode {
         if let Some(decoder) = &self.decoder {
             let _ = decoder.close();
         }
-        // chrome stalls a decoder whose output frames are never closed
-        while let Some(frame) = self.inbox.as_ref().and_then(|inbox| inbox.try_pop()) {
-            frame.close();
-        }
+        self.close_waiting_frames();
     }
 }
 
@@ -143,6 +140,13 @@ impl WebCodecsDecode {
     /// Count of decoded `DataFrame`s pushed downstream. Useful in tests.
     pub fn decoded_count(&self) -> u64 {
         self.emitted
+    }
+
+    fn close_waiting_frames(&self) {
+        // chrome stalls a decoder whose output frames are never closed
+        while let Some(frame) = self.inbox.as_ref().and_then(|inbox| inbox.try_pop()) {
+            frame.close();
+        }
     }
 
     /// Queue one access unit for decode. Configuration is lazy: the first AU
@@ -418,6 +422,7 @@ impl AsyncElement for WebCodecsDecode {
                         d.reset()
                             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
                     }
+                    self.close_waiting_frames();
                     // After a flush the next AU re-supplies the SPS/config.
                     self.decoder_configured = false;
                     self.last_caps = None;

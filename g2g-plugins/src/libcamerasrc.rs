@@ -38,12 +38,13 @@ use g2g_core::frame::Frame;
 use g2g_core::memory::SystemSlice;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, ElementMetadata, FrameTiming, G2gError,
+    Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome, ElementMetadata, G2gError,
     HardwareError, HostAllocator, LatencyReport, MemoryDomain, OutputSink, PipelinePacket,
     PropError, PropKind, PropValue, PropertySpec,
 };
 
 use crate::capturepixelformat::CapturePixelFormat;
+use crate::videocapturetimeline::VideoCaptureTimeline;
 
 use libcamera::camera::CameraConfigurationStatus;
 use libcamera::camera_manager::CameraManager;
@@ -206,6 +207,7 @@ pub struct LibCameraSrc {
     negotiated: Option<(CapturePixelFormat, u32, u32, u32)>,
     host_allocator: HostAllocator,
     configured: bool,
+    clock_sync: Option<ClockSync>,
 }
 
 impl LibCameraSrc {
@@ -228,6 +230,7 @@ impl LibCameraSrc {
             negotiated: None,
             host_allocator: HostAllocator::heap(),
             configured: false,
+            clock_sync: None,
         }
     }
 
@@ -472,6 +475,10 @@ impl SourceLoop for LibCameraSrc {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.clock_sync = Some(sync);
+    }
+
     fn metadata(&self) -> ElementMetadata {
         ElementMetadata::new(
             "libcamera camera source",
@@ -624,42 +631,15 @@ impl SourceLoop for LibCameraSrc {
 
             let pts_step_ns = g2g_core::caps::fps_period_ns(fps);
             let mut seq = 0u64;
-            // libcamera stamps every buffer with the sensor's capture time, so
-            // the PTS tracks the rate the camera actually held rather than the
-            // one that was asked for. The two differ whenever the camera cannot
-            // hold the request (auto-exposure lengthens the frame duration in
-            // low light), and stamping the request there would compress the
-            // timeline: a recording would play back faster than it was shot.
-            let mut epoch_ns: Option<u64> = None;
-            let mut prev_pts = 0u64;
+            let mut timeline = VideoCaptureTimeline::new(self.clock_sync.clone(), pts_step_ns);
             while let Some(captured) = rx.recv().await {
-                let arrival_ns = g2g_core::metrics::monotonic_ns();
-                let pts = match captured.timestamp_ns {
-                    Some(ts) => ts.saturating_sub(*epoch_ns.get_or_insert(ts)),
-                    None => seq * pts_step_ns,
-                };
-                // The gap the previous frame occupied. The nominal period
-                // covers the first frame and any repeated timestamp.
-                let duration_ns = match pts.checked_sub(prev_pts) {
-                    Some(d) if seq > 0 && d > 0 => d,
-                    _ => pts_step_ns,
-                };
                 let frame = Frame {
                     domain: MemoryDomain::System(captured.bytes),
-                    timing: FrameTiming {
-                        pts_ns: pts,
-                        dts_ns: pts,
-                        duration_ns,
-                        capture_ns: pts,
-                        arrival_ns,
-                        keyframe: true, // raw frames are each independently presentable
-                        ..FrameTiming::default()
-                    },
+                    timing: timeline.stamp(captured.timestamp_ns, 0),
                     sequence: seq,
                     meta: Default::default(),
                 };
                 out.push(PipelinePacket::DataFrame(frame)).await?;
-                prev_pts = pts;
                 seq += 1;
             }
 

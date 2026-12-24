@@ -170,6 +170,7 @@ mod fifobuffer;
 mod inputstamp;
 // The pts-keyed map behind `inputstamp` and the encoders' arrival stamps.
 #[cfg(any(
+    test,
     feature = "metadata",
     feature = "av1-encode",
     feature = "vpx",
@@ -500,8 +501,7 @@ pub mod trim;
     feature = "vulkan-video",
     feature = "mediacodec-wgpu",
     feature = "d3d12-decode",
-    feature = "dmabuf-wgpu",
-    feature = "libcamera-dmabuf"
+    feature = "dmabuf-wgpu"
 ))]
 pub mod gpu;
 // GPU / compute device discovery (M939): wgpu adapters, CUDA devices, VAAPI nodes.
@@ -1189,17 +1189,39 @@ mod audioworker;
     all(target_os = "android", feature = "aaudio")
 ))]
 mod audiooutput;
-// Bounded queue and stamping loop shared by the audio capture sources.
+// Stamping loop shared by the audio capture sources.
 #[cfg(any(
     all(
         target_os = "linux",
         any(feature = "alsa-src", feature = "pulse-src", feature = "pipewire")
     ),
     all(target_os = "windows", feature = "wasapi-src"),
-    all(target_os = "macos", feature = "coreaudio"),
+    all(
+        target_os = "macos",
+        any(feature = "coreaudio", feature = "avfoundation")
+    ),
     all(target_os = "android", feature = "aaudio")
 ))]
 mod audiocapture;
+// Bounded queue from a capture device's thread to the pipeline.
+#[cfg(any(
+    all(test, feature = "std"),
+    all(
+        target_os = "linux",
+        any(feature = "alsa-src", feature = "pulse-src", feature = "pipewire")
+    ),
+    all(target_os = "windows", feature = "wasapi-src"),
+    all(
+        target_os = "macos",
+        any(
+            feature = "coreaudio",
+            feature = "avfoundation",
+            feature = "screencapture"
+        )
+    ),
+    all(target_os = "android", feature = "aaudio")
+))]
+mod capturequeue;
 #[cfg(any(
     all(
         target_os = "linux",
@@ -1215,10 +1237,23 @@ mod audiocapture;
         target_os = "windows",
         any(feature = "wasapi-sink", feature = "wasapi-src")
     ),
-    all(target_os = "macos", feature = "coreaudio"),
+    all(
+        target_os = "macos",
+        any(feature = "coreaudio", feature = "avfoundation")
+    ),
     all(target_os = "android", feature = "aaudio")
 ))]
 mod skewaverage;
+// Frame stamps of the camera and screen sources.
+#[cfg(any(
+    all(test, feature = "std"),
+    all(target_os = "linux", any(feature = "v4l2", feature = "libcamera")),
+    all(
+        target_os = "macos",
+        any(feature = "avfoundation", feature = "screencapture")
+    )
+))]
+mod videocapturetimeline;
 // AES-128-CTR over byte ranges, shared by Common Encryption and WebM Encryption.
 #[cfg(any(feature = "hls", feature = "mp4-cenc", feature = "matroska-decrypt"))]
 mod aes_ctr;
@@ -1634,6 +1669,7 @@ pub mod dmabufmap;
 
 #[cfg(any(
     all(target_os = "linux", feature = "dmabuf-wgpu"),
+    all(target_os = "linux", feature = "dmabuf-cuda"),
     all(target_os = "linux", feature = "hip"),
     all(target_os = "linux", feature = "wayland-sink"),
     all(target_os = "linux", feature = "kms-sink")
@@ -1926,6 +1962,12 @@ pub mod coreaudiodevice;
     )
 ))]
 pub(crate) mod cvnv12;
+// Queue and frame loop shared by the camera and screen sources.
+#[cfg(all(
+    target_os = "macos",
+    any(feature = "avfoundation", feature = "screencapture")
+))]
+mod cvcapture;
 // AVFoundation camera + mic capture (M738).
 #[cfg(all(target_os = "macos", feature = "avfoundation"))]
 pub mod avf;
@@ -1984,6 +2026,7 @@ pub mod mfencode;
     test,
     feature = "opus",
     all(target_os = "windows", feature = "mf-aac"),
+    all(target_os = "macos", feature = "audiotoolbox-aac"),
     all(
         any(target_os = "linux", target_os = "macos", windows),
         any(feature = "ffmpeg", feature = "mp3-encode")
@@ -2013,6 +2056,7 @@ pub mod mfaacencode;
     all(target_os = "linux", feature = "openh264"),
     all(target_os = "linux", feature = "v4l2"),
     all(target_os = "macos", feature = "audiotoolbox-aac"),
+    all(target_arch = "wasm32", feature = "web-codecs"),
     feature = "gstreamer"
 ))]
 mod encoder_base;
@@ -2519,10 +2563,6 @@ pub mod v4l2device;
 // modern Linux camera path: covers UVC webcams plus CSI/ISP cameras. Linux-only.
 #[cfg(all(target_os = "linux", feature = "libcamera"))]
 pub mod libcamerasrc;
-
-// Zero-copy libcamera -> GPU dma-buf import feasibility probe (Linux + GPU).
-#[cfg(all(target_os = "linux", feature = "libcamera-dmabuf"))]
-pub mod libcamera_dmabuf;
 
 // Zero-copy DMABUF -> wgpu buffer import element (Linux + GPU).
 #[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]

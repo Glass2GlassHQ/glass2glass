@@ -49,9 +49,10 @@ use g2g_core::{
 };
 
 use crate::audiocapture::{
-    capture_queue, run_capture, wait_for_device, CaptureLoopSettings, CaptureSender,
+    capture_queue, run_capture, wait_for_device, CaptureSender, CaptureSettings, CHANNELS_PROPERTY,
+    FORMAT_PROPERTY, SAMPLE_RATE_PROPERTY,
 };
-use crate::audioconvert::{audio_format_from_str, audio_format_to_str};
+use crate::audioconvert::audio_format_to_str;
 use crate::pulsepcm::{opt_name, pulse_map, pulse_spec, FORMATS};
 
 /// Server-side record buffer span, microseconds (gst `pulsesrc buffer-time`).
@@ -94,21 +95,13 @@ pub struct PulseSrc {
     /// Empty = the server's default source.
     device: String,
     client_name: String,
-    format: AudioFormat,
-    channels: u8,
-    rate: u32,
+    capture: CaptureSettings,
     format_pinned: bool,
     channels_pinned: bool,
     rate_pinned: bool,
     buffer_us: u32,
     latency_us: u32,
-    /// `u64::MAX` = record until error or downstream shutdown; else stop after
-    /// N fragments and emit EOS (the bounded / test path).
-    num_buffers: u64,
     configured: bool,
-    /// The elected clock, when one was handed over: capture stamps land on its
-    /// running time instead of this source's own zero.
-    clock_sync: Option<ClockSync>,
 }
 
 impl Default for PulseSrc {
@@ -125,17 +118,13 @@ impl PulseSrc {
             server: String::new(),
             device: String::new(),
             client_name: String::from("glass2glass"),
-            format: AudioFormat::PcmS16Le,
-            channels: 2,
-            rate: 48_000,
+            capture: CaptureSettings::default(),
             format_pinned: false,
             channels_pinned: false,
             rate_pinned: false,
             buffer_us: DEFAULT_BUFFER_US,
             latency_us: DEFAULT_LATENCY_US,
-            num_buffers: u64::MAX,
             configured: false,
-            clock_sync: None,
         }
     }
 
@@ -159,21 +148,21 @@ impl PulseSrc {
 
     /// Request a PCM sample format (any of the five [`FORMATS`] map).
     pub fn with_format(mut self, format: AudioFormat) -> Self {
-        self.format = format;
+        self.capture.format = format;
         self.format_pinned = true;
         self
     }
 
     /// Request a sample rate in Hz.
     pub fn with_rate(mut self, rate: u32) -> Self {
-        self.rate = rate;
+        self.capture.sample_rate = rate;
         self.rate_pinned = true;
         self
     }
 
     /// Request a channel count.
     pub fn with_channels(mut self, channels: u8) -> Self {
-        self.channels = channels;
+        self.capture.channels = channels;
         self.channels_pinned = true;
         self
     }
@@ -192,17 +181,12 @@ impl PulseSrc {
 
     /// Stop after `n` recorded fragments and emit EOS.
     pub fn with_num_buffers(mut self, n: u64) -> Self {
-        self.num_buffers = n;
+        self.capture.num_buffers = n;
         self
     }
 
     fn caps(&self) -> Result<Caps, G2gError> {
-        let caps = Caps::Audio {
-            format: self.format,
-            channels: self.channels,
-            sample_rate: self.rate,
-            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-        };
+        let caps = self.capture.caps();
         // Reject a format no pulse stream carries (compressed, mulaw, ...).
         pulse_spec(&caps)?;
         Ok(caps)
@@ -211,19 +195,19 @@ impl PulseSrc {
     fn produced_caps(&self) -> Result<CapsSet, G2gError> {
         // rejects a configured format no pulse stream carries
         self.caps()?;
-        let mut formats = vec![(0, self.format)];
+        let mut formats = vec![(0, self.capture.format)];
         if !self.format_pinned {
             let other_formats = FORMATS
                 .iter()
                 .map(|(format, _)| *format)
-                .filter(|format| *format != self.format);
+                .filter(|format| *format != self.capture.format);
             formats.extend(other_formats.map(|format| (1, format)));
         }
-        let mut rates = vec![(0, self.rate)];
+        let mut rates = vec![(0, self.capture.sample_rate)];
         if !self.rate_pinned {
             rates.push((1, ANY_SAMPLE_RATE));
         }
-        let mut channel_counts = vec![(0, self.channels)];
+        let mut channel_counts = vec![(0, self.capture.channels)];
         if !self.channels_pinned {
             channel_counts.push((1, ANY_CHANNELS));
         }
@@ -256,15 +240,18 @@ impl PulseSrc {
         let caps = self.caps()?;
         let spec = pulse_spec(&caps)?;
         let frame_bytes = self
+            .capture
             .format
             .bytes_per_sample()
             .ok_or(G2gError::CapsMismatch)?
-            * self.channels as usize;
+            * self.capture.channels as usize;
         if frame_bytes == 0 {
             return Err(G2gError::CapsMismatch);
         }
         let bytes_for = |us: u32| -> Option<usize> {
-            let frames = usize::try_from(u64::from(us) * u64::from(self.rate) / 1_000_000).ok()?;
+            let frames =
+                usize::try_from(u64::from(us) * u64::from(self.capture.sample_rate) / 1_000_000)
+                    .ok()?;
             if frames == 0 || frames > MAX_FRAGMENT_FRAMES {
                 return None;
             }
@@ -324,9 +311,9 @@ impl SourceLoop for PulseSrc {
         else {
             return Err(G2gError::CapsMismatch);
         };
-        self.format = format;
-        self.channels = channels;
-        self.rate = sample_rate;
+        self.capture.format = format;
+        self.capture.channels = channels;
+        self.capture.sample_rate = sample_rate;
         self.stream_config()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
@@ -339,7 +326,7 @@ impl SourceLoop for PulseSrc {
     }
 
     fn set_clock_sync(&mut self, sync: ClockSync) {
-        self.clock_sync = Some(sync);
+        self.capture.clock_sync = Some(sync);
     }
 
     fn metadata(&self) -> ElementMetadata {
@@ -361,22 +348,20 @@ impl SourceLoop for PulseSrc {
             "device" => self.device = value.as_str().ok_or(PropError::Type)?.to_string(),
             "client-name" => self.client_name = value.as_str().ok_or(PropError::Type)?.to_string(),
             "format" => {
-                let s = value.as_str().ok_or(PropError::Type)?;
-                self.format = audio_format_from_str(s).ok_or(PropError::Value)?;
+                self.capture.set_format(&value)?;
                 self.format_pinned = true;
             }
             "samplerate" => {
-                self.rate = value.as_uint().ok_or(PropError::Type)? as u32;
+                self.capture.set_property(name, &value)?;
                 self.rate_pinned = true;
             }
             "channels" => {
-                self.channels = value.as_uint().ok_or(PropError::Type)? as u8;
+                self.capture.set_property(name, &value)?;
                 self.channels_pinned = true;
             }
             "buffer-time" => self.buffer_us = value.as_uint().ok_or(PropError::Type)? as u32,
             "latency-time" => self.latency_us = value.as_uint().ok_or(PropError::Type)? as u32,
-            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.num_buffers, &value)?,
-            _ => return Err(PropError::Unknown),
+            _ => self.capture.set_property(name, &value)?,
         }
         Ok(())
     }
@@ -386,13 +371,12 @@ impl SourceLoop for PulseSrc {
             "server" => Some(PropValue::Str(self.server.clone())),
             "device" => Some(PropValue::Str(self.device.clone())),
             "client-name" => Some(PropValue::Str(self.client_name.clone())),
-            "format" => Some(PropValue::Str(audio_format_to_str(self.format).into())),
-            "samplerate" => Some(PropValue::Uint(u64::from(self.rate))),
-            "channels" => Some(PropValue::Uint(u64::from(self.channels))),
+            "format" => Some(PropValue::Str(
+                audio_format_to_str(self.capture.format).into(),
+            )),
             "buffer-time" => Some(PropValue::Uint(u64::from(self.buffer_us))),
             "latency-time" => Some(PropValue::Uint(u64::from(self.latency_us))),
-            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.num_buffers)),
-            _ => None,
+            _ => self.capture.get_property(name),
         }
     }
 
@@ -403,10 +387,11 @@ impl SourceLoop for PulseSrc {
             }
             let cfg = self.stream_config()?;
             let frame_bytes = self
+                .capture
                 .format
                 .bytes_per_sample()
                 .ok_or(G2gError::CapsMismatch)?
-                * self.channels as usize;
+                * self.capture.channels as usize;
             let (audio_tx, audio_rx) = capture_queue(frame_bytes)?;
             let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<(), i32>>(1);
             let stop = Arc::new(AtomicBool::new(false));
@@ -427,12 +412,7 @@ impl SourceLoop for PulseSrc {
                 stop_device();
                 return Err(G2gError::Hardware(HardwareError::PulseAudio(code)));
             }
-            let settings = CaptureLoopSettings {
-                log_category: "pulsesrc",
-                sample_rate: self.rate,
-                clock_sync: self.clock_sync.clone(),
-                buffer_limit: self.num_buffers,
-            };
+            let settings = self.capture.loop_settings("pulsesrc");
             run_capture(audio_rx, settings, out, stop_device).await
         })
     }
@@ -469,14 +449,9 @@ static PULSESRC_PROPS: &[PropertySpec] = &[
         "application name shown in the mixer",
     )
     .with_default("glass2glass"),
-    PropertySpec::new(
-        "format",
-        PropKind::Str,
-        "capture sample format: S16LE | F32LE | S24LE | S32LE | U8",
-    )
-    .with_default("S16LE"),
-    PropertySpec::new("samplerate", PropKind::Uint, "samples per second").with_default("48000"),
-    PropertySpec::new("channels", PropKind::Uint, "channel count").with_default("2"),
+    FORMAT_PROPERTY,
+    SAMPLE_RATE_PROPERTY,
+    CHANNELS_PROPERTY,
     PropertySpec::new(
         "buffer-time",
         PropKind::Uint,
@@ -556,10 +531,10 @@ mod tests {
         assert_eq!(src.server, "unix:/run/user/1000/pulse/native");
         assert_eq!(src.device, "alsa_output.monitor");
         assert_eq!(src.client_name, "probe");
-        assert_eq!(src.format, AudioFormat::PcmF32Le);
-        assert_eq!((src.channels, src.rate), (1, 44_100));
+        assert_eq!(src.capture.format, AudioFormat::PcmF32Le);
+        assert_eq!((src.capture.channels, src.capture.sample_rate), (1, 44_100));
         assert_eq!((src.buffer_us, src.latency_us), (100_000, 20_000));
-        assert_eq!(src.num_buffers, 5);
+        assert_eq!(src.capture.num_buffers, 5);
     }
 
     #[test]

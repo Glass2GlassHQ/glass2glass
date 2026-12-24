@@ -23,7 +23,7 @@ use core::pin::Pin;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
+use g2g_core::element::BoxFuture;
 use g2g_core::{
     AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
     HardwareError, Interlace, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate,
@@ -38,7 +38,14 @@ use web_sys::{
     VideoFrameBufferInit, VideoPixelFormat,
 };
 
-use crate::webutil::Inbox;
+use crate::encoder_base::emit_packets;
+use crate::ptsmap::PendingByPts;
+use crate::webutil::{ChunkTimestamps, Inbox};
+
+struct EncodedUnit {
+    bytes: Vec<u8>,
+    timestamp_us: f64,
+}
 
 /// # Example
 ///
@@ -53,11 +60,21 @@ pub struct WebCodecsEncode {
     fps: u32,
     configured: bool,
     encoder: Option<VideoEncoder>,
-    inbox: Option<Inbox<Vec<u8>>>,
+    // `encode` fails on an encoder that was reset and not configured again
+    encoder_configured: bool,
+    inbox: Option<Inbox<EncodedUnit>>,
     _on_output: Option<Closure<dyn FnMut(EncodedVideoChunk, JsValue)>>,
     _on_error: Option<Closure<dyn FnMut(JsValue)>>,
-    last_caps: Option<Caps>,
+    caps_sent: bool,
     emitted: u64,
+    timestamps: ChunkTimestamps,
+    input_arrivals: PendingByPts<u64>,
+}
+
+impl Drop for WebCodecsEncode {
+    fn drop(&mut self) {
+        self.close_encoder();
+    }
 }
 
 impl Default for WebCodecsEncode {
@@ -74,11 +91,14 @@ impl WebCodecsEncode {
             fps: 30,
             configured: false,
             encoder: None,
+            encoder_configured: false,
             inbox: None,
             _on_output: None,
             _on_error: None,
-            last_caps: None,
+            caps_sent: false,
             emitted: 0,
+            timestamps: ChunkTimestamps::default(),
+            input_arrivals: PendingByPts::default(),
         }
     }
 
@@ -90,16 +110,19 @@ impl WebCodecsEncode {
     /// Wrap one RGBA `System` frame as a browser `VideoFrame` and queue it for
     /// encode. The pixel buffer is copied into a JS `Uint8Array` (a wasm-memory
     /// slice could dangle across the encode's internal async work).
-    fn feed(&self, bytes: &[u8], pts_ns: u64) -> Result<(), G2gError> {
+    fn feed(&mut self, bytes: &[u8], timing: &FrameTiming) -> Result<(), G2gError> {
+        if !self.encoder_configured {
+            self.configure_encoder()?;
+        }
         let encoder = self.encoder.as_ref().ok_or(G2gError::NotConfigured)?;
         let data = js_sys::Uint8Array::new_with_length(bytes.len() as u32);
         data.copy_from(bytes);
-        // WebCodecs timestamps are microseconds.
-        let init = VideoFrameBufferInit::new(
+        self.input_arrivals.insert(timing.pts_ns, timing.arrival_ns);
+        let init = VideoFrameBufferInit::new_with_f64(
             self.height,
             self.width,
             VideoPixelFormat::Rgba,
-            (pts_ns / 1000) as i32,
+            self.timestamps.microseconds_for(timing.pts_ns),
         );
         let frame = VideoFrame::new_with_u8_array_and_video_frame_buffer_init(&data, &init)
             .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
@@ -108,25 +131,66 @@ impl WebCodecsEncode {
         r.map_err(|_| G2gError::Hardware(HardwareError::Other))
     }
 
-    /// Drain every encoded access unit currently in the inbox, pushing each
-    /// downstream (with a leading `CapsChanged`).
-    async fn drain_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        while let Some(bytes) = self.inbox.as_ref().and_then(|i| i.try_pop()) {
-            self.announce_caps(out).await?;
-            let frame = Frame::from_system_bytes(bytes, FrameTiming::default(), self.emitted);
-            self.emitted += 1;
-            out.push(PipelinePacket::DataFrame(frame)).await?;
-        }
+    fn configure_encoder(&mut self) -> Result<(), G2gError> {
+        // avc1.42001f = constrained baseline, widely supported. Force Annex-B output
+        // (SPS/PPS in-band) via the `avc` member, which web-sys has no typed setter
+        // for, so set it by reflection.
+        let config = VideoEncoderConfig::new("avc1.42001f", self.height, self.width);
+        config.set_bitrate(2_000_000);
+        config.set_framerate(self.fps as f64);
+        let avc = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(
+            &avc,
+            &JsValue::from_str("format"),
+            &JsValue::from_str("annexb"),
+        );
+        let _ = js_sys::Reflect::set(config.as_ref(), &JsValue::from_str("avc"), &avc);
+        self.encoder
+            .as_ref()
+            .ok_or(G2gError::NotConfigured)?
+            .configure(&config)
+            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
+        self.encoder_configured = true;
         Ok(())
     }
 
-    async fn announce_caps(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
-        let caps = h264_caps(self.width, self.height, self.fps);
-        if self.last_caps.as_ref() != Some(&caps) {
-            out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-            self.last_caps = Some(caps);
+    fn close_encoder(&mut self) {
+        // the output callback is freed with this element, so the encoder must stop
+        // calling it. close() fails only on an encoder the browser already closed.
+        if let Some(encoder) = self.encoder.take() {
+            let _ = encoder.close();
         }
+    }
+
+    /// Push every encoded access unit currently in the inbox downstream (with a
+    /// leading `CapsChanged`).
+    async fn drain_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        let mut packets = Vec::new();
+        while let Some(unit) = self.inbox.as_ref().and_then(|inbox| inbox.try_pop()) {
+            let pts_ns = self.timestamps.pts_ns_of(unit.timestamp_us);
+            packets.push((unit.bytes, pts_ns));
+        }
+        let caps = h264_caps(self.width, self.height, self.fps);
+        emit_packets(
+            &mut self.caps_sent,
+            &mut self.emitted,
+            &mut self.input_arrivals,
+            packets,
+            &caps,
+            out,
+        )
+        .await?;
         Ok(())
+    }
+
+    async fn finish_stream(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
+        // flush() is rejected on an encoder with no configuration
+        if let Some(encoder) = self.encoder.as_ref().filter(|_| self.encoder_configured) {
+            // flush() resolves once every queued frame has been emitted.
+            let p: js_sys::Promise = encoder.flush().unchecked_into();
+            let _ = JsFuture::from(p).await;
+        }
+        self.drain_ready(out).await
     }
 }
 
@@ -170,11 +234,16 @@ impl AsyncElement for WebCodecsEncode {
         if w == 0 || h == 0 {
             return Err(G2gError::CapsMismatch);
         }
+        if self.encoder.is_some() && (self.width, self.height, self.fps) == (w, h, fps) {
+            return Ok(ConfigureOutcome::Accepted);
+        }
+        self.close_encoder();
         self.width = w;
         self.height = h;
         self.fps = fps;
+        self.caps_sent = false;
 
-        let inbox: Inbox<Vec<u8>> = Inbox::new();
+        let inbox: Inbox<EncodedUnit> = Inbox::new();
         let on_output = {
             let tx = inbox.sender();
             Closure::<dyn FnMut(EncodedVideoChunk, JsValue)>::new(
@@ -182,7 +251,10 @@ impl AsyncElement for WebCodecsEncode {
                     let len = chunk.byte_length();
                     let buf = js_sys::Uint8Array::new_with_length(len);
                     if chunk.copy_to_with_u8_array(&buf).is_ok() {
-                        tx.push(buf.to_vec());
+                        tx.push(EncodedUnit {
+                            bytes: buf.to_vec(),
+                            timestamp_us: chunk.timestamp(),
+                        });
                     }
                 },
             )
@@ -198,29 +270,36 @@ impl AsyncElement for WebCodecsEncode {
         let encoder =
             VideoEncoder::new(&init).map_err(|_| G2gError::Hardware(HardwareError::Other))?;
 
-        // avc1.42001f = constrained baseline, widely supported. Force Annex-B output
-        // (SPS/PPS in-band) via the `avc` member, which web-sys has no typed setter
-        // for, so set it by reflection.
-        let config = VideoEncoderConfig::new("avc1.42001f", h, w);
-        config.set_bitrate(2_000_000);
-        config.set_framerate(fps as f64);
-        let avc = js_sys::Object::new();
-        let _ = js_sys::Reflect::set(
-            &avc,
-            &JsValue::from_str("format"),
-            &JsValue::from_str("annexb"),
-        );
-        let _ = js_sys::Reflect::set(config.as_ref(), &JsValue::from_str("avc"), &avc);
-        encoder
-            .configure(&config)
-            .map_err(|_| G2gError::Hardware(HardwareError::Other))?;
-
         self.inbox = Some(inbox);
         self._on_output = Some(on_output);
         self._on_error = Some(on_error);
         self.encoder = Some(encoder);
+        self.configure_encoder()?;
         self.configured = true;
         Ok(ConfigureOutcome::Accepted)
+    }
+
+    fn finish_timeline<'a>(
+        &'a mut self,
+        out: &'a mut dyn OutputSink,
+    ) -> Option<BoxFuture<'a, Result<(), G2gError>>> {
+        Some(Box::pin(self.finish_stream(out)))
+    }
+
+    fn reset_timeline(&mut self) {
+        if let Some(encoder) = &self.encoder {
+            // fails only on an encoder the browser already closed, whose next `encode` fails too
+            let _ = encoder.reset();
+        }
+        self.encoder_configured = false;
+        while self
+            .inbox
+            .as_ref()
+            .and_then(|inbox| inbox.try_pop())
+            .is_some()
+        {}
+        self.timestamps = ChunkTimestamps::default();
+        self.input_arrivals = PendingByPts::default();
     }
 
     fn process<'a>(
@@ -237,35 +316,19 @@ impl AsyncElement for WebCodecsEncode {
                     let slice = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    self.feed(slice, frame.timing.pts_ns)?;
+                    self.feed(slice, &frame.timing)?;
                     self.drain_ready(out).await?;
                 }
                 // The runner's transform arm hands us our *derived output* caps
                 // (H.264), not the RGBA input, and expects the element to re-announce
                 // its own output caps from real encoded data (which `drain_ready` does
-                // via `announce_caps`). Input validation lives in `configure_pipeline`,
+                // via `emit_packets`). Input validation lives in `configure_pipeline`,
                 // so swallow this like `FfmpegEnc` rather than rejecting it.
                 PipelinePacket::CapsChanged(_) => {}
-                PipelinePacket::Eos => {
-                    if let Some(enc) = self.encoder.as_ref() {
-                        // flush() resolves once every queued frame has been emitted.
-                        let p: js_sys::Promise = enc.flush().unchecked_into();
-                        let _ = JsFuture::from(p).await;
-                    }
-                    self.drain_ready(out).await?;
-                    out.push(PipelinePacket::Eos).await?;
-                    return Ok(());
-                }
-                PipelinePacket::Flush => {
-                    if let Some(enc) = self.encoder.as_ref() {
-                        let _ = enc.reset();
-                    }
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                    return Ok(());
-                }
-                PipelinePacket::Segment(seg) => {
-                    out.push(PipelinePacket::Segment(seg)).await?;
+                PipelinePacket::Eos => self.finish_stream(out).await?,
+                gap @ PipelinePacket::Gap { .. } => {
+                    self.finish_stream(out).await?;
+                    out.push(gap).await?;
                 }
                 // future PipelinePacket variants: forward unchanged.
                 other => {

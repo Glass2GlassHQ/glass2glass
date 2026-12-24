@@ -2,11 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use core::future::poll_fn;
-use core::task::{Poll, Waker};
-
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 
@@ -14,8 +10,13 @@ use g2g_core::frame::Frame;
 use g2g_core::log::Target;
 use g2g_core::metrics::monotonic_ns;
 use g2g_core::time::ticks_to_ns;
-use g2g_core::{CaptureAnchor, ClockSync, FrameTiming, G2gError, OutputSink, PipelinePacket};
+#[cfg(not(target_os = "windows"))]
+use g2g_core::{AudioFormat, PropError, PropValue};
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+use g2g_core::{Caps, PropKind, PropertySpec};
+use g2g_core::{CaptureAnchor, ClockSync, FrameTiming, G2gError, OutputSink};
 
+use crate::capturequeue::{device_queue, run_device_queue, QueueReceiver, QueueSender};
 use crate::skewaverage::SkewAverage;
 
 // 64 periods is 640 ms at the usual 10 ms period
@@ -63,35 +64,21 @@ struct CapturedSpan {
 }
 
 #[derive(Debug)]
-struct CapturedChunk {
-    delivered_at_ns: u64,
+pub(crate) struct CapturedChunk {
     first_frame: u64,
     frames: u64,
     bytes: Vec<u8>,
 }
 
-#[derive(Debug, Default)]
-struct QueueState {
-    chunks: VecDeque<CapturedChunk>,
-    // counts dropped chunks too, so a drop leaves a gap in the stamps
-    next_frame: u64,
-    waker: Option<Waker>,
-    senders: usize,
-    receiver_dropped: bool,
-    failure: Option<G2gError>,
-}
-
-// a full queue drops its oldest chunk, as gst audiobasesrc skips ahead when downstream lags
 #[derive(Debug)]
 pub(crate) struct CaptureSender {
-    state: Arc<Mutex<QueueState>>,
+    pub(crate) queue: QueueSender<CapturedChunk>,
     frame_bytes: usize,
+    // counts chunks the full queue drops too, so a drop leaves a gap in the stamps
+    next_frame: AtomicU64,
 }
 
-#[derive(Debug)]
-pub(crate) struct CaptureReceiver {
-    state: Arc<Mutex<QueueState>>,
-}
+pub(crate) type CaptureReceiver = QueueReceiver<CapturedChunk>;
 
 pub(crate) fn capture_queue(
     frame_bytes: usize,
@@ -99,108 +86,25 @@ pub(crate) fn capture_queue(
     if frame_bytes == 0 {
         return Err(G2gError::CapsMismatch);
     }
-    let state = Arc::new(Mutex::new(QueueState {
-        senders: 1,
-        ..QueueState::default()
-    }));
+    let (queue, receiver) = device_queue(CAPTURE_QUEUE_DEPTH);
     let sender = CaptureSender {
-        state: Arc::clone(&state),
+        queue,
         frame_bytes,
+        next_frame: AtomicU64::new(0),
     };
-    Ok((sender, CaptureReceiver { state }))
-}
-
-fn wake(waker: Option<Waker>) {
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+    Ok((sender, receiver))
 }
 
 impl CaptureSender {
     // false once the receiver is gone
     pub(crate) fn push(&self, bytes: Vec<u8>) -> bool {
         let frames = (bytes.len() / self.frame_bytes) as u64;
-        let mut state = self.state.lock().unwrap();
-        if state.receiver_dropped {
-            return false;
-        }
-        let first_frame = state.next_frame;
-        state.next_frame = first_frame.saturating_add(frames);
-        if state.chunks.len() == CAPTURE_QUEUE_DEPTH {
-            state.chunks.pop_front();
-        }
-        state.chunks.push_back(CapturedChunk {
-            delivered_at_ns: monotonic_ns(),
+        let first_frame = self.next_frame.fetch_add(frames, Ordering::Relaxed);
+        self.queue.push(CapturedChunk {
             first_frame,
             frames,
             bytes,
-        });
-        let waker = state.waker.take();
-        drop(state);
-        wake(waker);
-        true
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn pushed_frames(&self) -> u64 {
-        self.state.lock().unwrap().next_frame
-    }
-
-    #[cfg(any(test, feature = "pipewire", target_os = "macos", target_os = "android"))]
-    pub(crate) fn fail(&self, error: G2gError) {
-        let mut state = self.state.lock().unwrap();
-        state.failure = Some(error);
-        let waker = state.waker.take();
-        drop(state);
-        wake(waker);
-    }
-}
-
-impl Clone for CaptureSender {
-    fn clone(&self) -> Self {
-        self.state.lock().unwrap().senders += 1;
-        Self {
-            state: Arc::clone(&self.state),
-            frame_bytes: self.frame_bytes,
-        }
-    }
-}
-
-impl Drop for CaptureSender {
-    fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
-        state.senders -= 1;
-        let waker = state.waker.take();
-        drop(state);
-        wake(waker);
-    }
-}
-
-impl CaptureReceiver {
-    async fn next(&mut self) -> Result<Option<CapturedChunk>, G2gError> {
-        poll_fn(|cx| {
-            let mut state = self.state.lock().unwrap();
-            if let Some(chunk) = state.chunks.pop_front() {
-                return Poll::Ready(Ok(Some(chunk)));
-            }
-            if let Some(error) = state.failure.take() {
-                return Poll::Ready(Err(error));
-            }
-            if state.senders == 0 {
-                return Poll::Ready(Ok(None));
-            }
-            state.waker = Some(cx.waker().clone());
-            Poll::Pending
         })
-        .await
-    }
-}
-
-impl Drop for CaptureReceiver {
-    fn drop(&mut self) {
-        let mut state = self.state.lock().unwrap();
-        state.receiver_dropped = true;
-        state.chunks.clear();
     }
 }
 
@@ -213,6 +117,105 @@ pub(crate) fn wait_for_device(
         .unwrap_or(Err(DEVICE_OPEN_TIMED_OUT_CODE))
 }
 
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+pub(crate) const SAMPLE_RATE_PROPERTY: PropertySpec =
+    PropertySpec::new("samplerate", PropKind::Uint, "samples per second").with_default("48000");
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+pub(crate) const CHANNELS_PROPERTY: PropertySpec =
+    PropertySpec::new("channels", PropKind::Uint, "channel count").with_default("2");
+
+#[cfg(target_os = "linux")]
+pub(crate) const FORMAT_PROPERTY: PropertySpec = PropertySpec::new(
+    "format",
+    PropKind::Str,
+    "capture sample format: S16LE | F32LE | S24LE | S32LE | U8",
+)
+.with_default("S16LE");
+
+#[cfg(not(target_os = "windows"))]
+#[derive(Debug)]
+pub(crate) struct CaptureSettings {
+    pub(crate) format: AudioFormat,
+    pub(crate) sample_rate: u32,
+    pub(crate) channels: u8,
+    // u64::MAX for no limit
+    pub(crate) num_buffers: u64,
+    pub(crate) clock_sync: Option<ClockSync>,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            format: AudioFormat::PcmS16Le,
+            sample_rate: 48_000,
+            channels: 2,
+            num_buffers: u64::MAX,
+            clock_sync: None,
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+impl CaptureSettings {
+    #[cfg(not(target_os = "android"))]
+    pub(crate) fn caps(&self) -> Caps {
+        Caps::Audio {
+            format: self.format,
+            channels: self.channels,
+            sample_rate: self.sample_rate,
+            channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
+        }
+    }
+
+    pub(crate) fn loop_settings(&self, log_category: &'static str) -> CaptureLoopSettings {
+        CaptureLoopSettings {
+            log_category,
+            sample_rate: self.sample_rate,
+            clock_sync: self.clock_sync.clone(),
+            buffer_limit: self.num_buffers,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn set_format(&mut self, value: &PropValue) -> Result<(), PropError> {
+        let name = value.as_str().ok_or(PropError::Type)?;
+        self.format = crate::audioconvert::audio_format_from_str(name).ok_or(PropError::Value)?;
+        Ok(())
+    }
+
+    pub(crate) fn set_property(&mut self, name: &str, value: &PropValue) -> Result<(), PropError> {
+        // no device captures zero channels or zero samples a second
+        match name {
+            "samplerate" => {
+                self.sample_rate = u32::try_from(value.as_uint().ok_or(PropError::Type)?)
+                    .ok()
+                    .filter(|rate| *rate > 0)
+                    .ok_or(PropError::Value)?;
+            }
+            "channels" => {
+                self.channels = u8::try_from(value.as_uint().ok_or(PropError::Type)?)
+                    .ok()
+                    .filter(|channels| *channels > 0)
+                    .ok_or(PropError::Value)?;
+            }
+            "num-buffers" => crate::numbuffers::set_num_buffers(&mut self.num_buffers, value)?,
+            _ => return Err(PropError::Unknown),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn get_property(&self, name: &str) -> Option<PropValue> {
+        match name {
+            "samplerate" => Some(PropValue::Uint(u64::from(self.sample_rate))),
+            "channels" => Some(PropValue::Uint(u64::from(self.channels))),
+            "num-buffers" => Some(crate::numbuffers::get_num_buffers(self.num_buffers)),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CaptureLoopSettings {
     pub(crate) log_category: &'static str,
@@ -222,9 +225,8 @@ pub(crate) struct CaptureLoopSettings {
     pub(crate) buffer_limit: u64,
 }
 
-// pushes Eos only if downstream is still open, after stop_device has run
 pub(crate) async fn run_capture(
-    mut receiver: CaptureReceiver,
+    receiver: CaptureReceiver,
     settings: CaptureLoopSettings,
     out: &mut dyn OutputSink,
     stop_device: impl FnOnce(),
@@ -238,46 +240,39 @@ pub(crate) async fn run_capture(
     let log = Target::category(settings.log_category);
     let mut timeline = CaptureTimeline::default();
     let mut expected_frame = 0u64;
-    let mut sequence = 0u64;
-    let mut downstream_open = true;
-    let mut failure = None;
-    while sequence < settings.buffer_limit {
-        let chunk = match receiver.next().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => {
-                failure = Some(error);
-                break;
+    run_device_queue(
+        receiver,
+        settings.buffer_limit,
+        out,
+        stop_device,
+        |delivered, sequence| {
+            let queued_ns = delivered.queued_ns();
+            let chunk = delivered.item;
+            if chunk.frames == 0 {
+                return Ok(None);
             }
-        };
-        if chunk.frames == 0 {
-            continue;
-        }
-        if chunk.first_frame > expected_frame {
-            g2g_core::g2g_warn!(
-                log,
-                "can't record audio fast enough, dropped {} frames",
-                chunk.first_frame - expected_frame
-            );
-        }
-        expected_frame = chunk.first_frame + chunk.frames;
-        let start_ns = ticks_to_ns(chunk.first_frame, rate);
-        let duration_ns = ticks_to_ns(expected_frame, rate) - start_ns;
-        let queued_ns = monotonic_ns().saturating_sub(chunk.delivered_at_ns);
-        let pts_ns = match &settings.clock_sync {
-            Some(sync) => timeline.stamp(
-                sync,
-                CapturedSpan {
-                    start_ns,
-                    duration_ns,
-                    queued_ns,
-                },
-            ),
-            None => start_ns,
-        };
-        let frame = Frame::from_system_bytes(
-            chunk.bytes,
-            FrameTiming {
+            if chunk.first_frame > expected_frame {
+                g2g_core::g2g_warn!(
+                    log,
+                    "can't record audio fast enough, dropped {} frames",
+                    chunk.first_frame - expected_frame
+                );
+            }
+            expected_frame = chunk.first_frame + chunk.frames;
+            let start_ns = ticks_to_ns(chunk.first_frame, rate);
+            let duration_ns = ticks_to_ns(expected_frame, rate) - start_ns;
+            let pts_ns = match &settings.clock_sync {
+                Some(sync) => timeline.stamp(
+                    sync,
+                    CapturedSpan {
+                        start_ns,
+                        duration_ns,
+                        queued_ns,
+                    },
+                ),
+                None => start_ns,
+            };
+            let timing = FrameTiming {
                 pts_ns,
                 dts_ns: pts_ns,
                 duration_ns,
@@ -285,35 +280,25 @@ pub(crate) async fn run_capture(
                 arrival_ns: monotonic_ns(),
                 keyframe: false,
                 ..FrameTiming::default()
-            },
-            sequence,
-        );
-        if out.push(PipelinePacket::DataFrame(frame)).await.is_err() {
-            downstream_open = false;
-            break;
-        }
-        sequence += 1;
-    }
-
-    drop(receiver);
-    stop_device();
-
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    if downstream_open {
-        out.push(PipelinePacket::Eos).await?;
-    }
-    Ok(sequence)
+            };
+            Ok(Some(Frame::from_system_bytes(
+                chunk.bytes,
+                timing,
+                sequence,
+            )))
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::sync::Arc;
     use alloc::vec;
-    use core::task::Context;
+    use core::task::{Context, Poll};
     use g2g_core::runtime::block_on;
-    use g2g_core::PushOutcome;
+    use g2g_core::{PipelinePacket, PushOutcome};
 
     const RATE_44K: u32 = 44_100;
     // 10 ms at 44.1 kHz, where whole-ns-per-frame stamping loses 0.7 ns a frame
@@ -355,6 +340,26 @@ mod tests {
 
     fn chunk() -> Vec<u8> {
         vec![0u8; FRAMES_PER_CHUNK * MONO_S16_FRAME_BYTES]
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_number_that_does_not_fit_is_refused() {
+        let mut settings = CaptureSettings::default();
+        for (name, value) in [
+            ("samplerate", 0),
+            ("samplerate", (1 << 32) + 1),
+            ("channels", 0),
+            ("channels", 257),
+        ] {
+            let result = settings.set_property(name, &PropValue::Uint(value));
+            assert_eq!(result, Err(PropError::Value), "{name}={value}");
+        }
+        assert_eq!((settings.sample_rate, settings.channels), (48_000, 2));
+        settings
+            .set_property("channels", &PropValue::Uint(6))
+            .unwrap();
+        assert_eq!(settings.get_property("channels"), Some(PropValue::Uint(6)));
     }
 
     #[test]
@@ -451,7 +456,7 @@ mod tests {
     fn a_device_failure_ends_the_capture_without_eos() {
         let (sender, receiver) = capture_queue(MONO_S16_FRAME_BYTES).expect("queue");
         assert!(sender.push(chunk()));
-        sender.fail(G2gError::CapsMismatch);
+        sender.queue.fail(G2gError::CapsMismatch);
         let mut stopped = false;
         let mut sink = TimingSink::default();
         let result = block_on(run_capture(receiver, settings(u64::MAX), &mut sink, || {

@@ -21,9 +21,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::ptr::NonNull;
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use block2::RcBlock;
@@ -31,7 +29,6 @@ use dispatch2::{DispatchQueue, DispatchRetained};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
-use objc2_core_foundation::CFRetained;
 use objc2_core_media::CMSampleBuffer;
 use objc2_foundation::{NSArray, NSError, NSObject, NSObjectProtocol};
 use objc2_screen_capture_kit::{
@@ -39,30 +36,23 @@ use objc2_screen_capture_kit::{
     SCStreamOutputType, SCWindow,
 };
 
-use g2g_core::frame::Frame;
-use g2g_core::memory::SystemSlice;
 use g2g_core::query::LatencyReport;
 use g2g_core::runtime::SourceLoop;
 use g2g_core::{
-    Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError, HardwareError,
-    Interlace, MemoryDomain, OutputSink, OwnedCvPixelBuffer, PipelinePacket, PropError, PropKind,
-    PropValue, PropertySpec, Rate, RawVideoFormat,
+    Caps, CapsConstraint, CapsSet, ClockSync, ConfigureOutcome, Dim, G2gError, HardwareError,
+    Interlace, OutputSink, PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat,
 };
 
-use crate::cvnv12::{
-    captured_video_from_sample, pack_nv12_locked, CapturedVideo, CvBufferOwner, Shared,
-    K_CV_PIXEL_FORMAT_420V,
+use crate::capturequeue::{IdleWatchdog, QueueReceiver, QueueSender, DEVICE_IDLE_LIMIT};
+use crate::cvcapture::{
+    captured_video_from_sample, run_video_capture, video_queue, CapturedVideo, VideoCaptureSettings,
 };
+use crate::cvnv12::K_CV_PIXEL_FORMAT_420V;
 
 use alloc::boxed::Box;
 
-/// How long the run loop waits for the delegate before checking liveness, and
-/// how long the shareable-content lookup may take.
 const NOMINAL_FPS: u32 = 30;
-const IO_TIMEOUT: Duration = Duration::from_secs(1);
-/// Consecutive empty waits, with no idle heartbeat either, before the source
-/// surfaces a dead capture.
-const MAX_IDLE_WAITS: u32 = 3;
+const SHAREABLE_CONTENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn hw() -> G2gError {
     G2gError::Hardware(HardwareError::Other)
@@ -75,11 +65,7 @@ struct RetainedPtr(usize);
 unsafe impl Send for RetainedPtr {}
 
 struct OutputIvars {
-    shared: Arc<Shared<CapturedVideo>>,
-    /// Set on every callback, image or not: ScreenCaptureKit keeps calling
-    /// back with imageless `SCFrameStatus.idle` buffers while the display is
-    /// unchanged, so this tells a static screen from a dead stream.
-    alive: Arc<AtomicBool>,
+    sender: QueueSender<CapturedVideo>,
 }
 
 define_class!(
@@ -102,20 +88,19 @@ define_class!(
             if of_type != SCStreamOutputType::Screen {
                 return;
             }
-            self.ivars().alive.store(true, Ordering::Relaxed);
             let Some(captured) = captured_video_from_sample(sample_buffer) else {
+                // ScreenCaptureKit sends imageless `SCFrameStatus.idle` buffers while the display is unchanged
+                self.ivars().sender.note_alive();
                 return;
             };
-            let shared = &self.ivars().shared;
-            shared.filled.lock().unwrap().push_back(captured);
-            shared.cv.notify_one();
+            self.ivars().sender.push(captured);
         }
     }
 );
 
 impl StreamOutput {
-    fn new(shared: Arc<Shared<CapturedVideo>>, alive: Arc<AtomicBool>) -> Retained<Self> {
-        let this = Self::alloc().set_ivars(OutputIvars { shared, alive });
+    fn new(sender: QueueSender<CapturedVideo>) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(OutputIvars { sender });
         // SAFETY: plain NSObject init.
         unsafe { msg_send![super(this), init] }
     }
@@ -124,6 +109,7 @@ impl StreamOutput {
 /// The running stream plus everything that must stay alive with it.
 struct StreamState {
     stream: Retained<SCStream>,
+    sender: QueueSender<CapturedVideo>,
     _output: Retained<StreamOutput>,
     _queue: DispatchRetained<DispatchQueue>,
     width: u32,
@@ -163,7 +149,7 @@ fn shareable_content() -> Option<Retained<SCShareableContent>> {
     );
     // SAFETY: the block is valid for the call; ScreenCaptureKit copies it.
     unsafe { SCShareableContent::getShareableContentWithCompletionHandler(&block) };
-    let ptr = rx.recv_timeout(5 * IO_TIMEOUT).ok()??;
+    let ptr = rx.recv_timeout(SHAREABLE_CONTENT_TIMEOUT).ok()??;
     // SAFETY: adopts the +1 the block took.
     Some(unsafe { Retained::from_raw(ptr.0 as *mut SCShareableContent) }.expect("non-null"))
 }
@@ -184,9 +170,9 @@ pub struct ScreenCaptureSrc {
     /// domain) instead of packing NV12 to system memory.
     cv_output: bool,
     state: Option<StreamState>,
-    shared: Arc<Shared<CapturedVideo>>,
-    alive: Arc<AtomicBool>,
+    receiver: Option<QueueReceiver<CapturedVideo>>,
     configured: bool,
+    clock_sync: Option<ClockSync>,
 }
 
 // SAFETY: the ObjC objects are used on the element's owning task only (the
@@ -203,9 +189,9 @@ impl ScreenCaptureSrc {
             target_buffers,
             cv_output: false,
             state: None,
-            shared: Arc::new(Shared::default()),
-            alive: Arc::new(AtomicBool::new(false)),
+            receiver: None,
             configured: false,
+            clock_sync: None,
         }
     }
 
@@ -236,6 +222,7 @@ impl ScreenCaptureSrc {
         // Even dims for NV12 chroma subsampling.
         let (width, height) = (width & !1, height & !1);
 
+        let (sender, receiver) = video_queue();
         // SAFETY: plain object construction with live arguments.
         let state = unsafe {
             let excluded = NSArray::<SCWindow>::from_slice(&[]);
@@ -256,7 +243,7 @@ impl ScreenCaptureSrc {
                 None,
             );
             let queue = DispatchQueue::new("g2g.screencapturesrc", None);
-            let output = StreamOutput::new(self.shared.clone(), self.alive.clone());
+            let output = StreamOutput::new(sender.clone());
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
                     ProtocolObject::from_ref(&*output),
@@ -265,10 +252,11 @@ impl ScreenCaptureSrc {
                 )
                 .map_err(|_| hw())?;
             // Fire-and-forget start: a failed start delivers no frames and the
-            // run loop's liveness deadline surfaces it.
+            // idle watchdog surfaces it.
             stream.startCaptureWithCompletionHandler(None);
             StreamState {
                 stream,
+                sender,
                 _output: output,
                 _queue: queue,
                 width,
@@ -276,6 +264,7 @@ impl ScreenCaptureSrc {
             }
         };
         self.state = Some(state);
+        self.receiver = Some(receiver);
         Ok(nv12_caps(width, height))
     }
 }
@@ -324,6 +313,10 @@ impl SourceLoop for ScreenCaptureSrc {
         Ok(ConfigureOutcome::Accepted)
     }
 
+    fn set_clock_sync(&mut self, sync: ClockSync) {
+        self.clock_sync = Some(sync);
+    }
+
     /// The capture geometry comes from the display, so it is reported as caps
     /// rather than offered as a knob; `num-buffers` matches gst `basesrc`.
     fn properties(&self) -> &'static [PropertySpec] {
@@ -363,80 +356,20 @@ impl SourceLoop for ScreenCaptureSrc {
             if !self.configured {
                 return Err(G2gError::NotConfigured);
             }
-            let mut seq = 0u64;
-            let mut idle = 0u32;
-            while seq < self.target_buffers {
-                let captured = {
-                    let mut filled = self.shared.filled.lock().unwrap();
-                    loop {
-                        if let Some(c) = filled.pop_front() {
-                            idle = 0;
-                            break Some(c);
-                        }
-                        let (guard, timeout) = self
-                            .shared
-                            .cv
-                            .wait_timeout(filled, IO_TIMEOUT)
-                            .map_err(|_| hw())?;
-                        filled = guard;
-                        if timeout.timed_out() && filled.is_empty() {
-                            // An unchanged display only sends idle callbacks:
-                            // the stream is live, keep waiting for content.
-                            if self.alive.swap(false, Ordering::Relaxed) {
-                                idle = 0;
-                            } else {
-                                idle += 1;
-                            }
-                            break None;
-                        }
-                    }
-                };
-                let Some(c) = captured else {
-                    if idle >= MAX_IDLE_WAITS {
-                        // The stream delivered nothing for several deadlines
-                        // (denied permission surfaces here too when the start
-                        // failed asynchronously): dead capture, surface it.
-                        return Err(hw());
-                    }
-                    continue;
-                };
-
-                let arrival_ns = g2g_core::metrics::monotonic_ns();
-                let domain = if self.cv_output {
-                    let ptr = CFRetained::as_ptr(&c.buf).as_ptr() as u64;
-                    MemoryDomain::CvPixelBuffer(OwnedCvPixelBuffer::new(
-                        ptr,
-                        c.width,
-                        c.height,
-                        c.pixel_format,
-                        c.io_surface_backed,
-                        Arc::new(CvBufferOwner(c.buf)),
-                    ))
-                } else {
-                    let packed = pack_nv12_locked(&c.buf, c.width as usize, c.height as usize)
-                        .ok_or_else(hw)?;
-                    MemoryDomain::System(SystemSlice::from_boxed(packed))
-                };
-                let frame = Frame {
-                    domain,
-                    timing: FrameTiming {
-                        pts_ns: arrival_ns,
-                        dts_ns: arrival_ns,
-                        duration_ns: 0,
-                        capture_ns: arrival_ns,
-                        arrival_ns,
-                        keyframe: false,
-                        ..FrameTiming::default()
-                    },
-                    sequence: seq,
-                    meta: Default::default(),
-                };
-                seq += 1;
-                out.push(PipelinePacket::DataFrame(frame)).await?;
-            }
-            self.state = None; // stops the stream
-            out.push(PipelinePacket::Eos).await?;
-            Ok(seq)
+            let receiver = self.receiver.take().ok_or(G2gError::NotConfigured)?;
+            let state = self.state.take().ok_or(G2gError::NotConfigured)?;
+            let watchdog = IdleWatchdog::spawn(state.sender.clone(), DEVICE_IDLE_LIMIT)?;
+            let stop_device = move || {
+                watchdog.stop();
+                drop(state);
+            };
+            let settings = VideoCaptureSettings {
+                clock_sync: self.clock_sync.clone(),
+                period_ns: 0,
+                frame_limit: self.target_buffers,
+                cv_output: self.cv_output,
+            };
+            run_video_capture(receiver, settings, out, stop_device).await
         })
     }
 }

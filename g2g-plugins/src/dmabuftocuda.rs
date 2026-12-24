@@ -23,6 +23,7 @@ use crate::cuda_driver_ffi::{self as ffi, check};
 use crate::cudadeviceid::{
     get_cuda_device_id, set_cuda_device_id, CUDA_DEVICE_ID_PROP, DEFAULT_CUDA_DEVICE_ID,
 };
+use crate::dmabufimport::DmaBufImportCache;
 
 // EGL_EXT_platform_device
 const EGL_PLATFORM_DEVICE_EXT: egl::Enum = 0x313F;
@@ -61,27 +62,11 @@ fn egl_error(what: &str, error: impl core::fmt::Debug) -> G2gError {
     G2gError::Hardware(HardwareError::Other)
 }
 
-// bounds the images kept for buffers the producer has since freed
-const MAX_REGISTERED_IMAGES: usize = 16;
-
+#[derive(Clone, Copy)]
 struct RegisteredImage {
-    inode: u64,
     image: egl::Image,
     resource: ffi::CuGraphicsResource,
     array: usize,
-}
-
-fn dmabuf_inode(dmabuf: &OwnedDmaBuf) -> Result<u64, G2gError> {
-    let mut status = core::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `status` has room for one stat and the fd stays open for the call.
-    if unsafe { libc::fstat(dmabuf.as_raw(), status.as_mut_ptr()) } != 0 {
-        return Err(egl_error(
-            "reading the dma-buf's inode",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: fstat filled `status` when it returned 0.
-    Ok(unsafe { status.assume_init() }.st_ino)
 }
 
 struct ImportGpu {
@@ -90,8 +75,7 @@ struct ImportGpu {
     device: Arc<CudaDevice>,
     stream: CudaStream,
     pool: FramePool,
-    // linux numbers each dma-buf's inode uniquely, so a buffer the producer reuses keeps its registration
-    images: Vec<RegisteredImage>,
+    images: DmaBufImportCache<RegisteredImage>,
 }
 
 // SAFETY: EGL display and image handles and CUDA graphics resources are process-wide, the element pushes its CUDA context before each CUDA call and needs no current EGL context.
@@ -102,14 +86,13 @@ impl core::fmt::Debug for ImportGpu {
         f.debug_struct("ImportGpu")
             .field("device", &self.device)
             .field("pool", &self.pool)
-            .field("registered_images", &self.images.len())
             .finish_non_exhaustive()
     }
 }
 
 impl Drop for ImportGpu {
     fn drop(&mut self) {
-        for registered in core::mem::take(&mut self.images) {
+        for registered in core::mem::take(&mut self.images).into_imports() {
             self.release(registered);
         }
         let _ = self.egl.terminate(self.display);
@@ -137,7 +120,7 @@ impl ImportGpu {
             device,
             stream,
             pool,
-            images: Vec::new(),
+            images: DmaBufImportCache::new(),
         })
     }
 
@@ -248,29 +231,32 @@ impl ImportGpu {
         width: u32,
         height: u32,
     ) -> Result<usize, G2gError> {
-        let inode = dmabuf_inode(dmabuf)?;
-        if let Some(registered) = self.images.iter().find(|image| image.inode == inode) {
-            return Ok(registered.array);
-        }
-        let image = self.create_image(dmabuf, format, width, height)?;
-        let (resource, array) = match self.register(image) {
-            Ok(registered) => registered,
-            Err(error) => {
-                let _ = self.egl.destroy_image(self.display, image);
-                return Err(error);
-            }
-        };
-        if self.images.len() == MAX_REGISTERED_IMAGES {
-            let oldest = self.images.remove(0);
-            self.release(oldest);
-        }
-        self.images.push(RegisteredImage {
-            inode,
-            image,
-            resource,
-            array,
-        });
-        Ok(array)
+        let size = u64::from(dmabuf.stride) * u64::from(height);
+        let mut images = core::mem::take(&mut self.images);
+        let registered = images.get_or_import(
+            dmabuf,
+            size,
+            || {
+                let image = self.create_image(dmabuf, format, width, height)?;
+                match self.register(image) {
+                    Ok((resource, array)) => Ok(RegisteredImage {
+                        image,
+                        resource,
+                        array,
+                    }),
+                    Err(error) => {
+                        let _ = self.egl.destroy_image(self.display, image);
+                        Err(error)
+                    }
+                }
+            },
+            |oldest| {
+                self.release(oldest);
+                Ok(())
+            },
+        );
+        self.images = images;
+        Ok(registered?.array)
     }
 
     fn import(

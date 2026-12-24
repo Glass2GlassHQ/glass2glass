@@ -96,6 +96,60 @@ pub fn primary_instance() -> wgpu::Instance {
     new_wgpu_instance(descriptor)
 }
 
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(feature = "cuda-wgpu", feature = "dmabuf-wgpu")
+    ),
+    all(target_os = "android", feature = "mediacodec-wgpu")
+))]
+pub(crate) fn new_vulkan_instance() -> wgpu::Instance {
+    let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
+    descriptor.backends = wgpu::Backends::VULKAN;
+    new_wgpu_instance(descriptor)
+}
+
+#[cfg(all(target_os = "linux", feature = "dmabuf-wgpu"))]
+pub(crate) const DMABUF_DEVICE_EXTENSIONS: &[&core::ffi::CStr] = &[
+    ash::khr::external_memory_fd::NAME,
+    ash::ext::external_memory_dma_buf::NAME,
+    // for the optional zero-stall timeline semaphore
+    ash::khr::external_semaphore_fd::NAME,
+];
+
+#[cfg(any(
+    all(
+        target_os = "linux",
+        any(feature = "cuda-wgpu", feature = "dmabuf-wgpu")
+    ),
+    all(target_os = "android", feature = "mediacodec-wgpu")
+))]
+pub(crate) fn open_vulkan_device(
+    adapter: &wgpu::Adapter,
+    descriptor: &wgpu::DeviceDescriptor<'_>,
+    extensions: &'static [&'static core::ffi::CStr],
+) -> Result<(wgpu::Device, wgpu::Queue), G2gError> {
+    // wgpu's `request_device` cannot add vulkan extensions
+    let add_extensions = move |args: wgpu_hal::vulkan::CreateDeviceCallbackArgs<'_, '_, '_>| {
+        args.extensions.extend_from_slice(extensions);
+    };
+    // SAFETY: the hal adapter is only read to open the device, and its guard outlives the call.
+    let open = unsafe {
+        adapter
+            .as_hal::<wgpu_hal::api::Vulkan>()
+            .ok_or(G2gError::Hardware(HardwareError::Other))?
+            .open_with_callback(
+                descriptor.required_features,
+                &descriptor.required_limits,
+                &descriptor.memory_hints,
+                Some(Box::new(add_extensions)),
+            )
+    }
+    .map_err(gpu_err)?;
+    // SAFETY: `open` came from this adapter's hal.
+    unsafe { adapter.create_device_from_hal(open, descriptor) }.map_err(gpu_err)
+}
+
 // None for an adapter missing WebGPU features the GPU elements use, such as a software GL renderer
 pub async fn compliant_adapter(
     instance: &wgpu::Instance,

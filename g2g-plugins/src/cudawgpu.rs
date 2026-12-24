@@ -172,17 +172,7 @@ async fn create_interop_device_inner(full: bool) -> Result<InteropDevice, G2gErr
 /// its adapter has to resolve against every surface built here.
 pub fn vulkan_instance() -> wgpu::Instance {
     static SHARED: std::sync::OnceLock<wgpu::Instance> = std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            crate::gpu::new_wgpu_instance(wgpu::InstanceDescriptor {
-                backends: wgpu::Backends::VULKAN,
-                flags: wgpu::InstanceFlags::default(),
-                memory_budget_thresholds: Default::default(),
-                backend_options: Default::default(),
-                display: None,
-            })
-        })
-        .clone()
+    SHARED.get_or_init(crate::gpu::new_vulkan_instance).clone()
 }
 
 /// Open the FD-external-memory device on an already-chosen adapter.
@@ -191,48 +181,24 @@ async fn open_interop_device(
     adapter: wgpu::Adapter,
     full: bool,
 ) -> Result<InteropDevice, G2gError> {
-    // Open via the hal escape hatch so we can add the FD external-memory device
-    // extension. wgpu-hal fills in the rest of the feature / queue chain.
     let (features, limits) = if full {
         (adapter.features(), adapter.limits())
     } else {
         (wgpu::Features::empty(), wgpu::Limits::default())
     };
-    let memory_hints = wgpu::MemoryHints::default();
-
-    // SAFETY: we only read the hal adapter and immediately open a device from
-    // it; the guard outlives the open call. Backend mismatch yields None.
-    let open = unsafe {
-        let hal_adapter = adapter
-            .as_hal::<wgpu_hal::api::Vulkan>()
-            .ok_or(G2gError::Hardware(HardwareError::Other))?;
-        hal_adapter.open_with_callback(
-            features,
-            &limits,
-            &memory_hints,
-            Some(Box::new(
-                |args: wgpu_hal::vulkan::CreateDeviceCallbackArgs| {
-                    args.extensions.push(ash::khr::external_memory_fd::NAME);
-                    args.extensions.push(ash::khr::external_semaphore_fd::NAME);
-                },
-            )),
-        )
-    }
-    .map_err(gpu_err)?;
-
-    // SAFETY: `open` was produced by this adapter's hal, as required.
-    let (device, queue) = unsafe {
-        adapter.create_device_from_hal(
-            open,
-            &wgpu::DeviceDescriptor {
-                label: Some("cuda-wgpu-interop"),
-                required_features: features,
-                required_limits: limits,
-                ..Default::default()
-            },
-        )
-    }
-    .map_err(gpu_err)?;
+    let (device, queue) = crate::gpu::open_vulkan_device(
+        &adapter,
+        &wgpu::DeviceDescriptor {
+            label: Some("cuda-wgpu-interop"),
+            required_features: features,
+            required_limits: limits,
+            ..Default::default()
+        },
+        &[
+            ash::khr::external_memory_fd::NAME,
+            ash::khr::external_semaphore_fd::NAME,
+        ],
+    )?;
 
     Ok(InteropDevice {
         device,

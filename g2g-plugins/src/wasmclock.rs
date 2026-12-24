@@ -98,7 +98,7 @@ fn performance_now_ms() -> f64 {
 
 /// Await `setTimeout(delay_ms)` as a future. Resolves immediately if there is
 /// no scope to schedule on, so a pipeline never hangs on a missing timer.
-async fn sleep_ms(delay_ms: f64) {
+pub(crate) async fn sleep_ms(delay_ms: f64) {
     let promise = js_sys::Promise::new(&mut |resolve, _reject| {
         match global_scope() {
             Some(scope) => scope.set_timeout(&resolve, delay_ms as i32),
