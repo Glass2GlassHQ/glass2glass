@@ -503,7 +503,7 @@ async fn read_socket<S>(
                 }
             }
             CAMERA_LIST_TAG => {
-                list_arrived.send_replace(Some(with_main_camera(payload)));
+                list_arrived.send_replace(Some(Ok(with_main_camera(payload))));
             }
             MESSAGE_TAG if payload.len() <= MAX_MESSAGE_SIZE => {
                 let queued = messages

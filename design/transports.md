@@ -707,6 +707,7 @@ client that fails before that is dropped. A silent one is kept, since
 frame. Up to 16 clients are kept this way, one for `remotewtsrc`. Once they are
 as many, a new client replaces the oldest after that one's first 5 seconds. A
 sender of another wire version still ends a source without `keep-listening`.
+So does a failed QUIC handshake with `remotewtsrc`.
 
 `remotesrc`, `remotesink`, the WebSocket elements and `serve_ws_stage` take a
 `passphrase` of 10 to 79 characters, SRT's rule. With one set, the connection

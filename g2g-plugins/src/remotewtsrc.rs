@@ -354,12 +354,17 @@ impl PacketTransport for WtTransport {
             let passphrase = self.passphrase.as_ref();
             match &listener.kind {
                 ListenerKind::Bound(endpoint) => {
-                    let open = async |incoming| {
-                        let connected = remotewtio::open_quic(incoming, passphrase).await?;
+                    let accept = async || {
+                        let (incoming, peer) = remotewtio::accept_quic(endpoint).await?;
+                        Ok((remotewtio::accept(incoming).await?, peer))
+                    };
+                    let open = async |session| {
+                        let mut connected = Connected::Quic(Box::new(session));
+                        remotewtio::receive_key(&mut connected, passphrase).await?;
                         self.main_camera(connected, listener).await
                     };
                     // the cameras and channels of this source are on one connection at a time
-                    first_to_open(1, || remotewtio::accept_quic(endpoint), open).await
+                    first_to_open(1, accept, open).await
                 }
                 ListenerKind::Caller {
                     location,

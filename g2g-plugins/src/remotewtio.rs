@@ -203,7 +203,7 @@ impl WtLink {
     }
 }
 
-pub(crate) type SenderCameras = Option<BTreeSet<u8>>;
+pub(crate) type SenderCameras = Option<Result<BTreeSet<u8>, G2gError>>;
 
 async fn check_sender_has(
     camera: u8,
@@ -213,7 +213,10 @@ async fn check_sender_has(
         .wait_for(Option::is_some)
         .await
         .map_err(wt_err)?;
-    let cameras = listed.iter().flatten();
+    let cameras = match &*listed {
+        Some(Err(refusal)) => return Err(refusal.clone()),
+        cameras => cameras.iter().flatten().flatten(),
+    };
     if cameras.clone().any(|&listed| listed == camera) {
         return Ok(());
     }
@@ -1238,11 +1241,13 @@ fn sort_streams(
                 // g2g 0.20 sends no stream header, and its first packet starts with its wire version too
                 [peer, ..] if *peer != WIRE_VERSION => {
                     log_version_mismatch(*peer);
+                    let refusal = G2gError::Network(NetworkFailure::WireVersion);
+                    list_arrived.send_replace(Some(Err(refusal)));
                     return;
                 }
                 [_, VIDEO_STREAM, camera, others @ ..] => {
                     if *camera == MAIN_CAMERA {
-                        list_arrived.send_replace(Some(with_main_camera(others)));
+                        list_arrived.send_replace(Some(Ok(with_main_camera(others))));
                     }
                     match cameras.remove(camera) {
                         Some(found) => {
@@ -1547,7 +1552,11 @@ pub(crate) async fn accept_either(
     let quic = first_to_open(
         CLIENTS_OPENING_AT_ONCE,
         || accept_quic(&listeners.quic),
-        |incoming| open_quic(incoming, passphrase),
+        async |incoming| {
+            let mut connected = Connected::Quic(Box::new(accept(incoming).await?));
+            receive_key(&mut connected, passphrase).await?;
+            Ok(connected)
+        },
     );
     let websocket = first_to_open(
         CLIENTS_OPENING_AT_ONCE,
@@ -1563,15 +1572,6 @@ pub(crate) async fn accept_either(
         connected = quic => connected,
         connected = websocket => connected,
     }
-}
-
-pub(crate) async fn open_quic(
-    incoming: quinn::Incoming,
-    passphrase: Option<&Passphrase>,
-) -> Result<Connected, G2gError> {
-    let mut connected = Connected::Quic(Box::new(accept(incoming).await?));
-    receive_key(&mut connected, passphrase).await?;
-    Ok(connected)
 }
 
 async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<(), G2gError> {
@@ -1590,7 +1590,7 @@ async fn send_key(connected: &mut Connected, passphrase: &Passphrase) -> Result<
     }
 }
 
-async fn receive_key(
+pub(crate) async fn receive_key(
     connected: &mut Connected,
     passphrase: Option<&Passphrase>,
 ) -> Result<(), G2gError> {
@@ -1675,7 +1675,7 @@ fn negotiated_alpn(connection: &Connection) -> Option<Vec<u8>> {
         .protocol
 }
 
-async fn accept(incoming: quinn::Incoming) -> Result<Session, G2gError> {
+pub(crate) async fn accept(incoming: quinn::Incoming) -> Result<Session, G2gError> {
     let connection = incoming.await.map_err(wt_err)?;
     if negotiated_alpn(&connection).as_deref() == Some(RAW_QUIC_ALPN.as_bytes()) {
         return Ok(Session::raw(connection));

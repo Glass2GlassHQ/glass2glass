@@ -36,6 +36,7 @@ use std::time::Duration;
 
 use g2g_core::frame::Frame;
 use g2g_core::runtime::{Observer, SourceLoop};
+use g2g_core::wire::encode_packet;
 use g2g_core::{
     AsyncElement, ByteStreamEncoding, Caps, FrameTiming, G2gError, MultiOutputSink,
     MultiOutputSource, PipelinePacket, PushOutcome,
@@ -233,9 +234,9 @@ fn rtspserversrc_accepts_again_after_a_failed_accept() {
 }
 
 // the only free descriptor goes to the client, so the server that waits for it cannot accept it
-async fn waits_until_it_can_accept(
+async fn waits_until_it_can_accept<C>(
     server: impl Future<Output = String>,
-    connect: impl FnOnce() -> OwnedFd,
+    connect: impl FnOnce() -> C,
 ) -> String {
     let mut server = pin!(server);
     let waiting = tokio::time::timeout(SERVER_TURN, &mut server).await;
@@ -254,10 +255,10 @@ async fn waits_until_it_can_accept(
 }
 
 // writes `bytes`, then the server reads the end of the stream
-fn tcp_client(server: SocketAddr, bytes: &'static [u8]) -> impl FnOnce() -> OwnedFd {
+fn tcp_client(server: SocketAddr, bytes: impl AsRef<[u8]>) -> impl FnOnce() -> OwnedFd {
     move || {
         let mut client = std::net::TcpStream::connect(server).unwrap();
-        client.write_all(bytes).unwrap();
+        client.write_all(bytes.as_ref()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         client.into()
     }
@@ -361,8 +362,19 @@ fn remotesrc_waits_until_it_can_accept() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let source = RemoteSrc::from_listener(listener).unwrap();
-        waits_until_it_can_accept(discover(source), tcp_client(address, b"")).await;
+        let caps = encode_packet(&PipelinePacket::CapsChanged(MPEG_TS)).unwrap();
+        let mut framed = (caps.len() as u32).to_le_bytes().to_vec();
+        framed.extend(caps);
+        let ended = waits_until_it_can_accept(discover(source), tcp_client(address, framed)).await;
+        assert_eq!(ended, format!("Ok({MPEG_TS:?})"));
     });
+}
+
+fn send_websocket_caps(stream: std::net::TcpStream) {
+    use tokio_tungstenite::tungstenite::{client, Message};
+    let caps = encode_packet(&PipelinePacket::CapsChanged(MPEG_TS)).unwrap();
+    let (mut websocket, _) = client("ws://localhost/", stream).unwrap();
+    websocket.send(Message::Binary(caps)).unwrap();
 }
 
 #[test]
@@ -371,7 +383,12 @@ fn remotewssrc_waits_until_it_can_accept() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let source = RemoteWsSrc::from_listener(listener).unwrap();
-        waits_until_it_can_accept(discover(source), tcp_client(address, b"")).await;
+        let sender = || {
+            let client = std::net::TcpStream::connect(address).unwrap();
+            std::thread::spawn(move || send_websocket_caps(client))
+        };
+        let ended = waits_until_it_can_accept(discover(source), sender).await;
+        assert_eq!(ended, format!("Ok({MPEG_TS:?})"));
     });
 }
 
