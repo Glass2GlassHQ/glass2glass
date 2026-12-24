@@ -20,6 +20,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use g2g_core::log::Target;
+#[cfg(feature = "srt")]
+use g2g_core::{G2gError, NetworkFailure};
 
 // libsrt's SRTO_PEERIDLETIMEO default
 pub const PEER_IDLE_TIMEOUT_NS: u64 = 5_000_000_000;
@@ -43,7 +45,10 @@ pub const URQ_CONCLUSION: u32 = 0xFFFF_FFFF; // -1
 pub const URQ_AGREEMENT: u32 = 0xFFFF_FFFE; // -2
                                             // a handshake type at or past this rejects the connection, the excess is the reason
 const URQ_FAILURE_TYPES: u32 = 1000;
-// libsrt's SRT_REJ_UNSECURE, a passphrase or key the listener requires is missing or different
+// libsrt's SRT_REJ_BADSECRET, the caller made its key from another passphrase
+#[cfg(feature = "srt")]
+const REJECT_BAD_SECRET: u32 = URQ_FAILURE_TYPES + 10;
+// libsrt's SRT_REJ_UNSECURE, only one side has a passphrase, or the key has another length
 const REJECT_UNSECURE: u32 = URQ_FAILURE_TYPES + 11;
 // libsrt's SRT_REJX_NOTFOUND, the listener does not serve the stream id
 const REJECT_STREAM_NOT_FOUND: u32 = URQ_FAILURE_TYPES + 1404;
@@ -586,6 +591,42 @@ fn rendezvous_role(own_cookie: u32, peer_cookie: u32) -> Option<RendezvousState>
     Some(RendezvousState::Initiator)
 }
 
+// the keys a side accepts from its peer
+#[cfg(feature = "srt")]
+#[derive(Clone)]
+enum KeyRule {
+    Any,
+    Cleartext,
+    Passphrase(String),
+}
+
+#[cfg(feature = "srt")]
+impl core::fmt::Debug for KeyRule {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            KeyRule::Any => "Any",
+            KeyRule::Cleartext => "Cleartext",
+            KeyRule::Passphrase(_) => "Passphrase(..)",
+        })
+    }
+}
+
+#[cfg(feature = "srt")]
+impl KeyRule {
+    // the stream key in a peer's KM, or the type of the rejection
+    fn stream_key(&self, km: Option<&[u8]>) -> Result<Option<crate::srtcrypto::SrtCrypto>, u32> {
+        match (self, km) {
+            (KeyRule::Any, _) | (KeyRule::Cleartext, None) => Ok(None),
+            (KeyRule::Passphrase(passphrase), Some(km)) => {
+                crate::srtcrypto::SrtCrypto::from_km(km, passphrase)
+                    .map(Some)
+                    .ok_or(REJECT_BAD_SECRET)
+            }
+            (KeyRule::Cleartext, Some(_)) | (KeyRule::Passphrase(_), None) => Err(REJECT_UNSECURE),
+        }
+    }
+}
+
 /// What the handshake driver wants the I/O layer to do after a step.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HandshakeStep {
@@ -620,6 +661,10 @@ pub struct SrtHandshake {
     // a listener answers a caller with another stream id or key length with a rejection
     required_stream_id: Option<String>,
     required_key_length: Option<usize>,
+    #[cfg(feature = "srt")]
+    key_rule: KeyRule,
+    #[cfg(feature = "srt")]
+    refused_key: bool,
     rejection: Option<u32>,
 }
 
@@ -654,6 +699,10 @@ impl SrtHandshake {
             peer_srt_flags: 0,
             required_stream_id: None,
             required_key_length: None,
+            #[cfg(feature = "srt")]
+            key_rule: KeyRule::Any,
+            #[cfg(feature = "srt")]
+            refused_key: false,
             rejection: None,
         }
     }
@@ -695,6 +744,10 @@ impl SrtHandshake {
             peer_srt_flags: 0,
             required_stream_id: None,
             required_key_length: None,
+            #[cfg(feature = "srt")]
+            key_rule: KeyRule::Any,
+            #[cfg(feature = "srt")]
+            refused_key: false,
             rejection: None,
         }
     }
@@ -708,6 +761,26 @@ impl SrtHandshake {
     pub fn admit_only(&mut self, stream_id: Option<String>, key_length: Option<usize>) {
         self.required_stream_id = stream_id;
         self.required_key_length = key_length;
+    }
+
+    // accepts only a peer whose key was made from `passphrase`, or only a cleartext one without it
+    #[cfg(feature = "srt")]
+    pub fn admit_key_from(&mut self, passphrase: Option<String>) {
+        self.key_rule = passphrase.map_or(KeyRule::Cleartext, KeyRule::Passphrase);
+    }
+
+    // the key of the established connection, `None` for cleartext
+    #[cfg(feature = "srt")]
+    pub fn stream_key(&self) -> Result<Option<crate::srtcrypto::SrtCrypto>, G2gError> {
+        self.key_rule
+            .stream_key(self.peer_km())
+            .map_err(|_| G2gError::Network(NetworkFailure::Connect))
+    }
+
+    // a listener rejected a caller over its key
+    #[cfg(feature = "srt")]
+    pub fn refused_key(&self) -> bool {
+        self.refused_key
     }
 
     // the handshake type of the rejection the peer answered with
@@ -949,7 +1022,7 @@ impl SrtHandshake {
         }
     }
 
-    fn refusal(&self, conclusion: &Handshake) -> Option<u32> {
+    fn refusal(&mut self, conclusion: &Handshake) -> Option<u32> {
         if self
             .required_stream_id
             .as_ref()
@@ -963,6 +1036,11 @@ impl SrtHandshake {
             .is_some_and(|required| key_length != Some(required))
         {
             return Some(REJECT_UNSECURE);
+        }
+        #[cfg(feature = "srt")]
+        if let Err(reason) = self.key_rule.stream_key(conclusion.km.as_deref()) {
+            self.refused_key = true;
+            return Some(reason);
         }
         None
     }

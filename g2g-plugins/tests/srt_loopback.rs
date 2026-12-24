@@ -937,3 +937,61 @@ async fn srtsink_calls_a_listener_by_host_name() {
     let sink = sink_with_uri(format!("srt://localhost:{port}"));
     assert_eq!(received_from(&mut src, sink).await, payloads_then_eos());
 }
+
+fn passphrase_property(passphrase: &str) -> PropValue {
+    PropValue::Str(passphrase.into())
+}
+
+#[tokio::test]
+async fn keep_listening_refuses_a_caller_with_the_wrong_key_and_takes_the_next() {
+    const WRONG_PASSPHRASE: &str = "another_srt_passphrase";
+    for (listener_passphrase, caller_passphrase) in [
+        (PASSPHRASE, ""),
+        (PASSPHRASE, WRONG_PASSPHRASE),
+        ("", PASSPHRASE),
+    ] {
+        let (mut src, listener_addr) = listening_source(true);
+        src.set_property("passphrase", passphrase_property(listener_passphrase))
+            .unwrap();
+        let mut log = ReceivedLog {
+            events: Vec::new(),
+            flushed: Arc::default(),
+        };
+        let callers = async {
+            let mut refused = sink_with_uri(format!("srt://{listener_addr}"));
+            for (name, value) in [
+                ("passphrase", passphrase_property(caller_passphrase)),
+                ("auto-reconnect", PropValue::Bool(false)),
+            ] {
+                refused.set_property(name, value).unwrap();
+            }
+            assert_eq!(
+                send_tagged(&mut refused, u8::MAX).await,
+                Err(G2gError::Network(NetworkFailure::Connect)),
+                "the listener rejects {caller_passphrase:?}"
+            );
+            let mut admitted = sink_with_uri(format!("srt://{listener_addr}"));
+            admitted
+                .set_property("passphrase", passphrase_property(listener_passphrase))
+                .unwrap();
+            for tag in 0..=u8::MAX {
+                send_tagged(&mut admitted, tag).await.expect("send");
+                tokio::time::sleep(PAYLOAD_SPACING).await;
+            }
+        };
+        let result = tokio::time::timeout(RUN_TIMEOUT, async {
+            tokio::select! {
+                result = src.run(&mut log) => result,
+                () = callers => panic!("the source never took the second caller"),
+            }
+        })
+        .await
+        .expect("streams within the timeout");
+        assert_eq!(result, Ok(2 * u64::from(PER_CALLER)));
+        let expected: Vec<Received> = (0..2 * PER_CALLER)
+            .map(Received::Data)
+            .chain([Received::Eos])
+            .collect();
+        assert_eq!(log.events, expected);
+    }
+}

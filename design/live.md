@@ -1335,7 +1335,11 @@ never a name. A calling or rendezvous `SrtSrc` with `auto-reconnect` calls again
 failed call or a lost connection, as `SrtSink` does. A listening `SrtSrc` with
 `streamid` or `pbkeylen` set answers a caller with another stream id or key
 length with libsrt's rejection codes (`SRT_REJX_NOTFOUND`, `SRT_REJ_UNSECURE`),
-so a libsrt caller fails at once. A caller that receives a rejection stops
+so a libsrt caller fails at once. A listener of either element also rejects a
+caller with another passphrase (`SRT_REJ_BADSECRET`) or with one where the other
+end has none (`SRT_REJ_UNSECURE`). It then waits for the next caller with
+`keep-listening` (`SrtSrc`) or `auto-reconnect` (`SrtSink`), and fails the run
+without it. A caller that receives a rejection stops
 calling instead of waiting out its 8 s handshake deadline.
 
 On a SHUTDOWN `SrtSrc` delivers the packets TSBPD still holds at once, in

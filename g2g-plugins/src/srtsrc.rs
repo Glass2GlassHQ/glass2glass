@@ -142,6 +142,22 @@ impl SrtSrc {
     }
 }
 
+struct SrtConnection {
+    handshake: SrtHandshake,
+    peer: SocketAddr,
+    crypto: Option<SrtCrypto>,
+}
+
+impl SrtConnection {
+    fn established(handshake: SrtHandshake, peer: SocketAddr) -> Result<Self, G2gError> {
+        Ok(Self {
+            crypto: handshake.stream_key()?,
+            handshake,
+            peer,
+        })
+    }
+}
+
 fn ts_frame(bytes: alloc::vec::Vec<u8>, sequence: u64) -> Frame {
     Frame::from_system_bytes(
         bytes,
@@ -359,7 +375,11 @@ impl SourceLoop for SrtSrc {
             let mut emitted = 0u64;
             let mut first_caller = true;
             loop {
-                let (mut handshake, peer) = match self.connect(&mut socket).await {
+                let SrtConnection {
+                    mut handshake,
+                    peer,
+                    crypto,
+                } = match self.connect(&mut socket).await {
                     Ok(connection) => connection,
                     Err(error) if self.mode != SrtMode::Listener && self.auto_reconnect => {
                         g2g_core::g2g_debug!(
@@ -379,7 +399,7 @@ impl SourceLoop for SrtSrc {
                 }
                 let connected = socket.as_ref().ok_or(G2gError::NotConfigured)?;
                 let end = self
-                    .receive_caller(connected, &mut handshake, peer, out, &mut emitted)
+                    .receive_caller(connected, &mut handshake, peer, crypto, out, &mut emitted)
                     .await?;
                 g2g_core::g2g_debug!(
                     Target::category(LOG_CATEGORY),
@@ -450,11 +470,12 @@ impl SrtSrc {
     async fn connect(
         &self,
         socket: &mut Option<tokio::net::UdpSocket>,
-    ) -> Result<(SrtHandshake, SocketAddr), G2gError> {
+    ) -> Result<SrtConnection, G2gError> {
         let remote = match (self.mode, &self.remote) {
             (SrtMode::Listener, _) => {
                 let listening = socket.as_ref().ok_or(G2gError::NotConfigured)?;
-                return self.accept_caller(listening).await;
+                let (handshake, caller) = self.accept_caller(listening).await?;
+                return SrtConnection::established(handshake, caller);
             }
             (_, Some(remote)) => remote.resolve().await?,
             (_, None) => return Err(G2gError::NotConfigured),
@@ -471,7 +492,7 @@ impl SrtSrc {
         } else {
             self.call(socket, remote).await?
         };
-        Ok((handshake, remote))
+        SrtConnection::established(handshake, remote)
     }
 
     // a key this side makes, sent when it calls or wins the rendezvous contest
@@ -488,13 +509,14 @@ impl SrtSrc {
         remote: SocketAddr,
     ) -> Result<SrtHandshake, G2gError> {
         // a receiver sends no data, so its initial sequence number is never read
-        let handshake = SrtHandshake::new_caller(
+        let mut handshake = SrtHandshake::new_caller(
             SOCKET_ID,
             0,
             self.latency_ms,
             self.stream_id.clone(),
             self.key_material(),
         );
+        handshake.admit_key_from(self.passphrase.clone());
         handshake_with(socket, remote, handshake).await
     }
 
@@ -503,7 +525,7 @@ impl SrtSrc {
         socket: &tokio::net::UdpSocket,
         remote: SocketAddr,
     ) -> Result<SrtHandshake, G2gError> {
-        let handshake = SrtHandshake::new_rendezvous(
+        let mut handshake = SrtHandshake::new_rendezvous(
             SOCKET_ID,
             0,
             self.latency_ms,
@@ -511,6 +533,7 @@ impl SrtSrc {
             self.key_material(),
             unpredictable_cookie(),
         );
+        handshake.admit_key_from(self.passphrase.clone());
         handshake_with(socket, remote, handshake).await
     }
 
@@ -521,7 +544,8 @@ impl SrtSrc {
         let mut handshake =
             SrtHandshake::new_listener(SOCKET_ID, self.latency_ms, unpredictable_cookie());
         handshake.admit_only(self.stream_id.clone(), self.key_size.map(AesKeySize::bytes));
-        let caller = accept_call(socket, &mut handshake).await?;
+        handshake.admit_key_from(self.passphrase.clone());
+        let caller = accept_call(socket, &mut handshake, self.reconnects()).await?;
         Ok((handshake, caller))
     }
 
@@ -548,6 +572,7 @@ impl SrtSrc {
         socket: &tokio::net::UdpSocket,
         handshake: &mut SrtHandshake,
         peer: SocketAddr,
+        crypto: Option<SrtCrypto>,
         out: &mut dyn OutputSink,
         emitted: &mut u64,
     ) -> Result<CallerEnd, G2gError> {
@@ -559,13 +584,7 @@ impl SrtSrc {
         if handshake.peer_marks_retransmissions() {
             receiver.set_loss_max_ttl(self.loss_max_ttl);
         }
-        // Derive the shared stream key from the caller's KM and our passphrase.
-        if let Some(pass) = &self.passphrase {
-            let km = handshake
-                .peer_km()
-                .ok_or(G2gError::Network(NetworkFailure::Connect))?;
-            let crypto =
-                SrtCrypto::from_km(km, pass).ok_or(G2gError::Network(NetworkFailure::Connect))?;
+        if let Some(crypto) = crypto {
             receiver.set_crypto(crypto);
         }
         let mut buf = [0u8; RECV_BUF];

@@ -334,12 +334,13 @@ impl SrtSink {
             .map(|(c, pass)| c.build_km(pass, KM_KK_EVEN));
 
         let mut hs = self.new_handshake(km);
+        hs.admit_key_from(self.passphrase.clone());
         // a caller fails at once on a refused port, a rendezvous peer may come up later
         if let (SrtMode::Caller, Some(remote)) = (self.mode, remote) {
             socket.connect(remote).await.map_err(io_err)?;
         }
         let peer = match remote {
-            None => accept_call(&socket, &mut hs).await?,
+            None => accept_call(&socket, &mut hs, self.auto_reconnect).await?,
             Some(remote) => {
                 if let Err(error) = complete_handshake(&socket, remote, &mut hs).await {
                     if let Some(rejection) = hs.rejection() {
@@ -355,16 +356,9 @@ impl SrtSink {
         };
         socket.connect(peer).await.map_err(io_err)?;
         // the peer's KM carries the key of the caller, or of the rendezvous initiator
-        let crypto = match (self.mode, &self.passphrase) {
-            (SrtMode::Caller, _) | (_, None) => crypto,
-            (_, Some(passphrase)) => {
-                let km = hs
-                    .peer_km()
-                    .ok_or(G2gError::Network(NetworkFailure::Connect))?;
-                let crypto = SrtCrypto::from_km(km, passphrase)
-                    .ok_or(G2gError::Network(NetworkFailure::Connect))?;
-                Some(crypto)
-            }
+        let crypto = match self.mode {
+            SrtMode::Caller => crypto,
+            SrtMode::Listener | SrtMode::Rendezvous => hs.stream_key()?,
         };
         self.connected_at_ns = g2g_core::metrics::monotonic_ns();
         self.last_peer_packet_ns = self.connected_at_ns;
@@ -590,6 +584,7 @@ pub(crate) fn unpredictable_cookie() -> u32 {
 pub(crate) async fn accept_call(
     socket: &tokio::net::UdpSocket,
     handshake: &mut SrtHandshake,
+    waits_after_refused_key: bool,
 ) -> Result<SocketAddr, G2gError> {
     let mut buf = [0u8; 2048];
     loop {
@@ -600,6 +595,9 @@ pub(crate) async fn accept_call(
         }
         if step.established {
             return Ok(from);
+        }
+        if handshake.refused_key() && !waits_after_refused_key {
+            return Err(G2gError::Network(NetworkFailure::Connect));
         }
     }
 }
