@@ -1249,6 +1249,8 @@ pub struct SrtReceiver {
     /// seq -> (payload, sender packet timestamp in microseconds).
     pending: alloc::collections::BTreeMap<u32, (Vec<u8>, u32)>,
     max_seen: u32,
+    // the last packet that was too far ahead for the empty receive buffer
+    far_ahead: Option<u32>,
     /// TSBPD target latency in microseconds (the held buffering delay); `None`
     /// delivers in order with no timing gate.
     tsbpd_latency_us: Option<u32>,
@@ -1349,6 +1351,7 @@ impl SrtReceiver {
             have_base: false,
             pending: alloc::collections::BTreeMap::new(),
             max_seen: 0,
+            far_ahead: None,
             tsbpd_latency_us: None,
             tsbpd_anchor: None,
             tsbpd_drift: TsbpdDrift::default(),
@@ -1428,7 +1431,22 @@ impl SrtReceiver {
         }
         // libsrt drops a packet with no room in its receive buffer, a far-ahead sequence would otherwise move delivery past every real packet
         if seq_distance(pkt.seq, self.next_deliver) >= FLOW_WINDOW_PACKETS {
-            return Vec::new();
+            let previous = pkt.seq.wrapping_sub(1) & SEQUENCE_MASK;
+            // libsrt breaks the connection when nothing is buffered, since no packet is ever delivered again
+            let sender_moved_on = self.pending.is_empty() && self.far_ahead == Some(previous);
+            if !sender_moved_on {
+                self.far_ahead = Some(pkt.seq);
+                return Vec::new();
+            }
+            g2g_core::g2g_debug!(
+                Target::category(RECEIVER_LOG_CATEGORY),
+                "lost {} packets, more than the receive buffer, going on at seq {previous}",
+                seq_distance(previous, self.next_deliver)
+            );
+            self.next_deliver = previous;
+            self.max_seen = previous.wrapping_sub(1) & SEQUENCE_MASK;
+            self.held_losses.clear();
+            self.far_ahead = None;
         }
         let tolerance = self.reorder_tolerance;
         let first_gap_seq = (self.max_seen + 1) & SEQUENCE_MASK;
@@ -2767,6 +2785,32 @@ mod tests {
             "the next real packet still follows on"
         );
         assert_eq!(receiver.available_buffer(), FLOW_WINDOW_PACKETS - 2);
+    }
+
+    #[test]
+    fn delivery_goes_on_past_a_loss_larger_than_the_receive_buffer() {
+        const LAST_BEFORE: u32 = SEQUENCE_MASK - 100;
+        const FIRST_AFTER: u32 = FLOW_WINDOW_PACKETS;
+        const LATENCY_US: u32 = 100;
+        let mut receiver = SrtReceiver::new();
+        receiver.set_tsbpd(LATENCY_US);
+        let mut now_us = 0;
+        receiver.on_data(packet(LAST_BEFORE, false));
+        receiver.take_ready_at(now_us);
+        now_us += u64::from(LATENCY_US);
+        assert_eq!(receiver.take_ready_at(now_us).len(), 1);
+        // one packet far ahead may be a stray, the packet after it is not
+        assert!(receiver.on_data(packet(FIRST_AFTER, false)).is_empty());
+        assert!(receiver.missing().is_empty());
+        assert_eq!(
+            receiver.on_data(packet(FIRST_AFTER + 1, false)),
+            [FIRST_AFTER],
+            "the packet that showed the jump is asked for again"
+        );
+        receiver.on_data(packet(FIRST_AFTER, true));
+        now_us += u64::from(LATENCY_US);
+        assert_eq!(receiver.take_ready_at(now_us).len(), 2);
+        assert_eq!(receiver.ack_seq(), Some(FIRST_AFTER + 2));
     }
 
     #[test]

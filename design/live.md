@@ -1286,7 +1286,10 @@ only light ACKs stops sending after one window.
 `SrtReceiver` drops what a live sender has given up on, as libsrt's receiver
 does with TLPKTDROP: once a packet past a gap is due under TSBPD, it is released
 and the missing packets before it are dropped. A DROPREQ that covers the
-delivery cursor moves the cursor past the dropped range. TSBPD times are computed
+delivery cursor moves the cursor past the dropped range. A loss of 8192 packets
+or more, the whole receive buffer, leaves nothing buffered and every later packet
+out of range. libsrt breaks the connection there, and `SrtReceiver` goes on from
+the first two far packets in a row, so one stray packet moves nothing. TSBPD times are computed
 from the 32-bit microsecond sender timestamp relative to the last released
 packet, so the 71-minute wrap does not make every later packet due at once, and
 the local time since that packet picks how many wraps a pause in data crossed.
