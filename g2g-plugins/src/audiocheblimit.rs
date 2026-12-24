@@ -16,20 +16,14 @@
 //! transfer function with less coefficient spread. Filter state is per channel
 //! and is cleared on `Flush` and on any property change.
 
-use core::future::Future;
-use core::pin::Pin;
-
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    AsyncElement, ElementMetadata, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
     PropertySpec,
 };
 
-use crate::audiofx::{self, IirCascade, LimitMode};
+use crate::audiofx::{self, FilterStream, IirCascade, LimitMode, SampleFilter};
 
 const DEFAULT_CUTOFF: f64 = 0.0;
 const CUTOFF_MIN: f64 = 0.0;
@@ -66,13 +60,7 @@ pub struct AudioChebLimit {
     kind: u8,
     ripple_db: f64,
     cascade: IirCascade,
-    format: AudioFormat,
-    channels: usize,
-    sample_rate: u32,
-    caps: Option<Caps>,
-    last_caps: Option<Caps>,
-    emitted: u64,
-    scratch: audiofx::PcmScratch,
+    stream: FilterStream,
 }
 
 impl Default for AudioChebLimit {
@@ -90,13 +78,7 @@ impl AudioChebLimit {
             kind: DEFAULT_TYPE as u8,
             ripple_db: DEFAULT_RIPPLE_DB,
             cascade: IirCascade::default(),
-            format: AudioFormat::PcmS16Le,
-            channels: 0,
-            sample_rate: 0,
-            caps: None,
-            last_caps: None,
-            emitted: 0,
-            scratch: audiofx::PcmScratch::default(),
+            stream: FilterStream::default(),
         }
     }
 
@@ -132,114 +114,50 @@ impl AudioChebLimit {
     }
 
     fn rebuild(&mut self) {
-        if self.sample_rate == 0 {
+        if self.stream.sample_rate == 0 {
             return;
         }
         self.cascade = audiofx::cheb_limit_filter(
             self.mode,
             self.cutoff,
-            self.sample_rate,
+            self.stream.sample_rate,
             audiofx::ChebSettings {
                 kind: self.kind,
                 poles: self.poles,
                 ripple_db: self.ripple_db,
-                channels: self.channels,
+                channels: self.stream.channels,
             },
         );
     }
 
-    fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
-        let (format, channels, rate) = audiofx::accept_audio(caps, None)?;
-        self.format = format;
-        self.caps = Some(caps.clone());
-        if (self.channels, self.sample_rate) != (channels, rate) {
-            self.channels = channels;
-            self.sample_rate = rate;
-            self.rebuild();
-        }
-        Ok(())
-    }
-
     /// The cascade's magnitude response at `frequency`, for tests and tuning.
     pub fn response_at(&self, frequency: f64) -> f64 {
-        let w = core::f64::consts::TAU * frequency / self.sample_rate.max(1) as f64;
+        let w = core::f64::consts::TAU * frequency / self.stream.sample_rate.max(1) as f64;
         self.cascade
             .magnitude(crate::mathf::cos(w), crate::mathf::sin(w))
     }
 }
 
+impl SampleFilter for AudioChebLimit {
+    fn stream(&mut self) -> &mut FilterStream {
+        &mut self.stream
+    }
+
+    fn shape_changed(&mut self) {
+        self.rebuild();
+    }
+
+    fn apply(&mut self, samples: &mut [f32]) {
+        self.cascade.run(samples);
+    }
+
+    fn reset(&mut self) {
+        self.cascade.reset();
+    }
+}
+
 impl AsyncElement for AudioChebLimit {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        audiofx::accept_audio(upstream_caps, None)?;
-        Ok(upstream_caps.clone())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        audiofx::passthrough_constraint(None)
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.configure(absolute_caps)?;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
-                    let element = g2g_core::log::short_type_name::<Self>();
-                    let cascade = &mut self.cascade;
-                    let frame =
-                        self.scratch
-                            .transform_frame(frame, self.format, element, |samples| {
-                                cascade.run(samples)
-                            })?;
-
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                        self.last_caps = Some(caps);
-                    }
-                    let out_frame = Frame {
-                        domain: frame.domain,
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    self.configure(&c)?;
-                }
-                PipelinePacket::Flush => {
-                    self.cascade.reset();
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
+    audiofx::sample_filter_hooks!();
 
     fn properties(&self) -> &'static [PropertySpec] {
         AUDIOCHEBLIMIT_PROPS
@@ -312,12 +230,14 @@ static AUDIOCHEBLIMIT_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for AudioChebLimit {
     fn pad_templates() -> Vec<PadTemplate> {
-        audiofx::pad_templates(None)
+        audiofx::pad_templates(Self::CHANNELS)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use g2g_core::{AudioFormat, Caps};
+
     use super::*;
 
     fn configured(mode: LimitMode, cutoff: f64) -> AudioChebLimit {
@@ -326,7 +246,7 @@ mod tests {
             .with_cutoff(cutoff)
             .with_poles(4)
             .with_ripple(0.5);
-        e.configure(&Caps::Audio {
+        e.configure_pipeline(&Caps::Audio {
             format: AudioFormat::PcmF32Le,
             channels: 1,
             sample_rate: 48_000,

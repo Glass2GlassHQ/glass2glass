@@ -11,20 +11,14 @@
 //! stream takes the same transfer function rather than the reference's integer
 //! path, which folds the sample around -1 instead of 0.
 
-use core::future::Future;
-use core::pin::Pin;
-
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    AsyncElement, ElementMetadata, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
     PropertySpec,
 };
 
-use crate::audiofx;
+use crate::audiofx::{self, FilterStream, SampleFilter};
 
 /// `degree` 0 is a pass-through, matching the reference's default.
 const DEFAULT_DEGREE: f64 = 0.0;
@@ -47,11 +41,7 @@ pub(crate) fn invert_sample(sample: f32, degree: f64) -> f32 {
 #[derive(Debug)]
 pub struct AudioInvert {
     degree: f64,
-    format: AudioFormat,
-    caps: Option<Caps>,
-    last_caps: Option<Caps>,
-    emitted: u64,
-    scratch: audiofx::PcmScratch,
+    stream: FilterStream,
 }
 
 impl Default for AudioInvert {
@@ -64,11 +54,7 @@ impl AudioInvert {
     pub fn new() -> Self {
         Self {
             degree: DEFAULT_DEGREE,
-            format: AudioFormat::PcmS16Le,
-            caps: None,
-            last_caps: None,
-            emitted: 0,
-            scratch: audiofx::PcmScratch::default(),
+            stream: FilterStream::default(),
         }
     }
 
@@ -76,88 +62,22 @@ impl AudioInvert {
         self.degree = degree.clamp(DEGREE_MIN, DEGREE_MAX);
         self
     }
+}
 
-    fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
-        let (format, _, _) = audiofx::accept_audio(caps, None)?;
-        self.format = format;
-        self.caps = Some(caps.clone());
-        Ok(())
+impl SampleFilter for AudioInvert {
+    fn stream(&mut self) -> &mut FilterStream {
+        &mut self.stream
+    }
+
+    fn apply(&mut self, samples: &mut [f32]) {
+        for sample in samples.iter_mut() {
+            *sample = invert_sample(*sample, self.degree);
+        }
     }
 }
 
 impl AsyncElement for AudioInvert {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        audiofx::accept_audio(upstream_caps, None)?;
-        Ok(upstream_caps.clone())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        audiofx::passthrough_constraint(None)
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.configure(absolute_caps)?;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
-                    let element = g2g_core::log::short_type_name::<Self>();
-                    let degree = self.degree;
-                    let frame =
-                        self.scratch
-                            .transform_frame(frame, self.format, element, |samples| {
-                                for sample in samples.iter_mut() {
-                                    *sample = invert_sample(*sample, degree);
-                                }
-                            })?;
-
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                        self.last_caps = Some(caps);
-                    }
-                    let out_frame = Frame {
-                        domain: frame.domain,
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    self.configure(&c)?;
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
+    audiofx::sample_filter_hooks!();
 
     fn properties(&self) -> &'static [PropertySpec] {
         AUDIOINVERT_PROPS
@@ -198,7 +118,7 @@ static AUDIOINVERT_PROPS: &[PropertySpec] = &[PropertySpec::new(
 
 impl PadTemplates for AudioInvert {
     fn pad_templates() -> Vec<PadTemplate> {
-        audiofx::pad_templates(None)
+        audiofx::pad_templates(Self::CHANNELS)
     }
 }
 

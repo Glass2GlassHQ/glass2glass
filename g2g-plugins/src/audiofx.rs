@@ -29,6 +29,7 @@ use crate::fft::FftPlan;
 use crate::fifobuffer::FifoBuffer;
 use crate::mathf;
 use crate::pcm_passthrough;
+use crate::videofx::FrameOutput;
 
 /// The sample formats the audiofx filters handle directly.
 pub(crate) const AUDIOFX_FORMATS: [AudioFormat; 2] = [AudioFormat::PcmS16Le, AudioFormat::PcmF32Le];
@@ -117,6 +118,129 @@ impl PcmScratch {
         Ok(frame)
     }
 }
+
+// what a `SampleFilter` keeps between frames
+#[derive(Debug, Default)]
+pub(crate) struct FilterStream {
+    caps: Option<Caps>,
+    pub(crate) channels: usize,
+    pub(crate) sample_rate: u32,
+    output: FrameOutput,
+    scratch: PcmScratch,
+}
+
+/// A filter that changes samples in place and keeps the caps. Its
+/// `AsyncElement` impl takes the hooks from `sample_filter_hooks`.
+pub(crate) trait SampleFilter {
+    /// The only channel count the filter works on, or `None` for any.
+    const CHANNELS: Option<u8> = None;
+
+    fn stream(&mut self) -> &mut FilterStream;
+
+    /// The channel count or the sample rate in [`FilterStream`] is a new one.
+    fn shape_changed(&mut self) {}
+
+    fn apply(&mut self, samples: &mut [f32]);
+
+    /// Drop the filter state on a flush.
+    fn reset(&mut self) {}
+}
+
+pub(crate) fn configure_filter<F: SampleFilter>(
+    filter: &mut F,
+    caps: &Caps,
+) -> Result<(), G2gError> {
+    let (_, channels, sample_rate) = accept_audio(caps, F::CHANNELS)?;
+    let stream = filter.stream();
+    stream.caps = Some(caps.clone());
+    if (stream.channels, stream.sample_rate) != (channels, sample_rate) {
+        stream.channels = channels;
+        stream.sample_rate = sample_rate;
+        filter.shape_changed();
+    }
+    Ok(())
+}
+
+pub(crate) async fn drive_filter<F: SampleFilter>(
+    filter: &mut F,
+    packet: PipelinePacket,
+    out: &mut dyn OutputSink,
+) -> Result<(), G2gError> {
+    match packet {
+        PipelinePacket::DataFrame(frame) => {
+            let stream = filter.stream();
+            let caps = stream.caps.clone().ok_or(G2gError::NotConfigured)?;
+            let (format, ..) = accept_audio(&caps, F::CHANNELS)?;
+            let mut scratch = core::mem::take(&mut stream.scratch);
+            let element = g2g_core::log::short_type_name::<F>();
+            let filtered =
+                scratch.transform_frame(frame, format, element, |samples| filter.apply(samples));
+            let stream = filter.stream();
+            stream.scratch = scratch;
+            let frame = filtered?;
+            stream
+                .output
+                .send_frame(caps, frame.domain, frame.timing, out)
+                .await
+        }
+        PipelinePacket::CapsChanged(caps) => configure_filter(filter, &caps),
+        other => {
+            if matches!(other, PipelinePacket::Flush) {
+                filter.reset();
+            }
+            filter.stream().output.forward(other, out).await
+        }
+    }
+}
+
+/// The `AsyncElement` items every [`SampleFilter`] shares.
+macro_rules! sample_filter_hooks {
+    () => {
+        type ProcessFuture<'a>
+            = core::pin::Pin<
+            alloc::boxed::Box<
+                dyn core::future::Future<Output = Result<(), g2g_core::G2gError>> + 'a,
+            >,
+        >
+        where
+            Self: 'a;
+
+        /// Reads host memory, so it takes system frames only. The allocation
+        /// cascade turns that into a download demand on a GPU producer.
+        fn input_domains(&self) -> g2g_core::memory::DomainSet {
+            g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
+        }
+
+        fn intercept_caps(
+            &self,
+            upstream_caps: &g2g_core::Caps,
+        ) -> Result<g2g_core::Caps, g2g_core::G2gError> {
+            $crate::audiofx::accept_audio(upstream_caps, Self::CHANNELS)?;
+            Ok(upstream_caps.clone())
+        }
+
+        fn caps_constraint_as_transform(&self) -> g2g_core::CapsConstraint<'_> {
+            $crate::audiofx::passthrough_constraint(Self::CHANNELS)
+        }
+
+        fn configure_pipeline(
+            &mut self,
+            absolute_caps: &g2g_core::Caps,
+        ) -> Result<g2g_core::ConfigureOutcome, g2g_core::G2gError> {
+            $crate::audiofx::configure_filter(self, absolute_caps)?;
+            Ok(g2g_core::ConfigureOutcome::Accepted)
+        }
+
+        fn process<'a>(
+            &'a mut self,
+            packet: g2g_core::PipelinePacket,
+            out: &'a mut dyn g2g_core::OutputSink,
+        ) -> Self::ProcessFuture<'a> {
+            alloc::boxed::Box::pin($crate::audiofx::drive_filter(self, packet, out))
+        }
+    };
+}
+pub(crate) use sample_filter_hooks;
 
 // rounds half away from zero (core has no f64::round), then clamps into the i16 range
 pub(crate) fn saturate_i16(value: f64) -> i16 {

@@ -12,20 +12,14 @@
 //! reference is S16-only and clamps to the integer range; every g2g audiofx
 //! filter works in f32, so the saturation lands at +-1 instead.
 
-use core::future::Future;
-use core::pin::Pin;
-
-use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use g2g_core::frame::Frame;
 use g2g_core::{
-    AsyncElement, AudioFormat, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError,
-    OutputSink, PadTemplate, PadTemplates, PipelinePacket, PropError, PropKind, PropValue,
+    AsyncElement, ElementMetadata, PadTemplate, PadTemplates, PropError, PropKind, PropValue,
     PropertySpec,
 };
 
-use crate::audiofx;
+use crate::audiofx::{self, FilterStream, SampleFilter};
 
 /// There is nothing to cross-mix outside a stereo pair.
 const CHANNEL_MIX_CHANNELS: u8 = 2;
@@ -54,11 +48,7 @@ pub struct AudioChannelMix {
     left_to_right: f64,
     right_to_left: f64,
     right_to_right: f64,
-    format: AudioFormat,
-    caps: Option<Caps>,
-    last_caps: Option<Caps>,
-    emitted: u64,
-    scratch: audiofx::PcmScratch,
+    stream: FilterStream,
 }
 
 impl Default for AudioChannelMix {
@@ -74,11 +64,7 @@ impl AudioChannelMix {
             left_to_right: DEFAULT_CROSS_GAIN,
             right_to_left: DEFAULT_CROSS_GAIN,
             right_to_right: DEFAULT_STRAIGHT_GAIN,
-            format: AudioFormat::PcmS16Le,
-            caps: None,
-            last_caps: None,
-            emitted: 0,
-            scratch: audiofx::PcmScratch::default(),
+            stream: FilterStream::default(),
         }
     }
 
@@ -101,16 +87,16 @@ impl AudioChannelMix {
         self.right_to_right = gain;
         self
     }
+}
 
-    fn configure(&mut self, caps: &Caps) -> Result<(), G2gError> {
-        let (format, _, _) = audiofx::accept_audio(caps, Some(CHANNEL_MIX_CHANNELS))?;
-        self.format = format;
-        self.caps = Some(caps.clone());
-        Ok(())
+impl SampleFilter for AudioChannelMix {
+    const CHANNELS: Option<u8> = Some(CHANNEL_MIX_CHANNELS);
+
+    fn stream(&mut self) -> &mut FilterStream {
+        &mut self.stream
     }
 
-    /// Mix one interleaved stereo buffer in place.
-    fn mix(&self, samples: &mut [f32]) {
+    fn apply(&mut self, samples: &mut [f32]) {
         for pair in samples
             .as_chunks_mut::<{ CHANNEL_MIX_CHANNELS as usize }>()
             .0
@@ -125,77 +111,7 @@ impl AudioChannelMix {
 }
 
 impl AsyncElement for AudioChannelMix {
-    type ProcessFuture<'a>
-        = Pin<Box<dyn Future<Output = Result<(), G2gError>> + 'a>>
-    where
-        Self: 'a;
-
-    /// Reads host memory, so it takes system frames only. The allocation
-    /// cascade turns that into a download demand on a GPU producer.
-    fn input_domains(&self) -> g2g_core::memory::DomainSet {
-        g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
-    }
-
-    fn intercept_caps(&self, upstream_caps: &Caps) -> Result<Caps, G2gError> {
-        audiofx::accept_audio(upstream_caps, Some(CHANNEL_MIX_CHANNELS))?;
-        Ok(upstream_caps.clone())
-    }
-
-    fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
-        audiofx::passthrough_constraint(Some(CHANNEL_MIX_CHANNELS))
-    }
-
-    fn configure_pipeline(&mut self, absolute_caps: &Caps) -> Result<ConfigureOutcome, G2gError> {
-        self.configure(absolute_caps)?;
-        Ok(ConfigureOutcome::Accepted)
-    }
-
-    fn process<'a>(
-        &'a mut self,
-        packet: PipelinePacket,
-        out: &'a mut dyn OutputSink,
-    ) -> Self::ProcessFuture<'a> {
-        Box::pin(async move {
-            match packet {
-                PipelinePacket::DataFrame(frame) => {
-                    let caps = self.caps.clone().ok_or(G2gError::NotConfigured)?;
-                    let element = g2g_core::log::short_type_name::<Self>();
-                    let mut scratch = core::mem::take(&mut self.scratch);
-                    let filtered =
-                        scratch.transform_frame(frame, self.format, element, |samples| {
-                            self.mix(samples)
-                        });
-                    self.scratch = scratch;
-                    let frame = filtered?;
-
-                    if self.last_caps.as_ref() != Some(&caps) {
-                        out.push(PipelinePacket::CapsChanged(caps.clone())).await?;
-                        self.last_caps = Some(caps);
-                    }
-                    let out_frame = Frame {
-                        domain: frame.domain,
-                        timing: frame.timing,
-                        sequence: self.emitted,
-                        meta: Default::default(),
-                    };
-                    self.emitted += 1;
-                    out.push(PipelinePacket::DataFrame(out_frame)).await?;
-                }
-                PipelinePacket::CapsChanged(c) => {
-                    self.configure(&c)?;
-                }
-                PipelinePacket::Flush => {
-                    self.last_caps = None;
-                    out.push(PipelinePacket::Flush).await?;
-                }
-                PipelinePacket::Eos => {}
-                other => {
-                    out.push(other).await?;
-                }
-            }
-            Ok(())
-        })
-    }
+    audiofx::sample_filter_hooks!();
 
     fn properties(&self) -> &'static [PropertySpec] {
         AUDIOCHANNELMIX_PROPS
@@ -266,12 +182,14 @@ static AUDIOCHANNELMIX_PROPS: &[PropertySpec] = &[
 
 impl PadTemplates for AudioChannelMix {
     fn pad_templates() -> Vec<PadTemplate> {
-        audiofx::pad_templates(Some(CHANNEL_MIX_CHANNELS))
+        audiofx::pad_templates(Self::CHANNELS)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use g2g_core::{AudioFormat, Caps, G2gError};
+
     use super::*;
 
     fn stereo() -> Caps {
@@ -286,9 +204,9 @@ mod tests {
     #[test]
     fn the_default_mix_is_the_identity() {
         let mut element = AudioChannelMix::new();
-        element.configure(&stereo()).unwrap();
+        element.configure_pipeline(&stereo()).unwrap();
         let mut samples = [0.25f32, -0.5];
-        element.mix(&mut samples);
+        element.apply(&mut samples);
         assert_eq!(samples, [0.25, -0.5]);
     }
 
@@ -299,18 +217,18 @@ mod tests {
             .with_left_to_right(1.0)
             .with_right_to_left(1.0)
             .with_right_to_right(0.0);
-        element.configure(&stereo()).unwrap();
+        element.configure_pipeline(&stereo()).unwrap();
         let mut samples = [0.25f32, -0.5];
-        element.mix(&mut samples);
+        element.apply(&mut samples);
         assert_eq!(samples, [-0.5, 0.25]);
     }
 
     #[test]
     fn a_mix_past_full_scale_saturates() {
         let mut element = AudioChannelMix::new().with_right_to_left(1.0);
-        element.configure(&stereo()).unwrap();
+        element.configure_pipeline(&stereo()).unwrap();
         let mut samples = [0.75f32, 0.75];
-        element.mix(&mut samples);
+        element.apply(&mut samples);
         assert_eq!(samples[0], 1.0);
     }
 
@@ -324,7 +242,7 @@ mod tests {
             channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
         };
         assert_eq!(
-            element.configure(&mono).unwrap_err(),
+            element.configure_pipeline(&mono).unwrap_err(),
             G2gError::CapsMismatch
         );
     }
