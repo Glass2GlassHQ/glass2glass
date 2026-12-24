@@ -42,7 +42,7 @@ use g2g_core::{
     PropValue, PropertySpec, ANY_SAMPLE_RATE,
 };
 
-use crate::audioconvert::{pcm_formats, read_sample, write_sample};
+use crate::audioconvert::{pcm_formats, read_sample, whole_frames, write_sample};
 use crate::pcm_passthrough::declared_layout;
 
 // bytes one interleaved sample of every channel takes
@@ -539,9 +539,7 @@ impl AudioResample {
         let bytes = in_format.bytes_per_sample().ok_or(G2gError::CapsMismatch)?;
         let ch = in_channels as usize;
         let in_frame = bytes * ch;
-        if in_frame == 0 || !src.len().is_multiple_of(in_frame) {
-            return Err(G2gError::CapsMismatch);
-        }
+        let src = whole_frames(src, in_frame, g2g_core::log::short_type_name::<Self>())?;
         let n = src.len() / in_frame;
         if n == 0 {
             return Ok(Vec::new().into_boxed_slice());
@@ -1075,14 +1073,21 @@ mod tests {
     }
 
     #[test]
-    fn ragged_input_fails_loud() {
+    fn ragged_input_loses_its_incomplete_frame() {
         let mut r = AudioResample::new(48_000);
         r.configure_pipeline(&audio(AudioFormat::PcmS16Le, 2, 44_100))
             .unwrap();
-        // 3 bytes is not a whole s16 stereo frame (4 bytes).
+        // 7 bytes are one s16 stereo frame (4 bytes) and part of a second.
         assert_eq!(
-            r.resample(&[0, 0, 0], AudioFormat::PcmS16Le, 2, 44_100, 48_000),
-            Err(G2gError::CapsMismatch)
+            r.resample(
+                &[1, 0, 2, 0, 3, 0, 4],
+                AudioFormat::PcmS16Le,
+                2,
+                48_000,
+                48_000
+            )
+            .as_deref(),
+            Ok([1, 0, 2, 0].as_slice())
         );
     }
 }

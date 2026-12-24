@@ -12,7 +12,7 @@ mod registered_elements;
 use collect_sink::CollectSink;
 use g2g_core::element::DynAsyncElement;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
-use g2g_core::{AudioFormat, MultiInputElement};
+use g2g_core::{AudioFormat, MultiInputElement, PropValue};
 use g2g_plugins::audiointerleave::AudioInterleave;
 use g2g_plugins::registry::default_registry;
 use registered_elements::audio_caps;
@@ -44,7 +44,14 @@ fn push(element: &mut dyn DynAsyncElement, sink: &mut CollectSink, packet: Pipel
 }
 
 fn output(name: &str, buffers: &[Vec<u8>]) -> Vec<u8> {
+    output_with(name, &[], buffers)
+}
+
+fn output_with(name: &str, properties: &[(&str, PropValue)], buffers: &[Vec<u8>]) -> Vec<u8> {
     let mut element = default_registry().make_element(name).expect("registered");
+    for (property, value) in properties {
+        element.set_property(property, value.clone()).unwrap();
+    }
     let caps = audio_caps(AudioFormat::PcmS16Le, CHANNELS, RATE);
     element.configure_pipeline(&caps).unwrap();
     let mut sink = CollectSink::default();
@@ -98,4 +105,23 @@ async fn audiointerleave_drops_an_incomplete_last_sample() {
         element.process(0, packet, &mut sink).await.unwrap();
     }
     assert_eq!(payload(&sink), whole);
+}
+
+#[test]
+fn audio_elements_drop_an_incomplete_last_frame_and_go_on() {
+    let whole: Vec<Vec<u8>> = samples().chunks(960).map(<[u8]>::to_vec).collect();
+    let ragged: Vec<Vec<u8>> = whole
+        .iter()
+        .map(|buffer| [buffer.as_slice(), &[0x55; 3]].concat())
+        .collect();
+    for (name, property, value) in [
+        ("audioresample", "samplerate", PropValue::Uint(44_100)),
+        ("audioconvert", "channels", PropValue::Uint(1)),
+        ("audiorate", "tolerance", PropValue::Uint(0)),
+        ("scaletempo", "stride", PropValue::Uint(30)),
+    ] {
+        let set = [(property, value)];
+        let expected = output_with(name, &set, &whole);
+        assert_eq!(output_with(name, &set, &ragged), expected, "{name}");
+    }
 }

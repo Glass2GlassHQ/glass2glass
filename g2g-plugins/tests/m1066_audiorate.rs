@@ -14,7 +14,7 @@ use collect_sink::CollectSink;
 
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::runtime::{parse_launch, run_graph};
-use g2g_core::{AsyncElement, AudioFormat, Caps, G2gError, PipelineClock, PropValue};
+use g2g_core::{AsyncElement, AudioFormat, Caps, PipelineClock, PropValue};
 use g2g_plugins::audiorate::AudioRate;
 use g2g_plugins::registry::default_registry;
 
@@ -267,20 +267,18 @@ async fn flush_restarts_the_grid() {
 }
 
 #[tokio::test]
-async fn ragged_buffer_fails_loud() {
+async fn ragged_buffer_loses_its_incomplete_frame() {
     let mut element = AudioRate::new();
     element
         .configure_pipeline(&caps(AudioFormat::PcmS16Le, CHANNELS, RATE))
         .expect("s16 stereo configures");
     let mut out = CollectSink::default();
-    // 3 bytes is not a whole s16 stereo sample frame (4 bytes).
-    let bytes = vec![0u8; 3];
+    // 7 bytes are one s16 stereo sample frame (4 bytes) and part of a second.
+    let bytes = vec![1u8, 0, 2, 0, 3, 0, 4];
     let packet =
         PipelinePacket::DataFrame(Frame::from_system_bytes(bytes, FrameTiming::default(), 0));
-    assert_eq!(
-        element.process(packet, &mut out).await.unwrap_err(),
-        G2gError::CapsMismatch
-    );
+    element.process(packet, &mut out).await.unwrap();
+    assert_eq!(out.frames()[0].2, [1, 0, 2, 0]);
 }
 
 struct ZeroClock;

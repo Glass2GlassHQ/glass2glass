@@ -223,6 +223,20 @@ pub(crate) fn whole_frames<'a>(
     Ok(&bytes[..bytes.len() - incomplete])
 }
 
+pub(crate) fn drop_incomplete_frame(
+    frame: &mut Frame,
+    bytes_per_frame: usize,
+    element: &'static str,
+) -> Result<(), G2gError> {
+    let bytes = frame.domain.require_system_slice(element)?;
+    let whole = whole_frames(bytes, bytes_per_frame, element)?;
+    if whole.len() < bytes.len() {
+        let whole = SystemSlice::from_boxed(whole.into());
+        frame.domain = MemoryDomain::System(whole);
+    }
+    Ok(())
+}
+
 const NS_PER_SECOND: u64 = 1_000_000_000;
 
 /// The sample format an element declares when the solver needs its caps before
@@ -659,9 +673,11 @@ fn convert_pcm(
     let in_ch = input.channels as usize;
     let out_ch = output.channels as usize;
     let in_frame = in_bytes * in_ch;
-    if in_frame == 0 || !src.len().is_multiple_of(in_frame) {
-        return Err(G2gError::CapsMismatch);
-    }
+    let src = whole_frames(
+        src,
+        in_frame,
+        g2g_core::log::short_type_name::<AudioConvert>(),
+    )?;
     let frames = src.len() / in_frame;
 
     let moves_speakers = in_ch == out_ch && input.layout.intersect(output.layout).is_none();
@@ -1874,17 +1890,18 @@ mod tests {
     }
 
     #[test]
-    fn ragged_input_fails_loud() {
-        // 3 bytes is not a whole s16 stereo frame (4 bytes).
+    fn ragged_input_loses_its_incomplete_frame() {
+        // 7 bytes are one s16 stereo frame (4 bytes) and part of a second.
         assert_eq!(
             convert(
-                &[0, 0, 0],
+                &[1, 0, 2, 0, 3, 0, 4],
                 AudioFormat::PcmS16Le,
                 2,
                 AudioFormat::PcmS16Le,
                 2
-            ),
-            Err(G2gError::CapsMismatch)
+            )
+            .as_deref(),
+            Ok([1, 0, 2, 0].as_slice())
         );
     }
 

@@ -18,7 +18,7 @@ use runner_order::RunnerOrder;
 use g2g_core::frame::{Frame, FrameTiming, PipelinePacket};
 use g2g_core::runtime::{parse_launch, run_graph};
 use g2g_core::segment::Segment;
-use g2g_core::{AsyncElement, AudioFormat, Caps, G2gError, PipelineClock, PropValue};
+use g2g_core::{AsyncElement, AudioFormat, Caps, PipelineClock, PropValue};
 use g2g_plugins::registry::default_registry;
 use g2g_plugins::scaletempo::ScaleTempo;
 
@@ -359,16 +359,14 @@ async fn flush_drops_the_queue_and_restarts_the_timeline() {
 }
 
 #[tokio::test]
-async fn ragged_buffer_fails_loud() {
+async fn ragged_buffer_loses_its_incomplete_frame() {
     let mut element = RunnerOrder::new(ScaleTempo::new());
     element.configure_pipeline(&caps()).expect("s16 mono");
     let mut out = CollectSink::default();
-    // 3 bytes is not a whole s16 mono sample frame pair; one byte short of two.
+    // 3 bytes are one s16 mono sample frame and part of a second.
     let packet = data_packet(0, vec![0u8; BYTES_PER_FRAME + 1]);
-    assert_eq!(
-        element.process(packet, &mut out).await.unwrap_err(),
-        G2gError::CapsMismatch
-    );
+    element.process(packet, &mut out).await.unwrap();
+    assert_eq!(out.frames()[0].1, [0; BYTES_PER_FRAME]);
 }
 
 #[tokio::test]
