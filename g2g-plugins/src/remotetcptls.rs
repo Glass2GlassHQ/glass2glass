@@ -9,9 +9,11 @@ use core::task::{Context, Poll};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::rustls::pki_types::{PrivateKeyDer, ServerName};
@@ -64,6 +66,22 @@ pub(crate) fn listening_server(
         .transpose()
 }
 
+pub(crate) async fn accept_tcp(
+    listener: &TcpListener,
+) -> Result<(TcpStream, SocketAddr), G2gError> {
+    let (stream, peer) = listener.accept().await.map_err(io_err)?;
+    stream.set_nodelay(true).map_err(io_err)?;
+    // tcp keeps the connection of a host that lost power open for ever without probes
+    let probes = TcpKeepalive::new()
+        .with_time(Duration::from_secs(5))
+        .with_interval(Duration::from_secs(1))
+        .with_retries(5);
+    SockRef::from(&stream)
+        .set_tcp_keepalive(&probes)
+        .map_err(io_err)?;
+    Ok((stream, peer))
+}
+
 pub(crate) async fn accept(
     listener: &TcpListener,
     server: Option<&PassphraseServer>,
@@ -71,8 +89,7 @@ pub(crate) async fn accept(
     if let Some(server) = server {
         return server.accept(listener).await;
     }
-    let (stream, _peer) = listener.accept().await.map_err(io_err)?;
-    stream.set_nodelay(true).map_err(io_err)?;
+    let (stream, _peer) = accept_tcp(listener).await?;
     Ok(RemoteStream::Plain(stream))
 }
 
@@ -132,8 +149,7 @@ impl PassphraseServer {
 
     async fn accept(&self, listener: &TcpListener) -> Result<RemoteStream, G2gError> {
         loop {
-            let (stream, peer) = listener.accept().await.map_err(io_err)?;
-            stream.set_nodelay(true).map_err(io_err)?;
+            let (stream, peer) = accept_tcp(listener).await?;
             match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.handshake(stream)).await {
                 Ok(Ok(tls)) => return Ok(RemoteStream::Tls(Box::new(tls))),
                 Ok(Err(error)) => g2g_warn!(
@@ -253,6 +269,19 @@ impl AsyncWrite for RemoteStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_accepted_connection_probes_a_silent_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _peer) = accept_tcp(&listener).await.unwrap();
+        let socket = SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        #[cfg(target_os = "linux")]
+        assert_eq!(socket.tcp_keepalive_time().unwrap(), Duration::from_secs(5));
+    }
 
     #[test]
     fn a_proof_binds_the_role_and_the_session() {
