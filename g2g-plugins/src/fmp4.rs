@@ -23,15 +23,16 @@ use g2g_core::meta::{CropRectangle, FrameMetaSet, Orientation};
 use g2g_core::time::ticks_to_ns;
 
 use g2g_core::{
-    g2g_warn, AspectRatio, AudioFormat, Chapter, ClosedCaptionFormat, Colorimetry, FrameTiming,
-    G2gError, LosslessCompression, PixelAspect, ProResVariant, RawVideoFormat, Segment, Tag,
-    TagList, TextFormat, VideoCodec, ANY_CHANNELS,
+    g2g_warn, AspectRatio, AudioFormat, Chapter, ClosedCaptionFormat, ColorRange, Colorimetry,
+    FrameTiming, G2gError, LosslessCompression, PixelAspect, ProResVariant, RawVideoFormat,
+    Segment, Tag, TagList, TextFormat, VideoCodec, ANY_CHANNELS,
 };
 
 use crate::ac4::{sync_frame, Ac4TrackConfig};
 use crate::aiff::audio_from_comm;
 use crate::annexb::{au_is_keyframe, intra_only};
 use crate::avidemux::is_pcm;
+use crate::bereader::be_u16;
 use crate::cea::{parse_cdp, write_cc_data, CcTriple};
 use crate::cenc::{
     fragment_sample_crypt, parse_movie_seig, parse_sinf, stored_sample_crypt, CencDefaults,
@@ -72,6 +73,7 @@ pub(crate) struct Header {
     /// `seig` table), `None` for a clear track.
     pub(crate) cenc: Option<CencTrack>,
     pub(crate) pixel_aspect: PixelAspect,
+    pub(crate) colorimetry: Colorimetry,
     trex_defaults: SampleDefaults,
     // media ticks ahead of what the edit list presents, and how long after the movie the track starts
     media_start: u64,
@@ -206,6 +208,7 @@ fn first_track_header(data: &[u8], hevc_entries: &[&[u8; 4]]) -> Result<Header, 
         param_sets,
         cenc: cenc_track(cenc, stbl)?,
         pixel_aspect: first_entry_pixel_aspect(entries),
+        colorimetry: first_entry_colorimetry(entries),
         trex_defaults: trex_defaults(moov, tkhd.track_id),
         media_start: edit_media_start(&edits),
         delay_ns: movie.map_or(0, |movie| {
@@ -384,6 +387,7 @@ pub(crate) enum TrackKind {
         width: u32,
         height: u32,
         pixel_aspect: PixelAspect,
+        colorimetry: Colorimetry,
         storage: RawVideoStorage,
         // samples a lossless compressor wrapped, which pass through for a decompressor to restore
         compression: Option<LosslessCompression>,
@@ -1299,30 +1303,72 @@ fn first_entry_pixel_aspect(entries: &[u8]) -> PixelAspect {
         .map_or(PixelAspect::Any, |(_, entry)| pixel_aspect(entry))
 }
 
-// UNKNOWN for an entry that is not AV2, whose samples have no colour description of their own
-fn av2_colorimetry(entries: &[u8]) -> Colorimetry {
-    find_box(entries, b"av02")
-        .and_then(|av02| av02.get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..))
-        .and_then(|children| {
-            boxes(children).find_map(|(kind, colr)| {
-                (kind == b"colr").then(|| nclx_colorimetry(colr)).flatten()
-            })
-        })
+fn sample_entry_colorimetry(entry: &[u8]) -> Colorimetry {
+    entry
+        .get(VISUAL_SAMPLE_ENTRY_CHILDREN_AT..)
+        .and_then(stated_colorimetry)
         .unwrap_or(Colorimetry::UNKNOWN)
 }
 
-// None for a colr that carries an ICC profile instead of nclx code points
-pub(crate) fn nclx_colorimetry(colr: &[u8]) -> Option<Colorimetry> {
-    let [0, primaries, 0, transfer, 0, matrix, range, ..] = colr.strip_prefix(b"nclx")? else {
+fn first_entry_colorimetry(entries: &[u8]) -> Colorimetry {
+    boxes(entries)
+        .next()
+        .map_or(Colorimetry::UNKNOWN, |(_, entry)| {
+            sample_entry_colorimetry(entry)
+        })
+}
+
+// None for sample entry children with no vpcC and no colr of code points
+pub(crate) fn stated_colorimetry(children: &[u8]) -> Option<Colorimetry> {
+    let colr = boxes(children)
+        .find_map(|(kind, colr)| (kind == b"colr").then(|| colr_colorimetry(colr)).flatten());
+    let vpcc = find_entry_child(children, b"vpcC").and_then(vpcc_colorimetry);
+    match (colr, vpcc) {
+        // ISO/IEC 14496-12: a colr counts over what the bitstream states, which a vpcC repeats
+        (Some(colr), Some(vpcc)) => Some(colr.intersect(&vpcc).unwrap_or(colr)),
+        (colr, vpcc) => colr.or(vpcc),
+    }
+}
+
+fn vpcc_colorimetry(vpcc: &[u8]) -> Option<Colorimetry> {
+    const FULL_RANGE_FLAG: u8 = 1;
+    // version 0 has other fields at these places
+    let [1, _, _, _, _profile, _level, depth_chroma_range, primaries, transfer, matrix, ..] = vpcc
+    else {
         return None;
     };
-    const FULL_RANGE_FLAG: u8 = 0x80;
     Some(Colorimetry::from_cicp(
         *primaries,
         *transfer,
         *matrix,
-        range & FULL_RANGE_FLAG != 0,
+        depth_chroma_range & FULL_RANGE_FLAG != 0,
     ))
+}
+
+// None for a colr that carries an ICC profile instead of code points
+pub(crate) fn colr_colorimetry(colr: &[u8]) -> Option<Colorimetry> {
+    const FULL_RANGE_FLAG: u8 = 0x80;
+    const CICP_UNSPECIFIED: u8 = 2;
+    let (colour_type, fields) = colr.split_first_chunk::<4>()?;
+    let codepoint = |index: usize| {
+        be_u16(fields, index * 2)
+            .map(|codepoint| u8::try_from(codepoint).unwrap_or(CICP_UNSPECIFIED))
+    };
+    let (primaries, transfer, matrix) = (codepoint(0)?, codepoint(1)?, codepoint(2)?);
+    match colour_type {
+        b"nclx" => {
+            let full_range = fields.get(6)? & FULL_RANGE_FLAG != 0;
+            Some(Colorimetry::from_cicp(
+                primaries, transfer, matrix, full_range,
+            ))
+        }
+        // QuickTime's form has no range
+        b"nclc" => Some(Colorimetry {
+            range: ColorRange::Unknown,
+            ..Colorimetry::from_cicp(primaries, transfer, matrix, false)
+        }),
+        _ => None,
+    }
 }
 
 fn clean_aperture(entries: &[u8]) -> Option<CropRectangle> {
@@ -1582,7 +1628,7 @@ fn parse_video_entry(
             width,
             height,
             pixel_aspect: first_entry_pixel_aspect(entries),
-            colorimetry: av2_colorimetry(entries),
+            colorimetry: first_entry_colorimetry(entries),
             param_sets,
             stored_as_annexb: false,
         },
@@ -1597,7 +1643,7 @@ fn avc_intra_track(entry: &[u8]) -> Result<TrackKind, G2gError> {
         width,
         height,
         pixel_aspect: pixel_aspect(entry),
-        colorimetry: Colorimetry::UNKNOWN,
+        colorimetry: sample_entry_colorimetry(entry),
         param_sets: Vec::new(),
         stored_as_annexb: true,
     })
@@ -1717,6 +1763,7 @@ fn raw_video_track(
         width,
         height,
         pixel_aspect: pixel_aspect(entry),
+        colorimetry: sample_entry_colorimetry(entry),
         storage,
         compression,
     })
@@ -1770,7 +1817,7 @@ fn unread_video_entry(
         width,
         height,
         pixel_aspect: pixel_aspect(payload),
-        colorimetry: Colorimetry::UNKNOWN,
+        colorimetry: sample_entry_colorimetry(payload),
         param_sets: Vec::from([crate::mp4box::mp4_box(fourcc, payload)]),
         stored_as_annexb: false,
     };
@@ -4879,6 +4926,71 @@ mod tests {
             panic!("{kind:?}");
         };
         assert_eq!(param_sets, [SPS.to_vec(), PPS.to_vec()]);
+    }
+
+    #[test]
+    fn a_colr_with_bad_fields_leaves_them_unknown() {
+        let read = |colr: &[u8]| first_entry_colorimetry(&avc1_entries_with(b"colr", colr));
+        assert_eq!(
+            read(b"nclx\0\x09\0\x10\0\x09\x80"),
+            Colorimetry {
+                range: ColorRange::Full,
+                ..Colorimetry::BT2100_PQ
+            }
+        );
+        assert_eq!(
+            read(b"nclc\0\x01\0\x01\0\x01"),
+            Colorimetry {
+                range: ColorRange::Unknown,
+                ..Colorimetry::BT709
+            }
+        );
+        // primaries 0x0109, transfer 0xffff
+        assert_eq!(
+            read(b"nclx\x01\x09\xff\xff\0\x01\0"),
+            Colorimetry {
+                range: ColorRange::Limited,
+                matrix: g2g_core::MatrixCoefficients::Bt709,
+                ..Colorimetry::UNKNOWN
+            }
+        );
+        for unreadable in [
+            &b""[..],
+            b"ncl",
+            b"nclx",
+            b"nclx\0\x01\0\x01\0\x01",
+            b"nclc\0\x01\0\x01\0",
+            b"prof\0\x01\0\x01\0\x01\0",
+        ] {
+            assert_eq!(read(unreadable), Colorimetry::UNKNOWN, "{unreadable:?}");
+        }
+    }
+
+    #[test]
+    fn a_vpcc_gives_the_colour_a_colr_does_not_state() {
+        let vpcc = crate::mp4box::mp4_box(b"vpcC", &[1, 0, 0, 0, 0, 0, 0x83, 1, 1, 1, 0, 0]);
+        let bt709_full = Colorimetry {
+            range: ColorRange::Full,
+            ..Colorimetry::BT709
+        };
+        assert_eq!(stated_colorimetry(&vpcc), Some(bt709_full));
+        let with_colr = |colr: &[u8]| {
+            stated_colorimetry(&[&vpcc, &crate::mp4box::mp4_box(b"colr", colr)[..]].concat())
+        };
+        assert_eq!(
+            with_colr(b"nclc\0\x02\0\x02\0\x01"),
+            Some(bt709_full),
+            "an unspecified code point and no range"
+        );
+        assert_eq!(
+            with_colr(b"nclx\0\x09\0\x10\0\x09\0"),
+            Some(Colorimetry::BT2100_PQ),
+            "the colr counts where the two differ"
+        );
+        let version_0 = crate::mp4box::mp4_box(b"vpcC", &[0, 0, 0, 0, 0, 0, 0x83, 1, 1, 1, 0, 0]);
+        assert_eq!(stated_colorimetry(&version_0), None);
+        let truncated = crate::mp4box::mp4_box(b"vpcC", &[1, 0, 0, 0, 0, 0, 0x83, 1, 1]);
+        assert_eq!(stated_colorimetry(&truncated), None);
     }
 
     #[test]

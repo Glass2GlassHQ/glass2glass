@@ -226,6 +226,18 @@ impl WaveFormat {
             channel_layout: self.channel_layout,
         }
     }
+
+    // the whole sample frame at or before `target_ns`, None for a coded payload
+    fn data_offset_at(&self, target_ns: u64, data_len: Option<usize>) -> Option<u64> {
+        let frame_len = sample_frame_len(self.format, self.channels)? as u64;
+        let data_bytes =
+            u128::from(target_ns) * u128::from(self.byte_rate) / u128::from(NANOS_PER_SECOND);
+        let mut offset = u64::try_from(data_bytes).ok()?;
+        if let Some(data_len) = data_len {
+            offset = offset.min(data_len as u64);
+        }
+        Some(offset - offset % frame_len)
+    }
 }
 
 // what a WAV file carries: the caps `WavParse` emits for it, or a `wFormatTag` it does not read
@@ -426,12 +438,22 @@ impl WavParse {
                 return Ok(());
             }
             let rest = self.buf.split_off(whole_frames);
-            let samples = core::mem::replace(&mut self.buf, rest);
+            let mut samples = core::mem::replace(&mut self.buf, rest);
             if let Some(remaining) = &mut self.data_remaining {
                 *remaining -= whole_frames;
             }
-            let start = self.data_offset;
-            self.data_offset = start.saturating_add(whole_frames as u64);
+            let ahead_of_target = self
+                .seek
+                .discard_target_ns(0)
+                .and_then(|target_ns| format.data_offset_at(target_ns, self.data_len))
+                .map_or(0, |offset| offset.saturating_sub(self.data_offset))
+                .min(whole_frames as u64);
+            samples.drain(..ahead_of_target as usize);
+            let start = self.data_offset.saturating_add(ahead_of_target);
+            self.data_offset = self.data_offset.saturating_add(whole_frames as u64);
+            if samples.is_empty() {
+                continue;
+            }
             let timing = data_timing(start, self.data_offset, format.byte_rate);
             let frame = self.next_frame(samples, timing);
             let end_ns = timing.pts_ns.saturating_add(timing.duration_ns);
@@ -578,15 +600,7 @@ impl WavParse {
         let (format, data_start, data_len) = (self.format, self.data_start, self.data_len);
         let mut landing = None;
         self.seek.poll_request_indexed(|target_ns| {
-            let format = format?;
-            let frame_len = sample_frame_len(format.format, format.channels)? as u64;
-            let data_bytes =
-                u128::from(target_ns) * u128::from(format.byte_rate) / u128::from(NANOS_PER_SECOND);
-            let mut offset = u64::try_from(data_bytes).ok()?;
-            if let Some(data_len) = data_len {
-                offset = offset.min(data_len as u64);
-            }
-            offset -= offset % frame_len;
+            let offset = format?.data_offset_at(target_ns, data_len)?;
             let file_offset = data_start.checked_add(offset)?;
             landing = Some(file_offset);
             Some(file_offset)

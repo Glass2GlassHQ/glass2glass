@@ -618,6 +618,13 @@ pub(crate) fn raw_video_caps(
     }
 }
 
+pub(crate) fn with_colorimetry(mut caps: Caps, stated: g2g_core::Colorimetry) -> Caps {
+    if let Caps::RawVideo { colorimetry, .. } = &mut caps {
+        *colorimetry = stated;
+    }
+    caps
+}
+
 pub(crate) fn raw_video_placeholder_caps(format: RawVideoFormat) -> Caps {
     let span = || Dim::Range {
         min: PLACEHOLDER_MIN_DIMENSION,

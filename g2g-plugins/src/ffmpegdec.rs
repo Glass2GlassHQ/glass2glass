@@ -2110,10 +2110,11 @@ impl FfmpegVideoDec {
             // (Unknown when the input caps carry none, never a guess here).
             let (stream_colorimetry, out_pixel_aspect) = match &self.input_caps {
                 Some(Caps::CompressedVideo {
+                    codec,
                     colorimetry,
                     pixel_aspect,
                     ..
-                }) => (*colorimetry, *pixel_aspect),
+                }) => (decoded_colorimetry(*codec, *colorimetry), *pixel_aspect),
                 _ => (g2g_core::Colorimetry::UNKNOWN, g2g_core::PixelAspect::Any),
             };
             for d in decoded {
@@ -2593,6 +2594,17 @@ fn cuvid_name(codec: VideoCodec) -> Option<&'static str> {
     }
 }
 
+// JFIF fixes the matrix of a JPEG, whatever the container of a motion JPEG track states
+fn decoded_colorimetry(codec: VideoCodec, stated: g2g_core::Colorimetry) -> g2g_core::Colorimetry {
+    if codec != VideoCodec::Mjpeg || stated.matrix == g2g_core::MatrixCoefficients::Unknown {
+        return stated;
+    }
+    g2g_core::Colorimetry {
+        matrix: g2g_core::MatrixCoefficients::Bt601,
+        ..stated
+    }
+}
+
 fn derive_output_caps(input: &Caps, out: OutputFormat) -> CapsSet {
     match input {
         Caps::CompressedVideo {
@@ -2612,7 +2624,7 @@ fn derive_output_caps(input: &Caps, out: OutputFormat) -> CapsSet {
                 interlace: g2g_core::Interlace::Any,
                 // Decode does not change how the samples map to colour, so the
                 // bitstream's colorimetry rides through onto the raw output.
-                colorimetry: *colorimetry,
+                colorimetry: decoded_colorimetry(*codec, *colorimetry),
                 pixel_aspect: *pixel_aspect,
             };
             match out {
@@ -3882,6 +3894,27 @@ mod tests {
         assert!(copy_yuv(&frame, OutputFormat::I422, &mut PackPool::default()).is_err());
         // ... but 4:2:0 -> I420 still works.
         assert!(copy_yuv(&frame, OutputFormat::I420, &mut PackPool::default()).is_ok());
+    }
+
+    #[test]
+    fn a_motion_jpeg_keeps_the_jfif_matrix_under_another_container_colour() {
+        let mjpeg = Caps::CompressedVideo {
+            codec: VideoCodec::Mjpeg,
+            width: Dim::Fixed(64),
+            height: Dim::Fixed(48),
+            framerate: Rate::Any,
+            colorimetry: g2g_core::Colorimetry::BT709,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+            alignment: g2g_core::BitstreamAlignment::Unspecified,
+        };
+        let decoded = derive_output_caps(&mjpeg, OutputFormat::I420);
+        assert_eq!(
+            decoded.alternatives()[0].colorimetry(),
+            g2g_core::Colorimetry {
+                matrix: g2g_core::MatrixCoefficients::Bt601,
+                ..g2g_core::Colorimetry::BT709
+            }
+        );
     }
 
     #[test]

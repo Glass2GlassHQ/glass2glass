@@ -731,6 +731,15 @@ impl Caps {
             .map_or(Rate::Any, |(_, _, framerate)| framerate.clone())
     }
 
+    pub fn colorimetry(&self) -> Colorimetry {
+        match self {
+            Caps::RawVideo { colorimetry, .. } | Caps::CompressedVideo { colorimetry, .. } => {
+                *colorimetry
+            }
+            _ => Colorimetry::UNKNOWN,
+        }
+    }
+
     /// Render these caps as a GStreamer caps string, the inverse of
     /// [`CapsSet::from_gst_string`]. For `-v` pipeline dumps, logs, and porting
     /// diagnostics. The fixed media types round-trip through the parser;

@@ -25,9 +25,9 @@ use alloc::vec::Vec;
 
 use g2g_core::element::BoxFuture;
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, FrameTiming, G2gError,
-    HardwareError, Interlace, OutputSink, PadTemplate, PadTemplates, PipelinePacket, Rate,
-    RawVideoFormat, VideoCodec,
+    AsyncElement, Caps, CapsConstraint, CapsSet, Colorimetry, ConfigureOutcome, Dim, FrameTiming,
+    G2gError, HardwareError, Interlace, OutputSink, PadTemplate, PadTemplates, PipelinePacket,
+    Rate, RawVideoFormat, VideoCodec,
 };
 
 use wasm_bindgen::prelude::*;
@@ -40,11 +40,32 @@ use web_sys::{
 
 use crate::encoder_base::emit_packets;
 use crate::ptsmap::PendingByPts;
-use crate::webutil::{ChunkTimestamps, Inbox};
+use crate::webutil::{ChunkTimestamps, ColorSpaceMembers, Inbox};
 
 struct EncodedUnit {
     bytes: Vec<u8>,
     timestamp_us: f64,
+    // None for a chunk whose metadata has no decoder configuration
+    colorimetry: Option<Colorimetry>,
+}
+
+// WebCodecs puts a decoderConfig on the first chunk and on each one that changes it
+fn metadata_colorimetry(metadata: &JsValue) -> Option<Colorimetry> {
+    // a missing member reads as undefined, and a read on anything but an object fails
+    let member = |object: &JsValue, name: &str| {
+        js_sys::Reflect::get(object, &JsValue::from_str(name))
+            .ok()
+            .filter(JsValue::is_object)
+    };
+    let color_space = member(&member(metadata, "decoderConfig")?, "colorSpace")?;
+    let field = |name: &str| js_sys::Reflect::get(&color_space, &JsValue::from_str(name)).ok();
+    let members = ColorSpaceMembers {
+        primaries: field("primaries").and_then(|value| value.as_string()),
+        transfer: field("transfer").and_then(|value| value.as_string()),
+        matrix: field("matrix").and_then(|value| value.as_string()),
+        full_range: field("fullRange").and_then(|value| value.as_bool()),
+    };
+    Some(members.colorimetry())
 }
 
 /// # Example
@@ -66,6 +87,8 @@ pub struct WebCodecsEncode {
     _on_output: Option<Closure<dyn FnMut(EncodedVideoChunk, JsValue)>>,
     _on_error: Option<Closure<dyn FnMut(JsValue)>>,
     caps_sent: bool,
+    // what the browser reports, as it picks the matrix the RGBA input is coded with
+    colorimetry: Colorimetry,
     emitted: u64,
     timestamps: ChunkTimestamps,
     input_arrivals: PendingByPts<u64>,
@@ -96,6 +119,7 @@ impl WebCodecsEncode {
             _on_output: None,
             _on_error: None,
             caps_sent: false,
+            colorimetry: Colorimetry::UNKNOWN,
             emitted: 0,
             timestamps: ChunkTimestamps::default(),
             input_arrivals: PendingByPts::default(),
@@ -167,10 +191,26 @@ impl WebCodecsEncode {
     async fn drain_ready(&mut self, out: &mut dyn OutputSink) -> Result<(), G2gError> {
         let mut packets = Vec::new();
         while let Some(unit) = self.inbox.as_ref().and_then(|inbox| inbox.try_pop()) {
+            let changed = unit
+                .colorimetry
+                .filter(|reported| *reported != self.colorimetry);
+            if let Some(reported) = changed {
+                self.emit(core::mem::take(&mut packets), out).await?;
+                self.colorimetry = reported;
+                self.caps_sent = false;
+            }
             let pts_ns = self.timestamps.pts_ns_of(unit.timestamp_us);
             packets.push((unit.bytes, pts_ns));
         }
-        let caps = h264_caps(self.width, self.height, self.fps);
+        self.emit(packets, out).await
+    }
+
+    async fn emit(
+        &mut self,
+        packets: Vec<(Vec<u8>, u64)>,
+        out: &mut dyn OutputSink,
+    ) -> Result<(), G2gError> {
+        let caps = h264_caps(self.width, self.height, self.fps, self.colorimetry);
         emit_packets(
             &mut self.caps_sent,
             &mut self.emitted,
@@ -242,18 +282,20 @@ impl AsyncElement for WebCodecsEncode {
         self.height = h;
         self.fps = fps;
         self.caps_sent = false;
+        self.colorimetry = Colorimetry::UNKNOWN;
 
         let inbox: Inbox<EncodedUnit> = Inbox::new();
         let on_output = {
             let tx = inbox.sender();
             Closure::<dyn FnMut(EncodedVideoChunk, JsValue)>::new(
-                move |chunk: EncodedVideoChunk, _meta: JsValue| {
+                move |chunk: EncodedVideoChunk, metadata: JsValue| {
                     let len = chunk.byte_length();
                     let buf = js_sys::Uint8Array::new_with_length(len);
                     if chunk.copy_to_with_u8_array(&buf).is_ok() {
                         tx.push(EncodedUnit {
                             bytes: buf.to_vec(),
                             timestamp_us: chunk.timestamp(),
+                            colorimetry: metadata_colorimetry(&metadata),
                         });
                     }
                 },
@@ -406,13 +448,13 @@ fn h264_any() -> Caps {
     }
 }
 
-fn h264_caps(w: u32, h: u32, fps: u32) -> Caps {
+fn h264_caps(w: u32, h: u32, fps: u32, colorimetry: Colorimetry) -> Caps {
     Caps::CompressedVideo {
         codec: VideoCodec::H264,
         width: Dim::Fixed(w),
         height: Dim::Fixed(h),
         framerate: Rate::Fixed(fps << 16),
-        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        colorimetry,
         pixel_aspect: g2g_core::PixelAspect::Any,
         alignment: g2g_core::BitstreamAlignment::Unspecified,
     }

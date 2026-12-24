@@ -58,7 +58,9 @@ use crate::flv::{
     tag_flags_declare, EnhancedTrack, FlvCodec, FlvMuxer, FlvTrack, LEGACY_AUDIO_TRACK,
 };
 #[cfg(feature = "std")]
-use crate::fmp4mux::{av1c_record, hvcc_record, video_sample, vp9_vpcc_record};
+use crate::fmp4mux::{
+    av1c_record, hvcc_record, video_sample, vp9_vpcc_record, vpcc_record_in_colour,
+};
 use crate::livemux::{wall_clock_ns, LiveMuxDeadline, LIVE_MUX_LATENCY_PROPERTY, LIVE_MUX_PROPS};
 use crate::mux::{
     audio_header_config, audio_track_params, every_track_header_ready, is_audio_config_packet,
@@ -339,9 +341,15 @@ impl FlvMuxN {
             #[cfg(feature = "std")]
             Some(FlvCodec::Vp9) => match crate::vp9parse::keyframe_color_config(au) {
                 // FLV carries the whole `vpcC` box payload: version 1, no flags, the record, and no codec initialization data
-                Some(color) => Some(TrackInit::Video {
-                    record: [&[1, 0, 0, 0], &vp9_vpcc_record(color)?[..], &[0, 0]].concat(),
-                }),
+                Some(color) => {
+                    let colorimetry = self.configured_caps[input]
+                        .as_ref()
+                        .map_or(g2g_core::Colorimetry::UNKNOWN, Caps::colorimetry);
+                    let record = vpcc_record_in_colour(vp9_vpcc_record(color)?, colorimetry);
+                    Some(TrackInit::Video {
+                        record: [&[1, 0, 0, 0], &record[..], &[0, 0]].concat(),
+                    })
+                }
                 None => None,
             },
             Some(FlvCodec::Aac) => muxer_audio_specific_config(au, short_type_name::<Self>())?

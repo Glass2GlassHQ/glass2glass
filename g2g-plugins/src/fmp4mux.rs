@@ -272,7 +272,7 @@ pub(crate) fn av1c_record(seq_obu: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub(crate) const VPCC_RECORD_LEN: usize = 8;
-const VPCC_UNSPECIFIED: u8 = 2;
+const CICP_UNSPECIFIED: u8 = 2;
 const VPCC_CHROMA_420_COLOCATED: u8 = 1;
 const VPCC_CHROMA_422: u8 = 2;
 const VPCC_CHROMA_444: u8 = 3;
@@ -281,12 +281,36 @@ pub(crate) const VP8_VPCC_RECORD: [u8; VPCC_RECORD_LEN] = [
     0,
     0,
     (8 << 4) | (VPCC_CHROMA_420_COLOCATED << 1),
-    VPCC_UNSPECIFIED,
-    VPCC_UNSPECIFIED,
-    VPCC_UNSPECIFIED,
+    CICP_UNSPECIFIED,
+    CICP_UNSPECIFIED,
+    CICP_UNSPECIFIED,
     0,
     0,
 ];
+
+// the caps have what a container or the application stated, which counts over the bitstream's
+pub(crate) fn vpcc_record_in_colour(
+    mut record: [u8; VPCC_RECORD_LEN],
+    caps_colorimetry: Colorimetry,
+) -> [u8; VPCC_RECORD_LEN] {
+    const RANGE_AT: usize = 2;
+    const FULL_RANGE_FLAG: u8 = 1;
+    const CODEPOINTS_AT: usize = 3;
+    match caps_colorimetry.range {
+        ColorRange::Full => record[RANGE_AT] |= FULL_RANGE_FLAG,
+        ColorRange::Limited => record[RANGE_AT] &= !FULL_RANGE_FLAG,
+        _ => {}
+    }
+    for (coded, codepoint) in record[CODEPOINTS_AT..]
+        .iter_mut()
+        .zip(cicp_codepoints(caps_colorimetry))
+    {
+        if codepoint != CICP_UNSPECIFIED {
+            *coded = codepoint;
+        }
+    }
+    record
+}
 
 // VP9 4:4:0 has no vpcC chroma code
 pub(crate) fn vp9_vpcc_record(
@@ -299,13 +323,13 @@ pub(crate) fn vp9_vpcc_record(
         (false, true) => return Err(G2gError::CapsMismatch),
     };
     let matrix = crate::vp9parse::color_space_cicp(color.color_space)
-        .map_or(VPCC_UNSPECIFIED, |[_, _, matrix]| matrix);
+        .map_or(CICP_UNSPECIFIED, |[_, _, matrix]| matrix);
     Ok([
         color.profile,
         0,
         (color.bit_depth << 4) | (chroma << 1) | u8::from(color.full_range),
-        VPCC_UNSPECIFIED,
-        VPCC_UNSPECIFIED,
+        CICP_UNSPECIFIED,
+        CICP_UNSPECIFIED,
         matrix,
         0,
         0,
@@ -346,13 +370,28 @@ pub(crate) fn av2_config_boxes(
     .concat()
 }
 
-pub(crate) fn nclx_colr(colorimetry: Colorimetry) -> Vec<u8> {
-    let mut colr = b"nclx".to_vec();
-    for codepoint in [
+fn cicp_codepoints(colorimetry: Colorimetry) -> [u8; 3] {
+    [
         colorimetry.primaries.to_cicp(),
         colorimetry.transfer.to_cicp(),
         colorimetry.matrix.to_cicp(),
-    ] {
+    ]
+}
+
+// empty for caps that state no colour, or limited range alone, which readers assume without a colr box
+pub(crate) fn known_colr(colorimetry: Colorimetry) -> Vec<u8> {
+    let has_codepoint = cicp_codepoints(colorimetry)
+        .iter()
+        .any(|codepoint| *codepoint != CICP_UNSPECIFIED);
+    if !has_codepoint && colorimetry.range != ColorRange::Full {
+        return Vec::new();
+    }
+    nclx_colr(colorimetry)
+}
+
+pub(crate) fn nclx_colr(colorimetry: Colorimetry) -> Vec<u8> {
+    let mut colr = b"nclx".to_vec();
+    for codepoint in cicp_codepoints(colorimetry) {
         colr.extend(u16::from(codepoint).to_be_bytes());
     }
     colr.push(u8::from(colorimetry.range == ColorRange::Full) << 7);

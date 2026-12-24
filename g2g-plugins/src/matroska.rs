@@ -40,8 +40,9 @@ use g2g_core::log::Target;
 use g2g_core::meta::CropRectangle;
 use g2g_core::time::ticks_to_ns;
 use g2g_core::{
-    g2g_warn, AspectRatio, AudioFormat, Chapter, CodecTag, PixelAspect, ProResVariant,
-    RawVideoFormat, SubPictureFormat, Tag, TagList, TagNamespace, TextFormat,
+    g2g_warn, AspectRatio, AudioFormat, Chapter, CodecTag, ColorPrimaries, ColorRange, Colorimetry,
+    MatrixCoefficients, PixelAspect, ProResVariant, RawVideoFormat, SubPictureFormat, Tag, TagList,
+    TagNamespace, TextFormat, TransferCharacteristics,
 };
 
 use crate::av2obu::{is_sync_unit, parse_decoder_config_record, PacketDemuxer, TimedUnit};
@@ -95,6 +96,11 @@ const ID_DISPLAY_HEIGHT: u32 = 0x54BA;
 const ID_DISPLAY_UNIT: u32 = 0x54B2;
 const ID_COLOUR_SPACE: u32 = 0x002E_B524;
 const ID_ALPHA_MODE: u32 = 0x53C0;
+const ID_COLOUR: u32 = 0x55B0;
+const ID_MATRIX_COEFFICIENTS: u32 = 0x55B1;
+const ID_RANGE: u32 = 0x55B9;
+const ID_TRANSFER_CHARACTERISTICS: u32 = 0x55BA;
+const ID_PRIMARIES: u32 = 0x55BB;
 const ID_AUDIO: u32 = 0x00E1;
 const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
 const ID_CONTENT_ENCODING: u32 = 0x6240;
@@ -934,6 +940,8 @@ pub struct MkvTrack {
     pub height: u32,
     /// From `DisplayWidth` / `DisplayHeight`, `Any` when the track declares neither.
     pub pixel_aspect: PixelAspect,
+    /// From the `Colour` element, `Unknown` in each field it does not state.
+    pub colorimetry: Colorimetry,
     pub channels: u8,
     pub sample_rate: u32,
     /// Nanoseconds per frame from `DefaultDuration` (0 when the track omits it).
@@ -1978,6 +1986,7 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
     let mut video_tags = Vec::new();
     let mut colour_space: Option<[u8; 4]> = None;
     let mut has_alpha = false;
+    let mut colorimetry = Colorimetry::UNKNOWN;
     let mut channels = 0u8;
     let mut sample_rate = 0u32;
     let mut bit_depth = 0u64;
@@ -2014,6 +2023,7 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
                         ID_DISPLAY_UNIT => display.unit = read_uint(vdata),
                         ID_COLOUR_SPACE => colour_space = vdata.try_into().ok(),
                         ID_ALPHA_MODE => has_alpha = read_uint(vdata) != 0,
+                        ID_COLOUR => colorimetry = stated_colorimetry(vdata),
                         _ => {}
                     }
                 }
@@ -2115,6 +2125,7 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
             width,
             height,
             pixel_aspect: display.pixel_aspect(width, height),
+            colorimetry,
             channels,
             sample_rate,
             default_duration_ns,
@@ -2126,6 +2137,36 @@ fn parse_track_entry(body: &[u8], content_key: ContentKeyLookup<'_>) -> Option<P
         tags,
         block_encodings: chains.block,
     })
+}
+
+const COLOUR_RANGE_LIMITED: u64 = 1;
+const COLOUR_RANGE_FULL: u64 = 2;
+
+fn stated_colorimetry(colour: &[u8]) -> Colorimetry {
+    const CICP_UNSPECIFIED: u8 = 2;
+    let mut colorimetry = Colorimetry::UNKNOWN;
+    for (id, data) in children(colour) {
+        let value = read_uint(data);
+        let codepoint = u8::try_from(value).unwrap_or(CICP_UNSPECIFIED);
+        match id {
+            ID_MATRIX_COEFFICIENTS => {
+                colorimetry.matrix = MatrixCoefficients::from_cicp(codepoint);
+            }
+            ID_TRANSFER_CHARACTERISTICS => {
+                colorimetry.transfer = TransferCharacteristics::from_cicp(codepoint);
+            }
+            ID_PRIMARIES => colorimetry.primaries = ColorPrimaries::from_cicp(codepoint),
+            ID_RANGE => {
+                colorimetry.range = match value {
+                    COLOUR_RANGE_LIMITED => ColorRange::Limited,
+                    COLOUR_RANGE_FULL => ColorRange::Full,
+                    _ => ColorRange::Unknown,
+                };
+            }
+            _ => {}
+        }
+    }
+    colorimetry
 }
 
 // Matroska DisplayUnit 4, "unknown": 0 to 3 are pixels, centimeters, inches and a display aspect ratio
@@ -3048,6 +3089,7 @@ struct TrackEntryAdditions {
     default_duration_ns: u64,
     // the part of a picture that is shown, `None` for all of it
     clean_aperture: Option<CropRectangle>,
+    colorimetry: Colorimetry,
     // the encoded BlockAdditionMapping, empty for a track without one
     block_addition_mapping: Vec<u8>,
 }
@@ -3154,6 +3196,12 @@ impl MatroskaMuxer {
     #[cfg(feature = "std")]
     pub(crate) fn with_clean_aperture(mut self, track: usize, shown: CropRectangle) -> Self {
         self.entry_additions[track].clean_aperture = Some(shown);
+        self
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn with_colorimetry(mut self, track: usize, colorimetry: Colorimetry) -> Self {
+        self.entry_additions[track].colorimetry = colorimetry;
         self
     }
 
@@ -3682,6 +3730,7 @@ fn tracks_element(
                         .expect("a raw video track is built only for a format with a fourcc");
                     v.extend_from_slice(&elem_vec(ID_COLOUR_SPACE, &fourcc));
                 }
+                v.extend_from_slice(&colour_element(additions.colorimetry));
                 v.extend_from_slice(&spherical_video_elements(file_tags, track_tags, i));
                 entry.extend_from_slice(&elem_vec(ID_VIDEO, &v));
                 entry.extend_from_slice(&additions.block_addition_mapping);
@@ -3749,6 +3798,33 @@ fn pixel_crop_elements(spec: &MkvTrackSpec, shown: CropRectangle) -> Option<Vec<
     ]
     .map(|(id, pixels)| elem_vec(id, &uint_bytes(u64::from(pixels))));
     Some(elements.concat())
+}
+
+// a field left out has the "unspecified" default, and a Colour element with no field is left out too
+fn colour_element(colorimetry: Colorimetry) -> Vec<u8> {
+    let mut colour = Vec::new();
+    let mut push = |id, value: u64| colour.extend_from_slice(&elem_vec(id, &uint_bytes(value)));
+    if colorimetry.matrix != MatrixCoefficients::Unknown {
+        push(ID_MATRIX_COEFFICIENTS, colorimetry.matrix.to_cicp().into());
+    }
+    match colorimetry.range {
+        ColorRange::Limited => push(ID_RANGE, COLOUR_RANGE_LIMITED),
+        ColorRange::Full => push(ID_RANGE, COLOUR_RANGE_FULL),
+        _ => {}
+    }
+    if colorimetry.transfer != TransferCharacteristics::Unknown {
+        push(
+            ID_TRANSFER_CHARACTERISTICS,
+            colorimetry.transfer.to_cicp().into(),
+        );
+    }
+    if colorimetry.primaries != ColorPrimaries::Unknown {
+        push(ID_PRIMARIES, colorimetry.primaries.to_cicp().into());
+    }
+    if colour.is_empty() {
+        return colour;
+    }
+    elem_vec(ID_COLOUR, &colour)
 }
 
 const DISPLAY_UNIT_ASPECT_RATIO: u64 = 3;
@@ -5159,6 +5235,40 @@ mod tests {
     }
 
     #[test]
+    fn a_colour_element_with_bad_fields_leaves_them_unknown() {
+        let hdr_full = Colorimetry {
+            range: ColorRange::Full,
+            ..Colorimetry::BT2100_PQ
+        };
+        for written in [Colorimetry::BT709, hdr_full] {
+            let element = colour_element(written);
+            let (id, colour) = children(&element).next().expect("one element");
+            assert_eq!((id, stated_colorimetry(colour)), (ID_COLOUR, written));
+        }
+        assert!(colour_element(Colorimetry::UNKNOWN).is_empty());
+
+        // 0x0101 has the BT.709 code in its low byte, and range 3 means "by matrix and transfer"
+        let bad: Vec<u8> = [
+            (ID_MATRIX_COEFFICIENTS, 0x0101),
+            (ID_TRANSFER_CHARACTERISTICS, u64::MAX),
+            (ID_PRIMARIES, 200),
+            (ID_RANGE, 3),
+        ]
+        .into_iter()
+        .flat_map(|(id, value)| elem_vec(id, &uint_bytes(value)))
+        .collect();
+        assert_eq!(stated_colorimetry(&bad), Colorimetry::UNKNOWN);
+        let empty_field = elem_vec(ID_PRIMARIES, &[]);
+        assert_eq!(stated_colorimetry(&empty_field), Colorimetry::UNKNOWN);
+
+        let whole = colour_element(hdr_full);
+        for len in 0..whole.len() {
+            let read = stated_colorimetry(&whole[..len]);
+            assert!(read.intersect(&hdr_full).is_some(), "cut at {len}");
+        }
+    }
+
+    #[test]
     fn display_size_gives_the_pixel_aspect() {
         // 1024x576 shown from 720x576 pixels: 1024 * 576 / (576 * 720) = 64/45
         let pal_wide = PixelAspect::Exact(AspectRatio::new(64, 45).expect("nonzero"));
@@ -5211,6 +5321,7 @@ mod tests {
                     width: 640,
                     height: 480,
                     pixel_aspect: PixelAspect::Any,
+                    colorimetry: Colorimetry::UNKNOWN,
                     channels: 0,
                     sample_rate: 0,
                     default_duration_ns: 0,
@@ -5225,6 +5336,7 @@ mod tests {
                     width: 0,
                     height: 0,
                     pixel_aspect: PixelAspect::Any,
+                    colorimetry: Colorimetry::UNKNOWN,
                     channels: 2,
                     sample_rate: 48_000,
                     default_duration_ns: 0,
@@ -5709,6 +5821,7 @@ mod tests {
                 width: 320,
                 height: 240,
                 pixel_aspect: PixelAspect::Any,
+                colorimetry: Colorimetry::UNKNOWN,
                 channels: 0,
                 sample_rate: 0,
                 default_duration_ns: 0,

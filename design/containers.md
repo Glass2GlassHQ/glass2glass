@@ -1103,6 +1103,24 @@ Only this mode can carry a duration at all, since a streaming caller has emitted
 its header long before the total is known, and a live stream has no length to
 declare.
 
+### Colour in Matroska and MP4
+
+`matroskamux` writes the caps colorimetry of every video track as a `Colour` element,
+and `mp4mux` as an `nclx` `colr` box. A Matroska field that is unknown is left out, and
+so is the whole element or box when nothing is known. `colr` has no code for an unknown
+range, so it says limited there. A VP8 or VP9 track has the same values in its `vpcC`
+too. MP4 starts a new sample entry when the colorimetry changes. A Matroska track keeps
+the one its header has.
+
+`matroskademux`, `qtdemux`, `fmp4demux` and `mp4src` put what the file states on the caps.
+The QuickTime `nclc` form of `colr` has no range, which stays unknown, and so does any code
+point g2g has no name for. The container counts over the bitstream, as in gst and in
+ISO/IEC 14496-12, and a parser fills the fields the container leaves unknown. ffmpeg
+does the opposite for codecs whose bitstream states the colour. Where a `colr` and a
+`vpcC` differ, the `colr` counts, as in ffmpeg. gst takes the `vpcC`. `ffmpegdec` keeps
+the BT.601 matrix for motion JPEG, which JFIF fixes. The test is
+`m3419_container_colorimetry`.
+
 ### Matroska tags
 
 The Segment `Tags` element carries metadata in both directions, per file and per
@@ -2043,8 +2061,7 @@ for H.264 and H.265.
 No Matroska mapping for AV2 is published. `matroskamux` writes `V_AV2`, the codec ID
 libavm writes, with the body of the `av2C` box as `CodecPrivate` and the `matroska`
 DocType. A block is one temporal unit without its temporal delimiter. The config and
-colour OBUs stay in the block, since the muxer writes no `Colour` element and a track
-has one `CodecPrivate`.
+colour OBUs stay in the block, since a track has one `CodecPrivate`.
 
 libavm writes a record of another format, which the demuxer ignores, and puts the
 units up to the next picture that is shown at once in one block, with that picture's
