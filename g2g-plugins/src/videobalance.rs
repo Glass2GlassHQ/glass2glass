@@ -243,8 +243,8 @@ impl Balance {
             *entry = (adjusted * level_scale) as i32;
         }
 
-        // hue -1..1 -> angle -pi..pi, i.e. turns t = hue / 2.
-        let turns = (hue * 0.5) as f32;
+        // hue -1..1 -> angle pi..-pi: gst's positive hue turns red towards blue.
+        let turns = (hue * -0.5) as f32;
         let cos_h = crate::mathf::cos_turns(turns) as f64;
         let sin_h = crate::mathf::sin_turns(turns) as f64;
         // because k is parallel to the weights, k.d = 0, so Rodrigues collapses
@@ -397,17 +397,17 @@ mod tests {
     }
 
     #[test]
-    fn hue_rotation_cycles_red_toward_green() {
-        // +120 deg (hue 2/3) about the grey axis maps red chroma toward green:
-        // the green channel rises well above red, and luma stays close.
+    fn hue_rotation_cycles_red_toward_blue() {
+        // +120 deg (hue 2/3) about the grey axis maps red chroma toward blue, as
+        // gst does: the blue channel rises well above red, and luma stays close.
         let src = [200u8, 40, 40, 255];
         let px = balance_pixel(RawVideoFormat::Rgba8, &src, &bal(0.0, 1.0, 1.0, 2.0 / 3.0));
-        assert!(px[1] > px[0], "green {} should exceed red {}", px[1], px[0]);
+        assert!(px[2] > px[0], "blue {} should exceed red {}", px[2], px[0]);
         assert!(
-            px[1] > px[2],
-            "green {} should exceed blue {}",
-            px[1],
-            px[2]
+            px[2] > px[1],
+            "blue {} should exceed green {}",
+            px[2],
+            px[1]
         );
         // the rotation is luma-preserving by construction; only u8 rounding drifts.
         let luma_in = 0.299 * 200.0 + 0.587 * 40.0 + 0.114 * 40.0;
