@@ -43,7 +43,9 @@ use g2g_core::{
 };
 
 use crate::demuxseek::{Admitted, DemuxSeek, TailRead};
-use crate::demuxstreams::{confirm_selection, map_ports, post_collection, take_selection};
+use crate::demuxstreams::{
+    config_frame, confirm_selection, map_ports, post_collection, take_selection,
+};
 use crate::mpegts::{
     latest_pts_90khz, ticks_90khz_to_ns, unwrap_metadata_au_cells, EitSlot, EsUnit, TsDemuxer,
     TsPacketSplitter, STREAM_TYPE_AAC, STREAM_TYPE_AAC_LATM, STREAM_TYPE_AC3, STREAM_TYPE_DTS,
@@ -1971,18 +1973,6 @@ fn in_band_config(demux: &TsDemuxer, pid: u16, stream: TsStream) -> Option<Vec<u
         }
         _ => None,
     }
-}
-
-fn config_frame(blob: Vec<u8>, pts_ns: u64, seq: u64) -> Frame {
-    Frame::from_system_bytes(
-        blob,
-        FrameTiming {
-            pts_ns,
-            dts_ns: pts_ns,
-            ..FrameTiming::default()
-        },
-        seq,
-    )
 }
 
 /// Resolve a collection stream id (`"mpegts-pid-{pid}"`) to its PID and the [`TsStream`] that

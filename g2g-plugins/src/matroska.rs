@@ -2483,8 +2483,7 @@ fn apply_discard_padding(frames: &mut [MkvFrame], discard_ns: i64) {
         frame.end_discard_ns = u32::try_from(discard_ns).unwrap_or(u32::MAX);
         return;
     }
-    let samples = u64::from(crate::opusparse::packet_samples(&frame.data));
-    let packet_ns = samples * 1_000_000_000 / u64::from(crate::opusparse::OPUS_RATE_HZ);
+    let packet_ns = crate::opusparse::packet_duration_ns(&frame.data);
     if packet_ns == 0 || packet_ns <= discard_ns as u64 {
         return;
     }
@@ -2591,10 +2590,7 @@ fn parse_block(
         let vorbis_ns = vorbis.as_mut().and_then(|v| v.packet_duration_ns(data));
         let spacing_ns = match codec {
             _ if default_duration_ns > 0 => default_duration_ns,
-            MkvCodec::Opus => ticks_to_ns(
-                u64::from(crate::opusparse::packet_samples(data)),
-                crate::opusparse::OPUS_RATE_HZ,
-            ),
+            MkvCodec::Opus => crate::opusparse::packet_duration_ns(data),
             MkvCodec::Vorbis => vorbis_ns.unwrap_or(0),
             _ => 0,
         };
@@ -3429,9 +3425,7 @@ impl MatroskaMuxer {
         let spec = self.tracks.get(track)?.spec;
         let discard_ns = match spec.codec {
             MkvCodec::Opus => {
-                let samples = u64::from(crate::opusparse::packet_samples(data));
-                let packet_ns = samples * 1_000_000_000 / u64::from(crate::opusparse::OPUS_RATE_HZ);
-                packet_ns.checked_sub(duration_ns)?
+                crate::opusparse::packet_duration_ns(data).checked_sub(duration_ns)?
             }
             MkvCodec::Mp2 | MkvCodec::Mp3 => {
                 let samples = crate::audioframe::mpa_header(data)?.samples_per_frame;
