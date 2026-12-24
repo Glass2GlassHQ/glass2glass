@@ -179,6 +179,9 @@ async fn remotewtsrc_goes_on_after_bad_clients() {
         RemoteWtSink::new(url.clone()).with_server_certificate_hashes(hash.to_string())
     };
     let bad_clients = async {
+        run(sending(calling(&wrong_hash())))
+            .await
+            .expect_err("the certificate has another hash");
         let left = webtransport_client(&url, &certificate).await;
         left.close(0, b"left");
         webtransport_client(&url, &certificate).await

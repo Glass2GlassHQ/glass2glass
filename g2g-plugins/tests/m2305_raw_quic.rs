@@ -19,6 +19,7 @@ use webtransport_common::{
 
 const FRAMES: u8 = 8;
 const RECEIVE_TIMEOUT: Duration = Duration::from_secs(20);
+const REFUSAL_ARRIVES_WITHIN: Duration = Duration::from_millis(500);
 
 async fn send_frames(location: String, hashes: String) -> Result<u64, g2g_core::G2gError> {
     let mut remote = RemoteWtSink::new(location).with_server_certificate_hashes(hashes);
@@ -85,24 +86,24 @@ async fn raw_quic_refuses_a_certificate_that_is_not_pinned() {
     let port = source.listen().await.expect("bind quic endpoint").port();
     let mut sink = CollectSink::default();
     // quinn only completes a handshake the server side has accepted
-    let receive = tokio::time::timeout(
-        RECEIVE_TIMEOUT,
-        run_simple_pipeline(
-            &mut source,
-            &mut sink,
-            &ZeroClock,
-            LatencyProfile::Live.link_capacity(),
-        ),
+    let receive = run_simple_pipeline(
+        &mut source,
+        &mut sink,
+        &ZeroClock,
+        LatencyProfile::Live.link_capacity(),
     );
-    let send = send_frames(format!("quic://127.0.0.1:{port}"), other.hash_hex.clone());
-    let (received, sent) = tokio::join!(receive, send);
+    let refused = async {
+        let sent = send_frames(format!("quic://127.0.0.1:{port}"), other.hash_hex.clone()).await;
+        tokio::time::sleep(REFUSAL_ARRIVES_WITHIN).await;
+        sent
+    };
+    let sent = tokio::select! {
+        received = receive => panic!("a refused client ended the receiver: {received:?}"),
+        sent = refused => sent,
+    };
     assert!(
         sent.is_err(),
         "a client pinned to another certificate must not connect"
-    );
-    assert!(
-        received.expect("receiver ends in time").is_err(),
-        "the server sees the refused handshake fail"
     );
     assert!(sink.frames.is_empty());
 }
