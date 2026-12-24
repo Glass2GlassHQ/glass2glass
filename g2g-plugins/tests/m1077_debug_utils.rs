@@ -257,6 +257,55 @@ async fn capssetter_overwrites_only_the_fields_its_caps_name() {
     assert_eq!(out.payloads().len(), 1, "the data passes through");
 }
 
+const TAGGED_VIDEO: &str = "video/x-raw,format=nv12,width=64,height=48,framerate=25/1,\
+    colorimetry=bt709,pixel-aspect-ratio=16/15";
+const TAGGED_AUDIO: &str = "audio/x-raw,format=S16LE,channels=6,rate=48000,channel-mask=0x3f";
+
+#[tokio::test]
+async fn capssetter_keeps_every_field_it_is_not_told_and_sets_the_ones_it_is() {
+    for (incoming, set, expected) in [
+        (
+            TAGGED_VIDEO,
+            "video/x-raw,framerate=30/1",
+            TAGGED_VIDEO.replace("25/1", "30/1"),
+        ),
+        (
+            TAGGED_VIDEO,
+            "video/x-raw,colorimetry=bt601",
+            TAGGED_VIDEO.replace("bt709", "bt601"),
+        ),
+        (
+            TAGGED_VIDEO,
+            "video/x-raw,pixel-aspect-ratio=1/1",
+            TAGGED_VIDEO.replace("16/15", "1/1"),
+        ),
+        (
+            TAGGED_AUDIO,
+            "audio/x-raw,rate=44100",
+            TAGGED_AUDIO.replace("48000", "44100"),
+        ),
+        (
+            TAGGED_AUDIO,
+            "audio/x-raw,channel-mask=0xc0f",
+            TAGGED_AUDIO.replace("0x3f", "0xc0f"),
+        ),
+        (
+            TAGGED_AUDIO,
+            "audio/x-raw,channels=2",
+            "audio/x-raw,format=S16LE,channels=2,rate=48000".into(),
+        ),
+    ] {
+        let mut setter = CapsSetter::new();
+        setter
+            .set_property("caps", PropValue::Str(set.into()))
+            .expect("caps property");
+        let incoming = parse_caps(incoming).expect("incoming caps parse");
+        let out = run_setter(&mut setter, &incoming).await.expect("rewrite");
+        let expected = parse_caps(&expected).expect("expected caps parse");
+        assert_eq!(out.caps(), [expected], "capssetter caps={set}");
+    }
+}
+
 #[tokio::test]
 async fn capssetter_runs_in_a_text_pipeline() {
     let reg = default_registry();

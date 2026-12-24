@@ -9,10 +9,11 @@
 //! gst caps are field maps, so gst can merge one map over another. g2g caps are
 //! typed variants, so "merge" is spelled out per variant:
 //!
-//! - `Caps::RawVideo`: `format`, `width`, `height`, `framerate` and
-//!   `interlace-mode` are overwritten one by one, whichever of them the `caps`
-//!   property names.
-//! - `Caps::Audio`: `format`, `channels` and `rate`, the same way.
+//! - `Caps::RawVideo`: `format`, `width`, `height`, `framerate`,
+//!   `interlace-mode`, `colorimetry` and `pixel-aspect-ratio` are overwritten one
+//!   by one, whichever of them the `caps` property names.
+//! - `Caps::Audio`: `format`, `channels`, `rate` and `channel-mask`, the same way.
+//!   A new channel count without a mask drops the old mask.
 //! - every other variant has no separately settable field, so it is replaced
 //!   whole and the `caps` property has to describe exactly one alternative.
 //!
@@ -36,8 +37,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use g2g_core::{
-    AsyncElement, Caps, CapsConstraint, ConfigureOutcome, ElementMetadata, G2gError, OutputSink,
-    PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
+    AsyncElement, Caps, CapsConstraint, ChannelLayout, ConfigureOutcome, ElementMetadata, G2gError,
+    OutputSink, PipelinePacket, PropError, PropKind, PropValue, PropertySpec,
 };
 
 use crate::capsfilter::parse_caps_set;
@@ -48,8 +49,11 @@ const WIDTH_FIELD: &str = "width";
 const HEIGHT_FIELD: &str = "height";
 const FRAMERATE_FIELD: &str = "framerate";
 const INTERLACE_FIELD: &str = "interlace-mode";
+const COLORIMETRY_FIELD: &str = "colorimetry";
+const PIXEL_ASPECT_FIELD: &str = "pixel-aspect-ratio";
 const CHANNELS_FIELD: &str = "channels";
 const RATE_FIELD: &str = "rate";
+const CHANNEL_MASK_FIELD: &str = "channel-mask";
 
 /// # Example
 ///
@@ -107,6 +111,12 @@ impl CapsSetter {
         self.fields.iter().any(|f| f == field)
     }
 
+    fn overwrite<T: Clone>(&self, field: &str, value: &mut T, set: &T) {
+        if self.names(field) {
+            *value = set.clone();
+        }
+    }
+
     /// The caps `incoming` becomes on the way out.
     fn rewrite(&self, incoming: &Caps) -> Result<Caps, G2gError> {
         let Some(setting) = &self.setting else {
@@ -115,7 +125,8 @@ impl CapsSetter {
         if self.replace {
             return self.whole(setting);
         }
-        match (incoming, setting) {
+        let mut merged = incoming.clone();
+        match (&mut merged, setting) {
             (
                 Caps::RawVideo {
                     format,
@@ -123,7 +134,8 @@ impl CapsSetter {
                     height,
                     framerate,
                     interlace,
-                    ..
+                    colorimetry,
+                    pixel_aspect,
                 },
                 Caps::RawVideo {
                     format: set_format,
@@ -131,68 +143,42 @@ impl CapsSetter {
                     height: set_height,
                     framerate: set_framerate,
                     interlace: set_interlace,
-                    ..
+                    colorimetry: set_colorimetry,
+                    pixel_aspect: set_pixel_aspect,
                 },
-            ) => Ok(Caps::RawVideo {
-                format: if self.names(FORMAT_FIELD) {
-                    *set_format
-                } else {
-                    *format
-                },
-                width: if self.names(WIDTH_FIELD) {
-                    set_width.clone()
-                } else {
-                    width.clone()
-                },
-                height: if self.names(HEIGHT_FIELD) {
-                    set_height.clone()
-                } else {
-                    height.clone()
-                },
-                framerate: if self.names(FRAMERATE_FIELD) {
-                    set_framerate.clone()
-                } else {
-                    framerate.clone()
-                },
-                interlace: if self.names(INTERLACE_FIELD) {
-                    *set_interlace
-                } else {
-                    *interlace
-                },
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-            }),
+            ) => {
+                self.overwrite(FORMAT_FIELD, format, set_format);
+                self.overwrite(WIDTH_FIELD, width, set_width);
+                self.overwrite(HEIGHT_FIELD, height, set_height);
+                self.overwrite(FRAMERATE_FIELD, framerate, set_framerate);
+                self.overwrite(INTERLACE_FIELD, interlace, set_interlace);
+                self.overwrite(COLORIMETRY_FIELD, colorimetry, set_colorimetry);
+                self.overwrite(PIXEL_ASPECT_FIELD, pixel_aspect, set_pixel_aspect);
+                Ok(merged)
+            }
             (
                 Caps::Audio {
                     format,
                     channels,
                     sample_rate,
-                    ..
+                    channel_layout,
                 },
                 Caps::Audio {
                     format: set_format,
                     channels: set_channels,
                     sample_rate: set_rate,
-                    ..
+                    channel_layout: set_layout,
                 },
-            ) => Ok(Caps::Audio {
-                format: if self.names(FORMAT_FIELD) {
-                    *set_format
-                } else {
-                    *format
-                },
-                channels: if self.names(CHANNELS_FIELD) {
-                    *set_channels
-                } else {
-                    *channels
-                },
-                sample_rate: if self.names(RATE_FIELD) {
-                    *set_rate
-                } else {
-                    *sample_rate
-                },
-                channel_layout: g2g_core::ChannelLayout::UNSPECIFIED,
-            }),
+            ) => {
+                if self.names(CHANNELS_FIELD) && channels != set_channels {
+                    *channel_layout = ChannelLayout::UNSPECIFIED;
+                }
+                self.overwrite(FORMAT_FIELD, format, set_format);
+                self.overwrite(CHANNELS_FIELD, channels, set_channels);
+                self.overwrite(RATE_FIELD, sample_rate, set_rate);
+                self.overwrite(CHANNEL_MASK_FIELD, channel_layout, set_layout);
+                Ok(merged)
+            }
             // Same variant, no field-by-field merge to do.
             _ if core::mem::discriminant(incoming) == core::mem::discriminant(setting) => {
                 self.whole(setting)
