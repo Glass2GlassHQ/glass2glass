@@ -249,7 +249,10 @@ async fn main() {
                     println!("client {peer} done: {e}");
                 }
             }
-            Err(e) => eprintln!("accept error: {e}"),
+            Err(e) => {
+                eprintln!("accept error: {e}");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
         }
     }
 }

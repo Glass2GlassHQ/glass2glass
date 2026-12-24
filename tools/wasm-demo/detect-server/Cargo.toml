@@ -22,6 +22,6 @@ g2g-core = { path = "../../../g2g-core", features = ["runtime"] }
 # The native detection chain: OrtInference (native ONNX Runtime) + DetectionPostprocess.
 g2g-ml = { path = "../../../g2g-ml", features = ["ort", "analytics"] }
 
-tokio = { version = "1", features = ["rt", "macros", "net", "io-util"] }
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "io-util"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"

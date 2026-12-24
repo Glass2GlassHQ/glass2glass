@@ -11,6 +11,6 @@ license = "MPL-2.0"
 publish = false
 
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "fs", "io-util"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
