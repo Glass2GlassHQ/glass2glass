@@ -459,7 +459,7 @@ impl DvbSubDecoder {
                         continue;
                     }
                     let at = (cy * self.width + cx) as usize * 4;
-                    crate::paint::over_px(&mut canvas, at, src);
+                    crate::paint::blend_px(&mut canvas, at, src, 255);
                 }
             }
         }

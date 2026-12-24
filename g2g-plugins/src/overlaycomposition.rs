@@ -17,7 +17,7 @@ use g2g_core::{
 };
 
 use crate::compositor::blend_over_scaled;
-use crate::paint::{blend_layer_into_nv12, over_premultiplied};
+use crate::paint::{blend_layer_into_nv12, over_premultiplied, stack_premultiplied};
 use crate::pixel::{plane_shapes, rgba_rb_offsets};
 use crate::yuvmatrix::YuvRgbMatrix;
 
@@ -250,11 +250,7 @@ pub(crate) fn composition_layer<'a>(
 // The scratch layer holds premultiplied channels so resampling and stacking
 // translucent overlays do not pull in the RGB values of transparent pixels.
 fn paint_layer(layer: &mut [u8], offset: usize, source: [u8; 4], _alpha: u8) {
-    let inverse = 255 - u16::from(source[3]);
-    for (dst, src) in layer[offset..offset + 4].iter_mut().zip(source) {
-        let value = u16::from(src) + (u16::from(*dst) * inverse + 127) / 255;
-        *dst = value.min(255) as u8;
-    }
+    stack_premultiplied(&mut layer[offset..offset + 4], source);
 }
 
 impl AsyncElement for OverlayComposition {

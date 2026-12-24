@@ -39,19 +39,29 @@ pub(crate) fn color_value(rgba: [u8; 4]) -> PropValue {
 }
 
 /// Source-over blend of one RGBA `src` pixel onto `canvas` at byte offset `d`,
-/// modulating the source alpha by `galpha` (0..=255). Integer math; keeps an
-/// opaque canvas opaque. Callers clip `d` into the canvas first (no bounds
-/// check here, to stay branch-free on the compositor's scaling hot path); pass
-/// `galpha == 255` for an unmodulated overlay paint.
+/// modulating the source alpha by `galpha` (0..=255). Both sides and the result
+/// are straight alpha, so a canvas that starts transparent keeps the colours
+/// drawn on it. Integer math, no bounds check: callers clip `d` into the canvas.
 #[inline]
 pub(crate) fn blend_px(canvas: &mut [u8], d: usize, src: [u8; 4], galpha: u8) {
-    // Effective source alpha = src_a * galpha (0..=255).
-    let a = (src[3] as u32 * galpha as u32 + 127) / 255;
-    let inv = 255 - a;
-    for c in 0..3 {
-        canvas[d + c] = ((src[c] as u32 * a + canvas[d + c] as u32 * inv + 127) / 255) as u8;
+    let alpha = (src[3] as u32 * galpha as u32 + 127) / 255;
+    if alpha == 0 {
+        return;
     }
-    canvas[d + 3] = (a + canvas[d + 3] as u32 * inv / 255) as u8;
+    let canvas_alpha = canvas[d + 3] as u32;
+    if canvas_alpha == 255 {
+        for c in 0..3 {
+            canvas[d + c] = blend_u8(canvas[d + c], src[c], alpha as u8);
+        }
+        return;
+    }
+    let keep = canvas_alpha * (255 - alpha) / 255;
+    let out_alpha = alpha + keep;
+    for c in 0..3 {
+        let sum = src[c] as u32 * alpha + canvas[d + c] as u32 * keep;
+        canvas[d + c] = ((sum + out_alpha / 2) / out_alpha) as u8;
+    }
+    canvas[d + 3] = out_alpha as u8;
 }
 
 /// Blend one source sample over a destination sample with scalar alpha (0..=255).
@@ -68,25 +78,24 @@ pub(crate) fn source_px(canvas: &mut [u8], d: usize, src: [u8; 4], galpha: u8) {
     canvas[d + 3] = ((src[3] as u32 * galpha as u32 + 127) / 255) as u8;
 }
 
-/// Source-over onto a canvas that may itself be transparent, leaving the result
-/// un-premultiplied. [`blend_px`] weights the destination by `255 - a` alone,
-/// which only holds where the destination is opaque: against a cleared canvas it
-/// scales the source colour by its own alpha, so a half transparent subtitle
-/// pixel comes out half dark instead of faint. Identical to `blend_px` once the
-/// destination is opaque.
-pub(crate) fn over_px(canvas: &mut [u8], d: usize, src: [u8; 4]) {
-    let sa = src[3] as u32;
-    let keep = canvas[d + 3] as u32 * (255 - sa) / 255;
-    let out_a = sa + keep;
-    if out_a == 0 {
-        canvas[d..d + 4].copy_from_slice(&[0; 4]);
-        return;
+pub(crate) fn premultiply(layer: &mut [u8]) {
+    for pixel in layer.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3] as u32;
+        if alpha == 0 || alpha == 255 {
+            continue;
+        }
+        for channel in &mut pixel[..3] {
+            *channel = ((*channel as u32 * alpha + 127) / 255) as u8;
+        }
     }
-    for c in 0..3 {
-        canvas[d + c] =
-            ((src[c] as u32 * sa + canvas[d + c] as u32 * keep + out_a / 2) / out_a) as u8;
+}
+
+pub(crate) fn stack_premultiplied(dst: &mut [u8], src: [u8; 4]) {
+    let inverse = 255 - u16::from(src[3]);
+    for (dst, src) in dst.iter_mut().zip(src) {
+        let value = u16::from(src) + (u16::from(*dst) * inverse + 127) / 255;
+        *dst = value.min(255) as u8;
     }
-    canvas[d + 3] = out_a as u8;
 }
 
 /// Blend a premultiplied source onto a straight-alpha destination.
@@ -540,6 +549,16 @@ mod tests {
         let mut buf = [10u8, 20, 30, 255];
         blend_px(&mut buf, 0, [200, 100, 50, 0], 255);
         assert_eq!(buf, [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn a_colour_drawn_on_a_transparent_canvas_stays() {
+        let mut drawn = [0; 4];
+        blend_px(&mut drawn, 0, [200, 100, 40, 128], 255);
+        assert_eq!(drawn, [200, 100, 40, 128]);
+        // half of the half transparent canvas shows through
+        blend_px(&mut drawn, 0, [0, 0, 0, 255], 128);
+        assert_eq!(drawn, [66, 33, 13, 191]);
     }
 
     #[test]

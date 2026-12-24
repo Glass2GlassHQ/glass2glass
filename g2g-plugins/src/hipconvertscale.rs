@@ -505,10 +505,15 @@ extern "C" __global__ void blend_into_canvas(
         pixel[3] = a;
         return;
     }
-    pixel[0] = color.r * a + pixel[0] * (1.0f - a);
-    pixel[1] = color.g * a + pixel[1] * (1.0f - a);
-    pixel[2] = color.b * a + pixel[2] * (1.0f - a);
-    pixel[3] = a + pixel[3] * (1.0f - a);
+    if (a <= 0.0f) {
+        return;
+    }
+    float keep = pixel[3] * (1.0f - a);
+    float out_a = a + keep;
+    pixel[0] = (color.r * a + pixel[0] * keep) / out_a;
+    pixel[1] = (color.g * a + pixel[1] * keep) / out_a;
+    pixel[2] = (color.b * a + pixel[2] * keep) / out_a;
+    pixel[3] = out_a;
 }
 "#;
 

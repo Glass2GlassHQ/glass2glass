@@ -65,7 +65,7 @@ use g2g_core::{
 
 #[cfg(test)]
 use crate::paint::blend_u8;
-use crate::paint::{blend_layer_into_nv12, blend_px, text_size, Canvas};
+use crate::paint::{blend_layer_into_nv12, blend_px, premultiply, text_size, Canvas};
 use crate::yuvmatrix::YuvRgbMatrix;
 
 const DRAWN_FORMATS: [RawVideoFormat; 2] = [RawVideoFormat::Rgba8, RawVideoFormat::Nv12];
@@ -665,6 +665,7 @@ impl AnalyticsOverlay {
             _ => {
                 scratch.resize(width * height * 4, 0);
                 self.render(&mut scratch, shapes);
+                premultiply(&mut scratch);
                 blend_layer_into_nv12(&scratch, buf, layout, (width, height), &self.matrix)
             }
         };
@@ -732,6 +733,7 @@ impl AnalyticsOverlay {
     ) -> Result<g2g_core::OverlayCompositionMeta, G2gError> {
         let mut layer = alloc::vec![0; self.width as usize * self.height as usize * 4];
         self.render(&mut layer, shapes);
+        premultiply(&mut layer);
         let whole_picture = g2g_core::OverlayPlacement {
             x: 0,
             y: 0,

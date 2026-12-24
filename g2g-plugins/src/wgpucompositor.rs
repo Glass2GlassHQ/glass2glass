@@ -129,13 +129,12 @@ fn pack(v: vec4<u32>) -> u32 {
 // integer source-over, the exact arithmetic of paint::blend_px.
 fn blend(d: vec4<u32>, s: vec4<u32>, galpha: u32) -> vec4<u32> {
     let a = (s.w * galpha + 127u) / 255u;
-    let inv = 255u - a;
-    return vec4<u32>(
-        (s.x * a + d.x * inv + 127u) / 255u,
-        (s.y * a + d.y * inv + 127u) / 255u,
-        (s.z * a + d.z * inv + 127u) / 255u,
-        a + d.w * inv / 255u,
-    );
+    if (a == 0u) {
+        return d;
+    }
+    let keep = d.w * (255u - a) / 255u;
+    let out_a = a + keep;
+    return vec4<u32>((s.xyz * a + d.xyz * keep + out_a / 2u) / out_a, out_a);
 }
 
 // the exact arithmetic of paint::source_px
@@ -1406,6 +1405,30 @@ mod tests {
             "per-pad alpha",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn matches_cpu_on_a_transparent_canvas() {
+        let _gpu = crate::GPU_TEST_LOCK.lock().await;
+        for background in [[0, 0, 0, 0], [30, 60, 90, 100]] {
+            assert_parity(
+                Vec::from([
+                    CompositorPad::at(0, 0),
+                    CompositorPad::at(4, 4).with_zorder(1).with_alpha(77),
+                    CompositorPad::at(2, 10).with_zorder(2).with_alpha(200),
+                ]),
+                (32, 32),
+                background,
+                &[(24, 24), (16, 16), (16, 16)],
+                &[
+                    ramp(24, 24),
+                    solid(16, 16, [200, 100, 40, 255]),
+                    ramp(16, 16),
+                ],
+                "transparent canvas",
+            )
+            .await;
+        }
     }
 
     #[tokio::test]

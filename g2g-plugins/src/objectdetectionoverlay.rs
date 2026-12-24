@@ -14,7 +14,7 @@ use crate::analyticsoverlay::{
     caption_bar_origin, palette_color, pixel_rect, score_text, AnalyticsShapes, PaintedDetection,
 };
 use crate::drawnoverlay::{DrawnOverlay, DrawnPicture, OverlayDrawing};
-use crate::paint::{color_property, color_value, text_size, Canvas};
+use crate::paint::{color_property, color_value, premultiply, text_size, Canvas};
 
 const OUTLINE_THICKNESS: i32 = 2;
 const WHITE: [u8; 4] = [u8::MAX; 4];
@@ -88,6 +88,7 @@ impl DetectionDrawing {
             self.draw_box(&mut canvas, painted, picture);
             self.draw_captions(&mut canvas, painted, &shapes, picture);
         }
+        premultiply(&mut layer);
         let whole_picture = OverlayPlacement {
             x: 0,
             y: 0,
