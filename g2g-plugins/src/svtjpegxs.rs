@@ -1316,6 +1316,37 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_picture_is_skipped_once_one_has_decoded() {
+        let (w, h) = (128usize, 64usize);
+        let caps = Caps::RawVideo {
+            format: RawVideoFormat::I422p10,
+            width: Dim::Fixed(w as u32),
+            height: Dim::Fixed(h as u32),
+            framerate: Rate::Fixed(30 << 16),
+            interlace: g2g_core::Interlace::Any,
+            colorimetry: g2g_core::Colorimetry::UNKNOWN,
+            pixel_aspect: g2g_core::PixelAspect::Any,
+        };
+        let mut enc = SvtJpegXsEnc::new();
+        enc.configure_pipeline(&caps).expect("encoder configures");
+        let mut enc_out = Capture::default();
+        block_on(enc.process(data_frame(i422p10_ramp(w, h)), &mut enc_out)).expect("encode");
+        let picture = enc_out.frames.remove(0);
+        let damaged = vec![0xFF; picture.len()];
+
+        let mut dec = SvtJpegXsDec::new();
+        dec.configure_pipeline(&enc_out.caps[0])
+            .expect("decoder configures");
+        let mut dec_out = Capture::default();
+        assert!(block_on(dec.process(data_frame(damaged.clone()), &mut dec_out)).is_err());
+        for codestream in [&picture, &damaged, &picture] {
+            block_on(dec.process(data_frame(codestream.clone()), &mut dec_out)).expect("decode");
+        }
+        assert_eq!(dec_out.frames.len(), 2);
+        assert_eq!(dec_out.frames[0], dec_out.frames[1]);
+    }
+
+    #[test]
     fn encode_then_decode_round_trips_i422p10() {
         let (w, h) = (128usize, 64usize);
         let caps = Caps::RawVideo {
