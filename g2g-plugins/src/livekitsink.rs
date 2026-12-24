@@ -228,18 +228,10 @@ impl LiveKitSink {
         self
     }
 
-    /// Explicit TURN servers (comma-separated, see `turn-server`) with long-term
-    /// credentials, overriding the JoinResponse's relays.
-    pub fn with_turn_server(
-        mut self,
-        server: impl Into<String>,
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Self {
-        self.ice.turn_server = Some(server.into());
-        self.ice.turn_user = username.into();
-        self.ice.turn_pass = password.into();
-        self
+    crate::webrtc_util::with_turn_server! {
+        /// Explicit TURN servers (comma-separated, see `turn-server`) with long-term
+        /// credentials, overriding the JoinResponse's relays.
+        ice
     }
 
     /// Offer every candidate kind, or relays only (`ice-transport-policy`).

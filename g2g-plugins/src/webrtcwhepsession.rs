@@ -141,17 +141,9 @@ impl WebRtcWhepSessionSrc {
         self
     }
 
-    /// Set a TURN relay (`host:port`) + long-term credentials.
-    pub fn with_turn_server(
-        mut self,
-        server: impl Into<String>,
-        username: impl Into<String>,
-        password: impl Into<String>,
-    ) -> Self {
-        self.endpoint.ice.turn_server = Some(server.into());
-        self.endpoint.ice.turn_user = username.into();
-        self.endpoint.ice.turn_pass = password.into();
-        self
+    crate::webrtc_util::with_turn_server! {
+        /// Set a TURN relay (`host:port`) + long-term credentials.
+        endpoint.ice
     }
 
     /// Stop after `n` access units across both tracks (then EOS on both). 0

@@ -150,6 +150,24 @@ impl IceServers {
     }
 }
 
+macro_rules! with_turn_server {
+    ($(#[$doc:meta])* $($ice:ident).+) => {
+        $(#[$doc])*
+        pub fn with_turn_server(
+            mut self,
+            server: impl Into<String>,
+            username: impl Into<String>,
+            password: impl Into<String>,
+        ) -> Self {
+            self.$($ice).+.turn_server = Some(server.into());
+            self.$($ice).+.turn_user = username.into();
+            self.$($ice).+.turn_pass = password.into();
+            self
+        }
+    };
+}
+pub(crate) use with_turn_server;
+
 /// What a WHIP / WHEP element needs to open a session.
 #[derive(Debug, Clone)]
 pub(crate) struct WhipEndpoint {
