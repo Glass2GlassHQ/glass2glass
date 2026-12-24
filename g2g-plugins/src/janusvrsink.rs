@@ -23,7 +23,7 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use futures_util::StreamExt;
 use serde_json::json;
