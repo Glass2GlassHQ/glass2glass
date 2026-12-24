@@ -2208,9 +2208,11 @@ impl MultiOutputElement for TsDemuxN {
                     let units = self.past_stream_start_probe(units, true);
                     self.route_units(units, true, out).await?;
                     self.emit_splice_sections(out).await?;
+                    // the flush of the seek to the end at a segment stop reset the parser
+                    let ended_at_stop = self.seek.dropping_input();
                     for port in 0..self.ports.len() {
-                        if let (PortPid::Required(pid), None) =
-                            (self.port_pids[port], self.port_pid(port)?)
+                        if let (false, PortPid::Required(pid), None) =
+                            (ended_at_stop, self.port_pids[port], self.port_pid(port)?)
                         {
                             return Err(no_pinned_stream(pid, self.ports[port]));
                         }
