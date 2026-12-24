@@ -748,7 +748,8 @@ index lookup (Matroska `Cues`, the Ogg guess) waits for it and rescans from the 
 start until then. `tsdemux` holds every PID's units while a seek waits for the stream
 start, until each PMT stream has shown a stamped unit (or EOS, or 5 MB, ffmpeg's
 probesize), and counts from the earliest of those first stamps, so a file whose audio
-starts before its video seeks as ffmpeg does. `Mp4Src` counts from the earliest sample,
+starts before its video seeks as ffmpeg does. `OggDemuxN` holds the units of its ports with
+`OpeningUnits` for the same reason (`m3395_ogg_seek_origin`). `Mp4Src` counts from the earliest sample,
 or from the edit-list start when that is later.
 `Mp4Demux` counts a track from the later of the edit-list start and the first presented sample
 when the edit list starts past the media start, since B frames can present before the

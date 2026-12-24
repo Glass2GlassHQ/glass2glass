@@ -1709,7 +1709,13 @@ impl OggDemuxN {
         };
         let places = units.iter().filter(|unit| !unit.config).map(place);
         let places = places.collect();
-        for unit in self.opening.pass(units, &ports, places, ended) {
+        let units = self.opening.pass(units, &ports, places, ended);
+        // the streams of one read follow each other, and a seek counts from the earliest
+        for unit in units.iter().filter(|unit| !unit.config) {
+            let slot = self.ports[unit.port].stream;
+            self.seek.note_track_unit(slot as u64, unit.timing.pts_ns);
+        }
+        for unit in units {
             self.send(unit, out).await?;
         }
         if let Some(start_ns) = self.seek.stream_start_ns() {
@@ -1727,8 +1733,6 @@ impl OggDemuxN {
         let admitted = if unit.config {
             Admitted::emit(unit)
         } else {
-            let slot = self.ports[port].stream;
-            self.seek.note_track_unit(slot as u64, unit.timing.pts_ns);
             let resync_point = unit.timing.keyframe || !video;
             self.seek
                 .admit(port, unit.timing.pts_ns, resync_point, unit)
@@ -1975,6 +1979,10 @@ impl MultiOutputElement for OggDemuxN {
                     let ours = self.seek.dropping_input();
                     let forward = self.seek.on_flush();
                     self.opening.flush();
+                    // a seek ahead of the first unit counts from the earliest stream, so each one shows its start first
+                    if self.seek.awaits_stream_start() {
+                        self.opening.configure_liveness(false);
+                    }
                     self.guess.on_flush(ours);
                     if ours && self.seek.keeps_state() {
                         self.demux.resume_mid_stream();
