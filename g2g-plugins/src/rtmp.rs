@@ -149,6 +149,8 @@ enum Phase {
 #[derive(Debug, Default)]
 struct ChunkStream {
     timestamp: u32,
+    // the timestamp of a type 0 chunk or the delta of a later one
+    timestamp_field: u32,
     msg_length: usize,
     msg_type: u8,
     msg_stream_id: u32,
@@ -261,6 +263,7 @@ impl ChunkReader {
             let s = &self.streams[&csid];
             (
                 s.timestamp,
+                s.timestamp_field,
                 s.msg_length,
                 s.msg_type,
                 s.msg_stream_id,
@@ -268,7 +271,7 @@ impl ChunkReader {
                 s.payload.len(),
             )
         };
-        let (prev_ts, prev_len, prev_type, prev_msid, prev_ext, prev_payload) = prev;
+        let (prev_ts, prev_field, prev_len, prev_type, prev_msid, prev_ext, prev_payload) = prev;
 
         // Resolve the message header fields against the inheritance.
         let mh = &self.inbound[basic_len..basic_len + mh_len];
@@ -276,7 +279,7 @@ impl ChunkReader {
             0 => (be24(mh, 0), be24(mh, 3) as usize, mh[6], le32(mh, 7), false),
             1 => (be24(mh, 0), be24(mh, 3) as usize, mh[6], prev_msid, true),
             2 => (be24(mh, 0), prev_len, prev_type, prev_msid, true),
-            _ => (0, prev_len, prev_type, prev_msid, true),
+            _ => (prev_field, prev_len, prev_type, prev_msid, true),
         };
 
         // Extended timestamp follows the message header when the 24-bit field is
@@ -323,6 +326,7 @@ impl ChunkReader {
         let stream = self.streams.get_mut(&csid).expect("inserted");
         if !in_progress {
             stream.timestamp = timestamp;
+            stream.timestamp_field = ts_field;
             stream.msg_length = msg_length;
             stream.msg_type = msg_type;
             stream.msg_stream_id = msg_stream_id;
@@ -1473,6 +1477,39 @@ mod tests {
         c.extend_from_slice(&msid.to_le_bytes());
         c.extend_from_slice(payload);
         c
+    }
+
+    #[test]
+    fn a_type_3_chunk_that_opens_a_message_repeats_the_last_delta() {
+        const TYPE_1_CSID_4: u8 = 0x44;
+        const TYPE_3_CSID_4: u8 = 0xc4;
+        const AUDIO: [u8; 2] = [0x72, 1];
+        let first_time = 1000;
+        let same_header = [TYPE_3_CSID_4, AUDIO[0], AUDIO[1]];
+        let mut stream = chunk(4, MSG_AUDIO, 1, first_time, &AUDIO);
+        // RTMP 5.3.1.2.4 takes the timestamp of a type 0 chunk as the delta of a type 3 chunk after it
+        stream.extend(same_header);
+        stream.extend([
+            TYPE_1_CSID_4,
+            0,
+            0,
+            20,
+            0,
+            0,
+            2,
+            MSG_AUDIO,
+            AUDIO[0],
+            AUDIO[1],
+        ]);
+        stream.extend(same_header);
+        stream.extend(same_header);
+
+        let mut reader = ChunkReader::new();
+        reader.push(&stream);
+        let times: Vec<u32> = core::iter::from_fn(|| reader.next_message())
+            .map(|(_, timestamp, _)| timestamp)
+            .collect();
+        assert_eq!(times, [1000, 2000, 2020, 2040, 2060]);
     }
 
     /// Drive C0/C1/C2 then connect / createStream / publish.
