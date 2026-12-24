@@ -650,7 +650,9 @@ Converters and sinks consume the field, matrix and range only.
 `Unknown` matrix or range, and `Identity` which names GBR planes, to BT.601
 limited, so an untagged stream converts exactly as it did before the field
 existed. That is the single place the fallback lives, and a better guess would
-change that function alone. The weights come from one `LumaCoefficients` table
+change that function alone. `GRAY8` is the exception: `pixel::sample_colorimetry` makes its
+unknown range full, as in GStreamer and ffmpeg. `videoconvert` copies the luma between `GRAY8` and
+another YUV format and states the range on its output caps. The weights come from one `LumaCoefficients` table
 beside `MatrixCoefficients`, the BT.601, BT.709 and BT.2020 NCL `(Kr, Kb)` pairs.
 `g2g-plugins`' `yuvmatrix` derives from them both the 8-bit fixed-point tables the
 CPU paths use (`videoconvert`, `videoconvertscale`, the

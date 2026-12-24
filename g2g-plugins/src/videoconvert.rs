@@ -10,7 +10,7 @@
 //!
 //! Color math is integer fixed-point, with the matrix and range taken from the
 //! caps colorimetry of whichever side carries YUV (BT.601 limited range when the
-//! stream says nothing). Same-family conversions skip it: RGBA<->BGRA is a
+//! stream says nothing, full range for `Gray8`). Same-family conversions skip it: RGBA<->BGRA is a
 //! channel swizzle and NV12<->I420 a chroma-plane repack, both lossless.
 //! Subsampled chroma rounds up at an odd width or height: the last chroma
 //! sample covers only the edge pixels that exist. CPU-only and `no_std`: this
@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use crate::pixel::pack_planes;
 use crate::pixel::{
     carries_yuv, chroma_420_offsets, chroma_420_size, frame_byte_size, planar_planes, row_bytes,
-    tight_plane,
+    sample_colorimetry, tight_plane,
 };
 use crate::videofx::{self, FrameOutput, RawStream};
 use crate::yuvmatrix::YuvRgbMatrix;
@@ -151,16 +151,22 @@ impl VideoConvert {
         self.target.or(self.resolved)
     }
 
-    /// The colorimetry of whichever side of this conversion carries YUV: the
-    /// input's when it does, else the negotiated output's (an RGB input being
-    /// encoded). An all-RGB pair has no matrix to apply and lands on the
-    /// unknown-resolves-to-BT.601 default nothing then reads.
-    fn conversion_colorimetry(&self, out_format: RawVideoFormat) -> Colorimetry {
+    /// Whichever side of this conversion carries YUV, with its caps colorimetry:
+    /// the input when it does, else the negotiated output (an RGB input being
+    /// encoded). `None` for an all-RGB pair, which has no matrix to apply.
+    fn yuv_side(&self, out_format: RawVideoFormat) -> Option<(RawVideoFormat, Colorimetry)> {
         match &self.input {
-            Some(input) if carries_yuv(input.format) => input.colorimetry,
-            _ if carries_yuv(out_format) => self.output_colorimetry,
-            _ => Colorimetry::UNKNOWN,
+            Some(input) if carries_yuv(input.format) => Some((input.format, input.colorimetry)),
+            _ => carries_yuv(out_format).then_some((out_format, self.output_colorimetry)),
         }
+    }
+
+    /// The matrix and range the samples of the YUV side have.
+    fn conversion_colorimetry(&self, out_format: RawVideoFormat) -> Colorimetry {
+        self.yuv_side(out_format)
+            .map_or(Colorimetry::UNKNOWN, |(format, colorimetry)| {
+                sample_colorimetry(format, colorimetry)
+            })
     }
 
     /// What the emitted frames carry: transfer and primaries ride through
@@ -168,20 +174,29 @@ impl VideoConvert {
     /// describe the samples written. A YUV target keeps the matrix + range of the
     /// YUV side, an RGB target has neither. An untagged stream stays untagged:
     /// the BT.601 fallback is this element's assumption, not a fact about the
-    /// stream.
+    /// stream. A conversion between `GRAY8` and another YUV format keeps the luma
+    /// samples, so it states the range that the other format does not default to.
     fn emitted_colorimetry(&self, out_format: RawVideoFormat) -> Colorimetry {
-        let source = self.conversion_colorimetry(out_format);
-        let input = self.input.as_ref().map(|i| i.colorimetry);
-        let (transfer, primaries) = input.map_or(
+        let (transfer, primaries) = self.input.as_ref().map_or(
             (
                 Colorimetry::UNKNOWN.transfer,
                 Colorimetry::UNKNOWN.primaries,
             ),
-            |c| (c.transfer, c.primaries),
+            |input| (input.colorimetry.transfer, input.colorimetry.primaries),
         );
-        let (matrix, range) = match carries_yuv(out_format) {
-            true => (source.matrix, source.range),
-            false => (MatrixCoefficients::Unknown, ColorRange::Unknown),
+        let (matrix, range) = match self.yuv_side(out_format) {
+            Some((format, declared)) if carries_yuv(out_format) => {
+                let samples = sample_colorimetry(format, declared);
+                let range = if samples == sample_colorimetry(out_format, declared) {
+                    declared.range
+                } else if samples.range == ColorRange::Full {
+                    ColorRange::Full
+                } else {
+                    ColorRange::Limited
+                };
+                (declared.matrix, range)
+            }
+            _ => (MatrixCoefficients::Unknown, ColorRange::Unknown),
         };
         Colorimetry {
             range,
@@ -570,7 +585,7 @@ pub(crate) mod display {
                 presented: presented_format(*format, native).ok_or(G2gError::CapsMismatch)?,
                 width: *width,
                 height: *height,
-                colorimetry: *colorimetry,
+                colorimetry: crate::pixel::sample_colorimetry(*format, *colorimetry),
                 pixel_aspect: *pixel_aspect,
                 negotiated: *format,
             })
@@ -691,7 +706,8 @@ pub(crate) mod display {
 /// Dispatch one frame conversion. `src` is validated to hold at least the
 /// input frame, `FORMATS` includes both formats, and `w` and `h` are not zero.
 /// `colorimetry` is the YUV side's, from its caps: it picks the matrix and range
-/// the color step uses, and an `UNKNOWN` one converts BT.601 limited. Public so
+/// the color step uses, and an `UNKNOWN` one converts BT.601 limited, or full for
+/// `Gray8`. Public so
 /// the `convert` benchmark can exercise this hot path directly.
 pub fn convert(
     src: &[u8],
@@ -701,13 +717,14 @@ pub fn convert(
     h: usize,
     colorimetry: Colorimetry,
 ) -> Box<[u8]> {
+    let yuv_side = if carries_yuv(from) { from } else { to };
     convert_strided(
         src,
         from,
         to,
         (w, h),
         row_bytes(from, w),
-        &YuvRgbMatrix::new(colorimetry),
+        &YuvRgbMatrix::new(sample_colorimetry(yuv_side, colorimetry)),
         &mut HubScratch::default(),
     )
 }
