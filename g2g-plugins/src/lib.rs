@@ -1585,6 +1585,8 @@ mod httphead;
 pub(crate) mod httprequest;
 #[cfg(feature = "http-server")]
 pub mod httpserver;
+#[cfg(any(feature = "srt", feature = "rist"))]
+mod sendtimestamps;
 #[cfg(any(
     feature = "remote",
     feature = "remote-ws",

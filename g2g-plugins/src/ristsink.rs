@@ -44,6 +44,7 @@ use crate::rist::{
     MP2T_PAYLOAD_TYPE,
 };
 use crate::rtcp;
+use crate::sendtimestamps::SendTimestamps;
 
 /// GStreamer's `ristsink` sends to this host by default.
 const DEFAULT_ADDRESS: &str = "localhost";
@@ -151,6 +152,7 @@ pub struct RistSink {
     next_round_robin_link: usize,
     history: RetransmissionHistory,
     timeline: FirstSegmentTimeline,
+    timestamps: SendTimestamps,
     last_rtp_timestamp: u32,
     last_media_sent_ns: u64,
     packets_sent: u64,
@@ -173,6 +175,7 @@ impl Default for RistSink {
             next_round_robin_link: 0,
             history: RetransmissionHistory::new(DEFAULT_SENDER_BUFFER_MS * NS_PER_MS),
             timeline: FirstSegmentTimeline::default(),
+            timestamps: SendTimestamps::default(),
             last_rtp_timestamp: 0,
             last_media_sent_ns: 0,
             packets_sent: 0,
@@ -581,12 +584,15 @@ impl AsyncElement for RistSink {
                     let bytes = frame
                         .domain
                         .require_system_slice(g2g_core::log::short_type_name::<Self>())?;
-                    let timestamp = crate::rtpklv::rtp_timestamp_from_pts(frame.timing.pts_ns);
                     // librist's `ristreceiver` drops media that comes before the first sender report
                     if self.packets_sent == 0 {
                         self.send_reports_if_due().await?;
                         tokio::time::sleep(FIRST_REPORT_LEAD).await;
                     }
+                    self.timestamps
+                        .advance(frame.timing.pts(), g2g_core::metrics::monotonic_ns());
+                    let timestamp =
+                        crate::rtpklv::rtp_timestamp_from_pts(self.timestamps.last_ns());
                     for payload in bytes.chunks(TS_DATAGRAM_PAYLOAD) {
                         self.send_media(payload, timestamp).await?;
                     }

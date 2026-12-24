@@ -682,6 +682,10 @@ where
                         break;
                     }
                 }
+                // rustls keeps the records a full socket did not take until the next flush
+                if stream.flush().await.is_err() {
+                    break;
+                }
             }
             r = stream.read(&mut chunk) => {
                 let n = match r {
@@ -1268,6 +1272,25 @@ mod tests {
         );
         // A non-STUN, non-ChannelData first byte is a desync, not a message.
         assert_eq!(stream_message_bounds(&[0x80, 0, 0, 0, 0]), None);
+    }
+
+    #[tokio::test]
+    async fn a_message_a_buffering_stream_holds_back_is_flushed() {
+        use tokio::io::AsyncReadExt;
+        const CHANNEL_DATA: [u8; 5] = [0x40, 0, 0, 1, 7];
+        const PADDED: [u8; 8] = [0x40, 0, 0, 1, 7, 0, 0, 0];
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bridge = udp.local_addr().unwrap();
+        let (stream, mut server) = tokio::io::duplex(1024);
+        tokio::spawn(bridge_loop(udp, tokio::io::BufWriter::new(stream)));
+        let element = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        element.send_to(&CHANNEL_DATA, bridge).await.unwrap();
+        let mut received = [0u8; PADDED.len()];
+        tokio::time::timeout(Duration::from_secs(5), server.read_exact(&mut received))
+            .await
+            .expect("the message arrives with no message behind it")
+            .unwrap();
+        assert_eq!(received, PADDED);
     }
 
     #[test]

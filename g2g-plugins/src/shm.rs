@@ -370,9 +370,12 @@ impl ShmServer {
         let deadline = tokio::time::Instant::now() + EOS_DRAIN_WINDOW;
         self.wait_until(deadline, |server| server.sent.is_empty())
             .await;
-        self.send_command(Command::CloseShmArea {
-            area_id: self.area.id(),
-        });
+        // gst's shmsrc crashes when it frees a buffer of an area it was told to close, and its filesink holds the last one
+        if self.sent.is_empty() {
+            self.send_command(Command::CloseShmArea {
+                area_id: self.area.id(),
+            });
+        }
         self.wait_until(deadline, Self::every_client_has_room).await;
         for client in &mut self.clients {
             let _ = client.stream.shutdown().await;

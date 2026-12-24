@@ -564,7 +564,7 @@ impl SrtSrc {
         );
         handshake.admit_only(self.stream_id.clone(), self.key_size.map(AesKeySize::bytes));
         handshake.admit_key_from(self.passphrase.clone());
-        let caller = accept_call(socket, &mut handshake, self.reconnects()).await?;
+        let caller = accept_call(socket, &mut handshake).await?;
         Ok((handshake, caller))
     }
 

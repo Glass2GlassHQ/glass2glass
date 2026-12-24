@@ -663,8 +663,6 @@ pub struct SrtHandshake {
     required_key_length: Option<usize>,
     #[cfg(feature = "srt")]
     key_rule: KeyRule,
-    #[cfg(feature = "srt")]
-    refused_key: bool,
     rejection: Option<u32>,
 }
 
@@ -701,8 +699,6 @@ impl SrtHandshake {
             required_key_length: None,
             #[cfg(feature = "srt")]
             key_rule: KeyRule::Any,
-            #[cfg(feature = "srt")]
-            refused_key: false,
             rejection: None,
         }
     }
@@ -746,8 +742,6 @@ impl SrtHandshake {
             required_key_length: None,
             #[cfg(feature = "srt")]
             key_rule: KeyRule::Any,
-            #[cfg(feature = "srt")]
-            refused_key: false,
             rejection: None,
         }
     }
@@ -775,12 +769,6 @@ impl SrtHandshake {
         self.key_rule
             .stream_key(self.peer_km())
             .map_err(|_| G2gError::Network(NetworkFailure::Connect))
-    }
-
-    // a listener rejected a caller over its key
-    #[cfg(feature = "srt")]
-    pub fn refused_key(&self) -> bool {
-        self.refused_key
     }
 
     // the handshake type of the rejection the peer answered with
@@ -1021,7 +1009,7 @@ impl SrtHandshake {
         }
     }
 
-    fn refusal(&mut self, conclusion: &Handshake) -> Option<u32> {
+    fn refusal(&self, conclusion: &Handshake) -> Option<u32> {
         if self
             .required_stream_id
             .as_ref()
@@ -1038,7 +1026,6 @@ impl SrtHandshake {
         }
         #[cfg(feature = "srt")]
         if let Err(reason) = self.key_rule.stream_key(conclusion.km.as_deref()) {
-            self.refused_key = true;
             return Some(reason);
         }
         None

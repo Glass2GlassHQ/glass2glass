@@ -138,6 +138,33 @@ async fn the_stream_ends_with_a_client_that_reads_nothing() {
     assert_eq!(sink.client_count(), 0);
 }
 
+#[tokio::test]
+async fn a_client_that_still_holds_a_buffer_is_not_told_its_area_closed() {
+    let path = socket_path("held");
+    let mut sink = open_sink(&path);
+    let (mut client, ()) = tokio::join!(connect(&path), send(&mut sink, payload_packet()));
+    let mut head = [0u8; COMMAND_BYTES];
+    client.read_exact(&mut head).await.unwrap();
+    let Some(Command::NewShmArea { path_size, .. }) = Command::decode(&head) else {
+        panic!("{head:?}");
+    };
+    let mut name = vec![0; path_size as usize];
+    client.read_exact(&mut name).await.unwrap();
+    client.read_exact(&mut head).await.unwrap();
+    assert!(matches!(
+        Command::decode(&head),
+        Some(Command::NewBuffer { .. })
+    ));
+    let mut rest = Vec::new();
+    let (_, end) = tokio::join!(
+        send(&mut sink, PipelinePacket::Eos),
+        client.read_to_end(&mut rest)
+    );
+    // windows reports the closed pipe as an error
+    assert!(end.is_ok() || cfg!(windows), "{end:?}");
+    assert_eq!(rest, [0u8; 0]);
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn an_area_cut_short_ends_the_source_with_an_error() {

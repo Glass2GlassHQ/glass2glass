@@ -40,7 +40,7 @@ use rist_common::{
     assert_recovered_through, bound_even_port_pair, collect_from_gst, free_even_port, loopback,
     output_path, rerun_on_port_collision, spawn_gst, stop_gst, synthetic_ts, FirstMediaOrder,
     LossyRelay, PacedTsSource, PeerProcess, RelayLog, ZeroClock, GST_BIND_WAIT, GST_DEADLINE,
-    RELAY_POLL,
+    RELAY_POLL, SEND_INTERVAL,
 };
 
 const MEDIA_SSRC: u32 = 0x1234_5670;
@@ -526,6 +526,7 @@ async fn g2g_to_g2g(
     let mut recorder = FileSink::new(&received_path);
     let mut player = PacedTsSource {
         stream: sent.to_vec(),
+        pts_interval: SEND_INTERVAL,
     };
     let receive = run_simple_pipeline(
         &mut source,
@@ -557,6 +558,7 @@ async fn g2g_to_g2g(
 async fn send_from_g2g(mut sink: RistSink, sent: &[u8]) {
     let mut player = PacedTsSource {
         stream: sent.to_vec(),
+        pts_interval: SEND_INTERVAL,
     };
     tokio::time::timeout(
         GST_DEADLINE,
