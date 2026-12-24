@@ -2165,7 +2165,16 @@ impl FfmpegVideoDec {
                                 if *width == Dim::Fixed(d.width) && *height == Dim::Fixed(d.height)
                         );
                         if geometry_matches {
-                            let expected = derive_output_caps(input, self.output_format());
+                            // without a parser upstream the caps do not have the matrix the bitstream has
+                            let mut input = input.clone();
+                            if let Caps::CompressedVideo { colorimetry, .. } = &mut input {
+                                if d.format.packed_rgb().is_some()
+                                    && colorimetry.matrix == g2g_core::MatrixCoefficients::Unknown
+                                {
+                                    colorimetry.matrix = g2g_core::MatrixCoefficients::Identity;
+                                }
+                            }
+                            let expected = derive_output_caps(&input, self.output_format());
                             debug_assert!(
                                 !expected
                                     .intersect(&CapsSet::one(new_caps.clone()))
@@ -2608,16 +2617,20 @@ fn derive_output_caps(input: &Caps, out: OutputFormat) -> CapsSet {
                         mk(RawVideoFormat::A420),
                         mk(RawVideoFormat::A444p12),
                     ];
-                    // jpeg 2000, still image and tagged codecs' RGB and palettized pictures convert to packed RGB
-                    if matches!(
-                        codec,
-                        VideoCodec::Tagged(_)
-                            | VideoCodec::Jpeg2000
-                            | VideoCodec::Dpx
-                            | VideoCodec::Tiff
-                            | VideoCodec::Exr
-                            | VideoCodec::Bmp
-                    ) {
+                    // jpeg 2000, still image and tagged codecs' RGB and palettized pictures convert to packed RGB,
+                    // h264, h265, vp9 and av1 code GBR planes under the identity matrix
+                    let codes_rgb = colorimetry.matrix == g2g_core::MatrixCoefficients::Identity;
+                    if codes_rgb
+                        || matches!(
+                            codec,
+                            VideoCodec::Tagged(_)
+                                | VideoCodec::Jpeg2000
+                                | VideoCodec::Dpx
+                                | VideoCodec::Tiff
+                                | VideoCodec::Exr
+                                | VideoCodec::Bmp
+                        )
+                    {
                         formats.extend([mk(RawVideoFormat::Rgba8), mk(RawVideoFormat::Rgb8)]);
                     }
                     CapsSet::from_alternatives(formats)
