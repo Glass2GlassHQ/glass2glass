@@ -1913,7 +1913,11 @@ mod tests {
             let sent = sent_minus_lost();
             stream.write_all(&[0u8; PAYLOAD]).await.unwrap();
             wait_until(|| sent_minus_lost() >= sent + PAYLOAD as u64).await;
-            assert_eq!(acknowledged_bytes(&session), acknowledged, "{scheme}");
+            // the acknowledgement of an earlier packet can still arrive after the link is cut
+            assert!(
+                acknowledged_bytes(&session) < acknowledged + PAYLOAD as u64,
+                "{scheme}"
+            );
             receiver.abort();
         }
     }
