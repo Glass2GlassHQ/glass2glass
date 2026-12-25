@@ -75,6 +75,15 @@ impl Area {
         }
     }
 
+    fn on_whole_pixels(self) -> Area {
+        Area {
+            left: self.left.round(),
+            top: self.top.round(),
+            right: self.right.round(),
+            bottom: self.bottom.round(),
+        }
+    }
+
     fn joined(self, other: Area) -> Area {
         Area {
             left: self.left.min(other.left),
@@ -659,7 +668,7 @@ impl AssTrack {
                             right: line_left + segment.right,
                             bottom: baseline + run.descent,
                         };
-                        Shape::new(rotation.rectangle(area.grown(border)))
+                        Shape::new(rotation.rectangle(area.grown(border).on_whole_pixels()))
                     })
                     .flatten();
                 draw_segment(
