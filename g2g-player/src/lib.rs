@@ -136,7 +136,7 @@ use videosink::GL_SHARED_OR_SYSTEM_FRAMES;
 #[cfg(feature = "vulkan-video")]
 use videosink::GPU_OR_SYSTEM_FRAMES;
 use videosink::{
-    FrameSlot, PlayerVideoSink, PLAYER_VIDEO_SINK, PLAYER_VIDEO_SINK_METADATA, SYSTEM_FRAMES,
+    DueFrames, PlayerVideoSink, PLAYER_VIDEO_SINK, PLAYER_VIDEO_SINK_METADATA, SYSTEM_FRAMES,
 };
 
 // matches g2g-launch, low latency without starving the source
@@ -257,7 +257,7 @@ pub enum Property {
     ContainerFps,
     // the picture size the container declares, before a decoder shrinks it, mpv's demux-w/h
     DemuxSize,
-    // frames never shown, late past max-lateness or replaced before the host rendered them
+    // frames never shown, late past max-lateness or dropped before the host rendered them
     FrameDropCount,
     // frames shown after their deadline
     DelayedFrameCount,
@@ -553,7 +553,7 @@ impl Default for Speed {
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     events: EventQueue,
-    frames: FrameSlot,
+    frames: DueFrames,
     paused: AtomicBool,
     speed: Speed,
     audio_delay_ns: Arc<AtomicI64>,
@@ -1383,6 +1383,7 @@ impl PlayerCore {
 
     fn retire_playback(&self, playback: Playback, stop: PlaybackStop) {
         playback.end(stop);
+        self.shared.frames.clear();
         self.forget_playback_state();
     }
 

@@ -100,9 +100,10 @@ int32_t g2g_player_observe(const G2gPlayer *player, uint32_t kind);
 int32_t g2g_player_wait_event(const G2gPlayer *player, uint64_t timeout_ns,
                               G2gPlayerEvent *out);
 int32_t g2g_player_wants_redraw(const G2gPlayer *player);
-/* Runs on a playback thread whenever a new picture is ready to draw. The
- * callback and user data must stay usable from any thread until player free,
- * and the callback must never unwind across the ABI. */
+/* Runs whenever a picture is ready to draw, on a playback thread or inside a
+ * player or render call, so it must only schedule a redraw. The callback and
+ * user data must stay usable from any thread until player free, and the
+ * callback must never unwind across the ABI. */
 typedef void (*G2gPlayerUpdate)(void *user);
 int32_t g2g_player_set_update_callback(const G2gPlayer *player,
                                        G2gPlayerUpdate update, void *user);

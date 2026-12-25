@@ -1263,7 +1263,7 @@ rate of its fixed-rate caps. A `DemuxProbe`, on the edge into the first
 the compressed caps, mpv's `demux-w` / `demux-h`, and records the stream time of
 the furthest frame it passed. `demuxer-cache-duration` is that stream time minus
 `time-pos`. `playervideosink` sets mpv's three other HUD counters:
-`frame-drop-count`, the pacer's late drops plus frames replaced in the slot before
+`frame-drop-count`, the pacer's late drops plus due frames dropped before
 the host rendered them, `vo-delayed-frame-count`, frames that reached it past
 their deadline and inside `max-lateness`, and `estimated-vf-fps`, from the last 10
 frame durations as mpv's is. All of them clear on `stop`.
@@ -1302,8 +1302,8 @@ an embedded track it sets `subtitle-ts-offset` on `textoverlay` or
 `screenshot` draws the shown frame a second time at its display size. The GL and
 software contexts use the software renderer, since the GL renderer draws system
 memory frames only. The wgpu context draws into a texture and reads it back. A
-redraw is requested after it, since the screenshot can take a new frame from the
-slot before the host has drawn it.
+redraw is requested after it, since the screenshot can take a due frame before the
+host has drawn it.
 `set_sound_output(SoundOutput::Discard)`, mpv's `ao=null`, ends the sound branch
 in `fakeaudiosink` instead of `autoaudiosink` from the next load on.
 `set_audio_callback` selects `playeraudiosink` for the next URI load. It holds
@@ -1316,11 +1316,14 @@ The host draws the frame due now into its own target, as with libmpv's render AP
 A URI load builds `playbin uri=... video-sink=playervideosink`. A launch line
 includes `playervideosink` for video, `playeraudiosink` for host PCM, or both.
 After `parse_launch` the player finds its sink nodes by metadata and attaches
-the corresponding callback or frame slot. `playervideosink` paces frames with
+the corresponding callback or `DueFrames`. `playervideosink` paces frames with
 `PresentationPacer` against a `MonotonicClock` it provides, converts each due frame
 to NV12 or RGBA, or a YUV frame deeper than 8 bits to P010
 (`glnv12::convert_for_display`), on the pipeline thread, puts it in
-the slot and calls the host's update callback. The render contexts run on the host's
+`DueFrames` and calls the host's update callback. Two frames can wait there, since a
+host that redraws at the frame rate gets two frames between some redraws. A third
+drops the oldest. A render takes one frame and calls the callback again when another
+waits. A seek or a stop drops the waiting frames. The render contexts run on the host's
 UI thread, so they only upload. `time-pos` shows a seek's target from the request
 until `playervideosink` presents the first frame after that seek's flush, as mpv's
 does, and a frame step shows the frame it lands on. `GlRenderContext::render` draws it
@@ -1340,7 +1343,7 @@ mpv dithers to `dither-depth`: `GlTarget::bits_per_channel` is the host's depth,
 mpv's `MPV_RENDER_PARAM_DEPTH`, and `WgpuRenderContext` takes 8 or 10 bits from a
 unorm target format and leaves sRGB and float targets undithered. `glsink`,
 `wgpusink` and `wgpucolorconvert` do not dither, as gst's `glimagesink` does not. `wants_redraw` is true
-while a due frame waits in the slot or a redraw was requested, the same
+while a due frame waits or a redraw was requested, the same
 condition as libmpv's `MPV_RENDER_UPDATE_FRAME`, and a render clears it.
 
 `set_overlay` takes filled rectangles in pixels of the picture after the

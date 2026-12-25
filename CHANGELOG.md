@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3444: `g2g-player` lets two due frames wait, so a host redrawing at the frame rate loses none.
 - M3443: `g2g-player` runs each element on its own thread, so a slow decoder does not delay the sinks.
 - M3442: `g2g-player` plays sound and pictures on time on Windows, with a 1 ms system timer.
 - M3439: `Player::with_gl_decode` decodes on the GPU OpenGL draws with, and `vulkandownload` reads Vulkan images back.

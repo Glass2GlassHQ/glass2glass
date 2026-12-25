@@ -48,22 +48,25 @@ pub(crate) struct DueFrame {
     pub(crate) frame: Frame,
 }
 
+// a host that redraws at the frame rate gets two frames between some redraws
+const MAX_WAITING_FRAMES: usize = 2;
+
 type UpdateCallback = Arc<dyn Fn() + Send + Sync>;
 
 #[derive(Default)]
-pub(crate) struct FrameSlot {
-    due: Mutex<Option<DueFrame>>,
+pub(crate) struct DueFrames {
+    waiting: Mutex<VecDeque<DueFrame>>,
     redraw_requested: AtomicBool,
     update: Mutex<Option<UpdateCallback>>,
 }
 
-impl std::fmt::Debug for FrameSlot {
+impl std::fmt::Debug for DueFrames {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("FrameSlot").finish_non_exhaustive()
+        f.debug_struct("DueFrames").finish_non_exhaustive()
     }
 }
 
-impl FrameSlot {
+impl DueFrames {
     fn notify_host(&self) {
         let update = self.update.lock().expect("update callback lock").clone();
         if let Some(update) = update {
@@ -71,16 +74,21 @@ impl FrameSlot {
         }
     }
 
-    // true when it replaces a frame the host never rendered
+    // true when it drops a frame the host never rendered
     fn put(&self, frame: DueFrame) -> bool {
-        let replaced = self
-            .due
-            .lock()
-            .expect("frame slot lock")
-            .replace(frame)
-            .is_some();
+        let mut waiting = self.waiting.lock().expect("due frames lock");
+        let is_full = waiting.len() == MAX_WAITING_FRAMES;
+        if is_full {
+            waiting.pop_front();
+        }
+        waiting.push_back(frame);
+        drop(waiting);
         self.notify_host();
-        replaced
+        is_full
+    }
+
+    pub(crate) fn clear(&self) {
+        self.waiting.lock().expect("due frames lock").clear();
     }
 
     pub(crate) fn request_redraw(&self) {
@@ -90,12 +98,19 @@ impl FrameSlot {
 
     pub(crate) fn take_for_render(&self) -> Option<DueFrame> {
         self.redraw_requested.store(false, Ordering::SeqCst);
-        self.due.lock().expect("frame slot lock").take()
+        let mut waiting = self.waiting.lock().expect("due frames lock");
+        let next = waiting.pop_front();
+        let has_more = !waiting.is_empty();
+        drop(waiting);
+        if has_more {
+            self.notify_host();
+        }
+        next
     }
 
     pub(crate) fn wants_redraw(&self) -> bool {
         self.redraw_requested.load(Ordering::SeqCst)
-            || self.due.lock().expect("frame slot lock").is_some()
+            || !self.waiting.lock().expect("due frames lock").is_empty()
     }
 
     pub(crate) fn set_update_callback(&self, update: Option<UpdateCallback>) {
@@ -112,7 +127,7 @@ pub(crate) struct PlayerVideoSink {
     pacer: PresentationPacer,
     awaiting_frame_after_flush: bool,
     caps_reported: bool,
-    replaced_unrendered: Arc<AtomicU64>,
+    dropped_unrendered: Arc<AtomicU64>,
     delayed: u64,
     recent_pts_ns: VecDeque<u64>,
 }
@@ -130,7 +145,7 @@ impl PlayerVideoSink {
             pacer: PresentationPacer::for_video_sink(),
             awaiting_frame_after_flush: false,
             caps_reported: false,
-            replaced_unrendered: Arc::default(),
+            dropped_unrendered: Arc::default(),
             delayed: 0,
             recent_pts_ns: VecDeque::new(),
         }
@@ -160,7 +175,7 @@ impl PlayerVideoSink {
     }
 
     fn report_drops(&self) {
-        let dropped = self.pacer.late_dropped() + self.replaced_unrendered.load(Ordering::SeqCst);
+        let dropped = self.pacer.late_dropped() + self.dropped_unrendered.load(Ordering::SeqCst);
         self.reports
             .send(move |shared| shared.set_frame_drop_count(dropped));
     }
@@ -313,11 +328,11 @@ impl AsyncElement for PlayerVideoSink {
                     wait_to_present(paced).await;
                     self.presented += 1;
                     let late_dropped = self.pacer.late_dropped();
-                    let replaced_unrendered = self.replaced_unrendered.clone();
+                    let dropped_unrendered = self.dropped_unrendered.clone();
                     self.reports.send(move |shared| {
                         if shared.frames.put(DueFrame { caps, frame }) {
-                            let replaced = replaced_unrendered.fetch_add(1, Ordering::SeqCst) + 1;
-                            shared.set_frame_drop_count(late_dropped + replaced);
+                            let unrendered = dropped_unrendered.fetch_add(1, Ordering::SeqCst) + 1;
+                            shared.set_frame_drop_count(late_dropped + unrendered);
                         }
                     });
                     if self.awaiting_frame_after_flush {
@@ -330,6 +345,7 @@ impl AsyncElement for PlayerVideoSink {
                 PipelinePacket::Flush => {
                     self.pacer.flush();
                     self.recent_pts_ns.clear();
+                    self.reports.send(|shared| shared.frames.clear());
                     if self.reports.active().is_some_and(Shared::take_seek_flush) {
                         self.awaiting_frame_after_flush = true;
                     }
@@ -338,5 +354,80 @@ impl AsyncElement for PlayerVideoSink {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::task::{Context, Poll};
+
+    use g2g_core::runtime::block_on;
+    use g2g_core::PushOutcome;
+
+    use super::*;
+
+    struct NoOutput;
+
+    impl OutputSink for NoOutput {
+        fn poll_push(
+            &mut self,
+            _: &mut Context<'_>,
+            _: &mut Option<PipelinePacket>,
+        ) -> Poll<Result<PushOutcome, G2gError>> {
+            unreachable!("a sink has no output")
+        }
+    }
+
+    fn frame(sequence: u64) -> DueFrame {
+        let domain = MemoryDomain::System(SystemSlice::from_boxed(Box::default()));
+        DueFrame {
+            caps: accepted_caps().alternatives()[0].clone(),
+            frame: Frame::new(domain, FrameTiming::default(), sequence),
+        }
+    }
+
+    fn taken(frames: &DueFrames) -> Option<u64> {
+        frames.take_for_render().map(|due| due.frame.sequence)
+    }
+
+    #[test]
+    fn two_frames_between_redraws_are_both_drawn() {
+        let frames = DueFrames::default();
+        let updates = Arc::new(AtomicU64::new(0));
+        let counted = updates.clone();
+        frames.set_update_callback(Some(Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })));
+        assert!(!frames.put(frame(0)));
+        assert!(!frames.put(frame(1)));
+        assert_eq!(updates.load(Ordering::SeqCst), 2);
+        assert_eq!(taken(&frames), Some(0));
+        // paused hosts get no later frame to call them back for the second one
+        assert_eq!(updates.load(Ordering::SeqCst), 3);
+        assert!(frames.wants_redraw());
+        assert_eq!(taken(&frames), Some(1));
+        assert_eq!(updates.load(Ordering::SeqCst), 3);
+        assert!(!frames.wants_redraw());
+    }
+
+    #[test]
+    fn a_host_that_falls_behind_loses_the_oldest_frame() {
+        let frames = DueFrames::default();
+        assert_eq!(
+            [0, 1, 2].map(|n| frames.put(frame(n))),
+            [false, false, true]
+        );
+        assert_eq!([(); 3].map(|()| taken(&frames)), [Some(1), Some(2), None]);
+    }
+
+    #[test]
+    fn a_flush_drops_the_waiting_frames() {
+        let shared = Arc::new(Shared::default());
+        let reports = RunReports::held(shared.clone());
+        reports.activate();
+        let mut sink = PlayerVideoSink::new(reports, SYSTEM_FRAMES);
+        shared.frames.put(frame(0));
+        block_on(sink.process(PipelinePacket::Flush, &mut NoOutput)).unwrap();
+        assert_eq!(taken(&shared.frames), None);
     }
 }

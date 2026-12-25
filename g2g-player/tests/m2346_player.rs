@@ -302,10 +302,10 @@ fn hud_counters_follow_a_clip_played_with_no_host_rendering() {
         panic!("no duration at the end");
     };
     let frames = (duration.as_nanos() / CLIP_FRAME_PERIOD.as_nanos()) as u64;
-    // only the last frame is still waiting for the host
+    // only the last two frames are still waiting for the host
     assert_eq!(
         player.property(Property::FrameDropCount),
-        PropertyChange::FrameDropCount(frames - 1)
+        PropertyChange::FrameDropCount(frames - 2)
     );
     player.stop();
     assert_eq!(
