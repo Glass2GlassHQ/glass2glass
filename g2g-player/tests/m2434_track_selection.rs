@@ -143,7 +143,13 @@ fn switches_audio_codecs_in_a_local_file_at_the_paused_position() {
             .count(),
         1
     );
-    assert_eq!(position(&player), Some(TARGET));
+    // matroska rounds aac timestamps to a millisecond, so no sample starts exactly at the target
+    let first_sample_after_target = TARGET + Duration::from_secs(1) / 44_100;
+    let switched = position(&player).unwrap();
+    assert!(
+        (TARGET..=first_sample_after_target).contains(&switched),
+        "{switched:?}"
+    );
     assert_eq!(
         player.property(Property::Pause),
         PropertyChange::Pause(true)
