@@ -2658,6 +2658,10 @@ struct YcbcrConverter {
     // the top-left of the stream's crop rectangle in a slot image
     picture_offset: (u32, u32),
     picture_plane_offsets: [vk::Offset3D; 2],
+    // `None` on a device that was not opened to share its pictures
+    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+    sharing: Option<PlaneSharing>,
+    compute_family: u32,
 }
 
 impl core::fmt::Debug for YcbcrConverter {
@@ -2819,6 +2823,9 @@ impl YcbcrConverter {
                 slot_extent,
                 picture_offset,
                 picture_plane_offsets,
+                #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                sharing: None,
+                compute_family,
             })
         }
     }
@@ -3113,6 +3120,20 @@ impl YcbcrConverter {
         wait_sem: vk::Semaphore,
         wait_stage: vk::PipelineStageFlags,
     ) -> Result<(), vk::Result> {
+        // SAFETY: forwarded contract.
+        unsafe { self.submit_signalling(wait_sem, wait_stage, vk::Semaphore::null()) }
+    }
+
+    /// [`submit_and_wait`](Self::submit_and_wait), signalling `signal_sem` unless it is null.
+    ///
+    /// # Safety
+    /// As `submit_and_wait`, and `signal_sem` is null or an unsignalled binary semaphore.
+    unsafe fn submit_signalling(
+        &self,
+        wait_sem: vk::Semaphore,
+        wait_stage: vk::PipelineStageFlags,
+        signal_sem: vk::Semaphore,
+    ) -> Result<(), vk::Result> {
         let dev = &self.raw_device;
         // SAFETY: contract above; the fence is reset before the one submission
         // that signals it.
@@ -3121,14 +3142,14 @@ impl YcbcrConverter {
             let cbs = [self.cb];
             let wait = [wait_sem];
             let stages = [wait_stage];
-            let submit = if wait_sem == vk::Semaphore::null() {
-                vk::SubmitInfo::default().command_buffers(&cbs)
-            } else {
-                vk::SubmitInfo::default()
-                    .wait_semaphores(&wait)
-                    .wait_dst_stage_mask(&stages)
-                    .command_buffers(&cbs)
-            };
+            let signal = [signal_sem];
+            let mut submit = vk::SubmitInfo::default().command_buffers(&cbs);
+            if wait_sem != vk::Semaphore::null() {
+                submit = submit.wait_semaphores(&wait).wait_dst_stage_mask(&stages);
+            }
+            if signal_sem != vk::Semaphore::null() {
+                submit = submit.signal_semaphores(&signal);
+            }
             dev.queue_submit(
                 self.compute_queue,
                 core::slice::from_ref(&submit),
@@ -3150,13 +3171,69 @@ impl YcbcrConverter {
         w: u32,
         h: u32,
         wait_sem: vk::Semaphore,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<DecodedTexture, VulkanVideoError> {
         // SAFETY: forwarded contract.
         unsafe {
             match output {
-                TextureOutput::Rgba => self.convert(picture, w, h, wait_sem),
-                TextureOutput::Nv12 => self.copy_nv12(picture, w, h, wait_sem),
+                TextureOutput::Rgba => self
+                    .convert(picture, w, h, wait_sem)
+                    .map(DecodedTexture::Wgpu),
+                TextureOutput::Nv12 => self
+                    .copy_nv12(picture, w, h, wait_sem)
+                    .map(DecodedTexture::Wgpu),
+                #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                TextureOutput::SharedPlanes => self
+                    .copy_to_shared_planes(picture, (w, h), wait_sem)
+                    .map(DecodedTexture::Shared),
             }
+        }
+    }
+
+    /// Copy the decoded picture's planes into two images OpenGL can import, and
+    /// signal their semaphore.
+    ///
+    /// # Safety
+    /// As [`convert`](Self::convert).
+    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+    unsafe fn copy_to_shared_planes(
+        &self,
+        picture: DecodedPicture,
+        size: (u32, u32),
+        wait_sem: vk::Semaphore,
+    ) -> Result<alloc::sync::Arc<crate::sharedplanes::SharedPlanes>, VulkanVideoError> {
+        let sharing = self
+            .sharing
+            .as_ref()
+            .ok_or(VulkanVideoError::ExtensionUnsupported)?;
+        let is_16_bit = self.nv12_format != vk::Format::G8_B8R8_2PLANE_420_UNORM;
+        let on = crate::sharedplanes::SharingDevice {
+            instance: &sharing.instance,
+            device: &self.raw_device,
+            wgpu_device: &self.wgpu_device,
+            wgpu_queue: &sharing.wgpu_queue,
+            memory_properties: &self.mem_props,
+        };
+        // SAFETY: `sharing` is set only on a device opened with both external fd
+        // extensions, and the copy is waited on before the planes are returned.
+        unsafe {
+            let planes = sharing.pool.take(on, is_16_bit, size)?;
+            let images = planes.images();
+            let copy = PlaneCopy {
+                images: &images,
+                planes: images.map(|image| (image, vk::ImageAspectFlags::COLOR)),
+                chroma_size: (size.0.div_ceil(2), size.1.div_ceil(2)),
+                next_reader: vk::QUEUE_FAMILY_EXTERNAL,
+            };
+            self.record_copy_planes(self.cb, picture, copy, size)
+                .and_then(|()| {
+                    self.submit_signalling(
+                        wait_sem,
+                        PICTURE_COPY_WAIT_STAGE,
+                        planes.ready_semaphore(),
+                    )
+                })
+                .map_err(VulkanVideoError::QueryFailed)?;
+            Ok(planes)
         }
     }
 
@@ -3233,7 +3310,20 @@ impl YcbcrConverter {
                 }
             };
             let submit_r = self
-                .record_copy_nv12(self.cb, picture, copy, texture_w, texture_h)
+                .record_copy_planes(
+                    self.cb,
+                    picture,
+                    PlaneCopy {
+                        images: &[copy],
+                        planes: [
+                            (copy, vk::ImageAspectFlags::PLANE_0),
+                            (copy, vk::ImageAspectFlags::PLANE_1),
+                        ],
+                        chroma_size: (texture_w / 2, texture_h / 2),
+                        next_reader: vk::QUEUE_FAMILY_IGNORED,
+                    },
+                    (texture_w, texture_h),
+                )
                 .and_then(|()| self.submit_and_wait(wait_sem, PICTURE_COPY_WAIT_STAGE));
             if let Err(e) = submit_r {
                 dev.destroy_image(copy, None);
@@ -3265,7 +3355,7 @@ impl YcbcrConverter {
         &self,
         output: TextureOutput,
         frame: &Nv12Frame,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<DecodedTexture, VulkanVideoError> {
         let dev = &self.raw_device;
         let err = VulkanVideoError::QueryFailed;
         let layout = ReadbackLayout::new(
@@ -3440,37 +3530,55 @@ impl YcbcrConverter {
     /// `picture_offset` (the coded image is aligned past an odd picture edge, so
     /// the column and row beyond it are decoded samples) and `dst` at least
     /// `w` x `h`.
-    unsafe fn record_copy_nv12(
+    unsafe fn record_copy_planes(
         &self,
         cb: vk::CommandBuffer,
         src: DecodedPicture,
-        dst: vk::Image,
-        w: u32,
-        h: u32,
+        dst: PlaneCopy<'_>,
+        luma_size: (u32, u32),
     ) -> Result<(), vk::Result> {
         let dev = &self.raw_device;
         let [luma_offset, chroma_offset] = self.picture_plane_offsets;
-        let plane = |aspect: vk::ImageAspectFlags, src_offset: vk::Offset3D, pw: u32, ph: u32| {
+        let plane = |src_aspect: vk::ImageAspectFlags,
+                     src_offset: vk::Offset3D,
+                     dst_aspect: vk::ImageAspectFlags,
+                     (width, height): (u32, u32)| {
             let dst_layers = vk::ImageSubresourceLayers {
-                aspect_mask: aspect,
+                aspect_mask: dst_aspect,
                 mip_level: 0,
                 base_array_layer: 0,
                 layer_count: 1,
             };
             vk::ImageCopy::default()
-                .src_subresource(src.layers(aspect))
+                .src_subresource(src.layers(src_aspect))
                 .src_offset(src_offset)
                 .dst_subresource(dst_layers)
                 .extent(vk::Extent3D {
-                    width: pw,
-                    height: ph,
+                    width,
+                    height,
                     depth: 1,
                 })
         };
-        // The chroma plane is half size in both directions.
-        let regions = [
-            plane(vk::ImageAspectFlags::PLANE_0, luma_offset, w, h),
-            plane(vk::ImageAspectFlags::PLANE_1, chroma_offset, w / 2, h / 2),
+        let [(luma, luma_aspect), (chroma, chroma_aspect)] = dst.planes;
+        let copies = [
+            (
+                luma,
+                plane(
+                    vk::ImageAspectFlags::PLANE_0,
+                    luma_offset,
+                    luma_aspect,
+                    luma_size,
+                ),
+            ),
+            (
+                chroma,
+                plane(
+                    vk::ImageAspectFlags::PLANE_1,
+                    chroma_offset,
+                    chroma_aspect,
+                    dst.chroma_size,
+                ),
+            ),
         ];
         // SAFETY: contract above.
         unsafe {
@@ -3485,14 +3593,17 @@ impl YcbcrConverter {
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .image(src.image)
                 .subresource_range(src.range());
-            let dst_to_write = vk::ImageMemoryBarrier::default()
-                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(dst)
-                .subresource_range(color_range());
+            let mut before = alloc::vec::Vec::from([src_to_read]);
+            before.extend(dst.images.iter().map(|&image| {
+                vk::ImageMemoryBarrier::default()
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(image)
+                    .subresource_range(color_range())
+            }));
             dev.cmd_pipeline_barrier(
                 cb,
                 PICTURE_COPY_WAIT_STAGE,
@@ -3500,27 +3611,37 @@ impl YcbcrConverter {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                &[src_to_read, dst_to_write],
+                &before,
             );
-            dev.cmd_copy_image(
-                cb,
-                src.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                dst,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &regions,
-            );
-            let mut after = alloc::vec::Vec::with_capacity(2);
-            after.push(
-                vk::ImageMemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(dst)
-                    .subresource_range(color_range()),
-            );
+            for (image, region) in copies {
+                dev.cmd_copy_image(
+                    cb,
+                    src.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+            }
+            // vulkan ignores the families only when both are QUEUE_FAMILY_IGNORED
+            let writer = match dst.next_reader {
+                vk::QUEUE_FAMILY_IGNORED => vk::QUEUE_FAMILY_IGNORED,
+                _ => self.compute_family,
+            };
+            let mut after: alloc::vec::Vec<_> = dst
+                .images
+                .iter()
+                .map(|&image| {
+                    vk::ImageMemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(writer)
+                        .dst_queue_family_index(dst.next_reader)
+                        .image(image)
+                        .subresource_range(color_range())
+                })
+                .collect();
             if src.source.restore() {
                 after.push(
                     vk::ImageMemoryBarrier::default()
@@ -3546,6 +3667,15 @@ impl YcbcrConverter {
         }
         Ok(())
     }
+}
+
+// where `YcbcrConverter::record_copy_planes` copies a picture to
+struct PlaneCopy<'a> {
+    images: &'a [vk::Image],
+    planes: [(vk::Image, vk::ImageAspectFlags); 2],
+    chroma_size: (u32, u32),
+    // the queue family that samples the copy, `QUEUE_FAMILY_IGNORED` for the same one
+    next_reader: u32,
 }
 
 // the buffer and image `YcbcrConverter::output_uploaded` creates, null until made
@@ -3587,6 +3717,47 @@ struct Transients {
     set: vk::DescriptorSet,
 }
 
+/// A picture as the GPU-texture path hands it on.
+#[derive(Debug, Clone)]
+pub enum DecodedTexture {
+    Wgpu(wgpu::Texture),
+    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+    Shared(alloc::sync::Arc<crate::sharedplanes::SharedPlanes>),
+}
+
+impl DecodedTexture {
+    pub fn width(&self) -> u32 {
+        self.size().0
+    }
+
+    pub fn height(&self) -> u32 {
+        self.size().1
+    }
+
+    fn size(&self) -> (u32, u32) {
+        match self {
+            Self::Wgpu(texture) => (texture.width(), texture.height()),
+            #[cfg(all(target_os = "linux", feature = "gl-render"))]
+            Self::Shared(planes) => planes.size(),
+        }
+    }
+
+    fn into_wgpu(self) -> Result<wgpu::Texture, VulkanVideoError> {
+        match self {
+            Self::Wgpu(texture) => Ok(texture),
+            #[cfg(all(target_os = "linux", feature = "gl-render"))]
+            Self::Shared(_) => Err(VulkanVideoError::ExtensionUnsupported),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "gl-render"))]
+struct PlaneSharing {
+    instance: ash::Instance,
+    wgpu_queue: wgpu::Queue,
+    pool: crate::sharedplanes::SharedPlanePool,
+}
+
 /// Whichever of `TEXTURE_FORMAT_NV12` / `TEXTURE_FORMAT_P010` the adapter offers,
 /// so a decoded 8-bit or 10-bit picture can be imported as a two-plane wgpu
 /// texture; empty when it offers neither.
@@ -3598,6 +3769,9 @@ pub enum TextureOutput {
     /// A copy of the decoded two-plane picture, imported as a
     /// `TextureFormat::NV12` (8-bit) or `TextureFormat::P010` (10-bit) texture.
     Nv12,
+    /// A copy of the decoded two-plane picture in images OpenGL can import.
+    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+    SharedPlanes,
 }
 
 /// A wgpu device opened with a Vulkan Video H.264 decode queue + extensions.
@@ -3638,6 +3812,9 @@ pub struct VulkanVideoDevice {
     /// Requested DPB image count (the element's `num-dpb-slots` property), or
     /// `None` to size the DPB from the stream alone. See [`Self::dpb_slot_count`].
     dpb_slots_request: Option<u32>,
+    // raw Vulkan pictures are copied into images another graphics API can import
+    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+    shares_planes: bool,
 }
 
 impl VulkanVideoDevice {
@@ -3699,18 +3876,56 @@ pub struct MultiCodecDecodeDevice {
     codec_caps: DecodeCapsByCodec,
 }
 
+// every codec the GPU decodes, since the device opens before the codec of the next stream is known
+const PLAYER_CODECS: [VulkanVideoCodec; 3] = [
+    VulkanVideoCodec::H264,
+    VulkanVideoCodec::H265,
+    VulkanVideoCodec::Av1,
+];
+
+#[cfg(all(target_os = "linux", feature = "gl-render"))]
+#[derive(Debug)]
+pub enum GlDecodeError {
+    OpenGl(alloc::string::String),
+    Vulkan(VulkanVideoError),
+}
+
+#[cfg(all(target_os = "linux", feature = "gl-render"))]
+impl core::fmt::Display for GlDecodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::OpenGl(reason) => f.write_str(reason),
+            Self::Vulkan(error) => write!(f, "the GPU OpenGL draws with cannot decode: {error:?}"),
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "gl-render"))]
+impl std::error::Error for GlDecodeError {}
+
 impl MultiCodecDecodeDevice {
     pub async fn open() -> Result<Self, VulkanVideoError> {
-        // every codec the GPU decodes, since the device opens before the codec of the next stream is known
-        open_decode_device_for(
-            &[
-                VulkanVideoCodec::H264,
-                VulkanVideoCodec::H265,
-                VulkanVideoCodec::Av1,
-            ],
-            None,
-        )
-        .await
+        open_decode_device_for(&PLAYER_CODECS, DecodeGpu::Preferred).await
+    }
+
+    /// Open the GPU the current OpenGL context draws with, so
+    /// [`GlVideoRenderer`](crate::glnv12::GlVideoRenderer) draws the decoded
+    /// pictures without a copy through system memory.
+    ///
+    /// # Safety
+    /// The GL context `loader` resolves entry points for must be current.
+    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+    pub unsafe fn open_for_gl(
+        loader: impl Fn(&str) -> *const core::ffi::c_void,
+    ) -> Result<Self, GlDecodeError> {
+        // SAFETY: forwarded from the caller.
+        let identity = unsafe { crate::glsharedplanes::gl_gpu_identity(&loader) }
+            .map_err(GlDecodeError::OpenGl)?;
+        block_on(open_decode_device_for(
+            &PLAYER_CODECS,
+            DecodeGpu::Identity(identity),
+        ))
+        .map_err(GlDecodeError::Vulkan)
     }
 
     pub fn gpu_context(&self) -> crate::gpu::GpuContext {
@@ -3757,6 +3972,15 @@ pub async fn open_decode_device(
     open_decode_device_at(codec, None).await
 }
 
+#[derive(Debug, Clone, Copy)]
+enum DecodeGpu {
+    // a discrete GPU when there is one
+    Preferred,
+    Index(u32),
+    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+    Identity(crate::sharedplanes::GpuIdentity),
+}
+
 // the GPU `open_decode_device_at` decodes on, before its device is opened
 struct DecodeAdapter {
     instance: wgpu::Instance,
@@ -3768,7 +3992,7 @@ struct DecodeAdapter {
 
 async fn select_decode_adapter(
     codecs: &[VulkanVideoCodec],
-    device_index: Option<u32>,
+    gpu: DecodeGpu,
 ) -> Result<DecodeAdapter, VulkanVideoError> {
     // Pick a Vulkan adapter that actually supports this codec's hardware decode.
     // `request_adapter(HighPerformance)` is not codec-aware: on a multi-GPU host
@@ -3804,6 +4028,12 @@ async fn select_decode_adapter(
                 let shared = hal_adapter.shared_instance();
                 let raw_instance = shared.raw_instance();
                 let phys = hal_adapter.raw_physical_device();
+                #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                if let DecodeGpu::Identity(wanted) = gpu {
+                    if crate::sharedplanes::GpuIdentity::of(raw_instance, phys) != wanted {
+                        continue;
+                    }
+                }
                 let mut codec_caps = alloc::vec::Vec::new();
                 for &codec in codecs {
                     if let Ok(caps) =
@@ -3837,12 +4067,14 @@ async fn select_decode_adapter(
             }
         }
         if !candidates.is_empty() {
-            let idx = match device_index {
-                Some(i) if (i as usize) < candidates.len() => i as usize,
+            let idx = match gpu {
+                DecodeGpu::Index(i) if (i as usize) < candidates.len() => i as usize,
                 // A named device that does not exist is an error, not a silent
                 // fall back to another GPU.
-                Some(_) => return Err(VulkanVideoError::NoSuchDevice),
-                None => candidates.iter().position(|c| c.3).unwrap_or(0),
+                DecodeGpu::Index(_) => return Err(VulkanVideoError::NoSuchDevice),
+                DecodeGpu::Preferred => candidates.iter().position(|c| c.3).unwrap_or(0),
+                #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                DecodeGpu::Identity(_) => 0,
             };
             let (adapter, codec_caps, compute_family, _) = candidates.swap_remove(idx);
             return Ok(DecodeAdapter {
@@ -3867,19 +4099,20 @@ pub async fn open_decode_device_at(
     codec: VulkanVideoCodec,
     device_index: Option<u32>,
 ) -> Result<VulkanVideoDevice, VulkanVideoError> {
-    Ok(open_decode_device_for(&[codec], device_index).await?.device)
+    let gpu = device_index.map_or(DecodeGpu::Preferred, DecodeGpu::Index);
+    Ok(open_decode_device_for(&[codec], gpu).await?.device)
 }
 
 async fn open_decode_device_for(
     codecs: &[VulkanVideoCodec],
-    device_index: Option<u32>,
+    gpu: DecodeGpu,
 ) -> Result<MultiCodecDecodeDevice, VulkanVideoError> {
     let DecodeAdapter {
         instance,
         adapter,
         codec_caps,
         compute_family,
-    } = select_decode_adapter(codecs, device_index).await?;
+    } = select_decode_adapter(codecs, gpu).await?;
 
     let caps = codec_caps[0].1.clone();
     let decode_family = caps.decode_queue_family;
@@ -3955,6 +4188,17 @@ async fn open_decode_device_for(
                         }
                         if want_hdr_metadata {
                             args.extensions.push(ash::ext::hdr_metadata::NAME);
+                        }
+                        #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                        if matches!(gpu, DecodeGpu::Identity(_)) {
+                            for shared in [
+                                ash::khr::external_memory_fd::NAME,
+                                ash::khr::external_semaphore_fd::NAME,
+                            ] {
+                                if !args.extensions.contains(&shared) {
+                                    args.extensions.push(shared);
+                                }
+                            }
                         }
                         // wgpu opens family 0; add the decode family (and a
                         // distinct compute family) only if distinct (Vulkan
@@ -4081,6 +4325,8 @@ async fn open_decode_device_for(
         present_capable: want_swapchain,
         hdr_metadata_supported: want_hdr_metadata,
         dpb_slots_request: None,
+        #[cfg(all(target_os = "linux", feature = "gl-render"))]
+        shares_planes: matches!(gpu, DecodeGpu::Identity(_)),
     };
     Ok(MultiCodecDecodeDevice { device, codec_caps })
 }
@@ -6083,6 +6329,16 @@ impl VulkanVideoDevice {
                 )
             } {
                 Ok(converter) => {
+                    #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                    let converter = {
+                        let mut converter = converter;
+                        converter.sharing = self.shares_planes.then(|| PlaneSharing {
+                            instance: self.raw_instance.clone(),
+                            wgpu_queue: self.wgpu_queue.clone(),
+                            pool: Default::default(),
+                        });
+                        converter
+                    };
                     // Decode -> compute chaining semaphore (per-frame, drained each
                     // picture). On failure, drop the converter and free the rest.
                     // SAFETY: valid create info from `self.raw_device`.
@@ -7589,7 +7845,7 @@ impl DpbCore {
         slot: usize,
         w: u32,
         h: u32,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<DecodedTexture, VulkanVideoError> {
         let picture = self.decoded_picture(slot);
         let tex = {
             let gpu = self.gpu.as_ref().ok_or(VulkanVideoError::NoComputeQueue)?;
@@ -7618,7 +7874,7 @@ impl DpbCore {
         slot: usize,
         w: u32,
         h: u32,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<DecodedTexture, VulkanVideoError> {
         let picture = self.decoded_picture(slot);
         let gpu = self.gpu.as_ref().ok_or(VulkanVideoError::NoComputeQueue)?;
         // SAFETY: forwarded contract; a null wait means no chained decode, and
@@ -7647,7 +7903,7 @@ impl DpbCore {
         extent: (u32, u32),
         fg: &Av1FilmGrain,
         is_id: bool,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<DecodedTexture, VulkanVideoError> {
         let mut frame = self.read_picture_nv12(slot, extent)?;
         apply_film_grain_nv12(&mut frame, fg, is_id);
         let color = self.color;
@@ -7659,8 +7915,14 @@ impl DpbCore {
         let device = &gpu.converter.wgpu_device;
         let queue = &gpu.wgpu_queue;
         Ok(match gpu.output {
-            TextureOutput::Nv12 => nv12_to_two_plane_texture(device, queue, &frame)?,
-            TextureOutput::Rgba => nv12_to_rgba_texture(device, queue, &frame, color),
+            TextureOutput::Nv12 => {
+                DecodedTexture::Wgpu(nv12_to_two_plane_texture(device, queue, &frame)?)
+            }
+            TextureOutput::Rgba => {
+                DecodedTexture::Wgpu(nv12_to_rgba_texture(device, queue, &frame, color))
+            }
+            #[cfg(all(target_os = "linux", feature = "gl-render"))]
+            TextureOutput::SharedPlanes => gpu.converter.output_uploaded(gpu.output, &frame)?,
         })
     }
 
@@ -7670,7 +7932,7 @@ impl DpbCore {
         slot: usize,
         extent: (u32, u32),
         field: FieldParity,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<DecodedTexture, VulkanVideoError> {
         let mut frame = self.read_picture_nv12(slot, extent)?;
         frame.double_field_rows(field);
         let gpu = self.gpu.as_ref().ok_or(VulkanVideoError::NoComputeQueue)?;
@@ -7869,14 +8131,14 @@ impl H264DpbDecoder {
         let mut textures = alloc::vec::Vec::with_capacity(pictures.len());
         for picture in pictures {
             if let Some((texture, _meta)) = self.decode_picture_to_texture(&picture)? {
-                textures.push(texture);
+                textures.push(texture.into_wgpu()?);
             }
         }
         Ok(reorder_to_display_order(textures, &metas))
     }
 
     /// Streaming decode of one access unit to GPU-resident RGBA textures: one
-    /// `(PictureMeta, wgpu::Texture)` per frame it completes, in CODING order, with
+    /// `(PictureMeta, DecodedTexture)` per frame it completes, in CODING order, with
     /// the DPB / POC state left intact across calls (unlike
     /// [`decode_all_to_textures`](Self::decode_all_to_textures), whose indexing
     /// pass resets it, making it whole-stream-only). A streaming caller reorders
@@ -7885,8 +8147,13 @@ impl H264DpbDecoder {
     pub fn decode_push_to_textures(
         &mut self,
         stream: &[u8],
-    ) -> Result<(alloc::vec::Vec<PictureMeta>, alloc::vec::Vec<wgpu::Texture>), VulkanVideoError>
-    {
+    ) -> Result<
+        (
+            alloc::vec::Vec<PictureMeta>,
+            alloc::vec::Vec<DecodedTexture>,
+        ),
+        VulkanVideoError,
+    > {
         if self.core.gpu.is_none() {
             return Err(VulkanVideoError::NoComputeQueue);
         }
@@ -7962,7 +8229,7 @@ impl H264DpbDecoder {
         {
             self.decode_into_slot(picture, false)?;
         }
-        self.decode_frame_to_texture(&frames[target])
+        self.decode_frame_to_texture(&frames[target])?.into_wgpu()
     }
 
     /// Like [`decode_range_to_texture`](Self::decode_range_to_texture) but
@@ -7990,7 +8257,10 @@ impl H264DpbDecoder {
         }
         let mut out = alloc::vec::Vec::with_capacity(target - start + 1);
         for (offset, frame) in frames[start..=target].iter().enumerate() {
-            out.push((start + offset, self.decode_frame_to_texture(frame)?));
+            out.push((
+                start + offset,
+                self.decode_frame_to_texture(frame)?.into_wgpu()?,
+            ));
         }
         Ok(out)
     }
@@ -8124,7 +8394,7 @@ impl H264DpbDecoder {
     fn decode_picture_to_texture(
         &mut self,
         picture: &H264Picture<'_>,
-    ) -> Result<Option<(wgpu::Texture, PictureMeta)>, VulkanVideoError> {
+    ) -> Result<Option<(DecodedTexture, PictureMeta)>, VulkanVideoError> {
         let (w, h) = self.core.output_extent;
         // Chain the decode to its ycbcr conversion via `sem_dc` (no CPU stall
         // between them); the decode is submitted async and its bitstream held until
@@ -8149,7 +8419,7 @@ impl H264DpbDecoder {
     fn decode_frame_to_texture(
         &mut self,
         frame: &CodedH264Frame<'_, '_>,
-    ) -> Result<wgpu::Texture, VulkanVideoError> {
+    ) -> Result<DecodedTexture, VulkanVideoError> {
         let mut decoded = None;
         for picture in frame.pictures {
             decoded = self.decode_picture_to_texture(picture)?;
@@ -8511,22 +8781,27 @@ impl H265DpbDecoder {
             // decode from the start never skips: no IRAP has NoRaslOutputFlag == 1
             // past the first, so `metas` and `textures` stay aligned for reorder.)
             if let Some(tex) = self.decode_picture_to_texture(picture)? {
-                textures.push(tex);
+                textures.push(tex.into_wgpu()?);
             }
         }
         Ok(reorder_to_display_order(textures, &metas))
     }
 
     /// Streaming decode of one access unit to GPU-resident RGBA textures: one
-    /// `(PictureMeta, wgpu::Texture)` per DECODED picture, in coding order, with
+    /// `(PictureMeta, DecodedTexture)` per DECODED picture, in coding order, with
     /// the DPB / POC state left intact across calls (the H.265 sibling of
     /// [`H264DpbDecoder::decode_push_to_textures`]). A RASL discarded by a
     /// tune-in yields neither a meta nor a texture, keeping the pair aligned.
     pub fn decode_push_to_textures(
         &mut self,
         stream: &[u8],
-    ) -> Result<(alloc::vec::Vec<PictureMeta>, alloc::vec::Vec<wgpu::Texture>), VulkanVideoError>
-    {
+    ) -> Result<
+        (
+            alloc::vec::Vec<PictureMeta>,
+            alloc::vec::Vec<DecodedTexture>,
+        ),
+        VulkanVideoError,
+    > {
         if self.core.gpu.is_none() {
             return Err(VulkanVideoError::NoComputeQueue);
         }
@@ -8573,7 +8848,8 @@ impl H265DpbDecoder {
             self.decode_into_slot(picture, false)?;
         }
         self.decode_picture_to_texture(&pictures[target])?
-            .ok_or(VulkanVideoError::UnsupportedStream)
+            .ok_or(VulkanVideoError::UnsupportedStream)?
+            .into_wgpu()
     }
 
     /// Materialize a texture for every DECODED picture in `start..=target`, each
@@ -8597,7 +8873,7 @@ impl H265DpbDecoder {
         let mut out = alloc::vec::Vec::with_capacity(target - start + 1);
         for (offset, picture) in pictures[start..=target].iter().enumerate() {
             if let Some(tex) = self.decode_picture_to_texture(picture)? {
-                out.push((start + offset, tex));
+                out.push((start + offset, tex.into_wgpu()?));
             }
         }
         Ok(out)
@@ -8692,7 +8968,7 @@ impl H265DpbDecoder {
     fn decode_picture_to_texture(
         &mut self,
         picture: &H265Picture<'_>,
-    ) -> Result<Option<wgpu::Texture>, VulkanVideoError> {
+    ) -> Result<Option<DecodedTexture>, VulkanVideoError> {
         let (w, h) = self.core.output_extent;
         // Chain the decode to its ycbcr conversion via `sem_dc` (see the H.264
         // sibling); the decode is async and its bitstream held until convert done.
@@ -9094,13 +9370,16 @@ impl Av1DpbDecoder {
                 } = op
                 {
                     if let Some(tex) = self.decode_frame_to_texture(payload)? {
-                        out.push(tex);
+                        out.push(tex.into_wgpu()?);
                     }
                 }
             }
             return Ok(out);
         }
-        self.decode_ops_to_textures(ops)
+        self.decode_ops_to_textures(ops)?
+            .into_iter()
+            .map(DecodedTexture::into_wgpu)
+            .collect()
     }
 
     /// Decode one temporal unit to GPU textures in DISPLAY order via the
@@ -9110,7 +9389,7 @@ impl Av1DpbDecoder {
     pub fn decode_display_to_textures(
         &mut self,
         stream: &[u8],
-    ) -> Result<alloc::vec::Vec<wgpu::Texture>, VulkanVideoError> {
+    ) -> Result<alloc::vec::Vec<DecodedTexture>, VulkanVideoError> {
         if self.core.gpu.is_none() {
             return Err(VulkanVideoError::NoComputeQueue);
         }
@@ -9123,7 +9402,7 @@ impl Av1DpbDecoder {
     fn decode_ops_to_textures(
         &mut self,
         ops: alloc::vec::Vec<Av1Op<'_>>,
-    ) -> Result<alloc::vec::Vec<wgpu::Texture>, VulkanVideoError> {
+    ) -> Result<alloc::vec::Vec<DecodedTexture>, VulkanVideoError> {
         // Film grain (when present) is synthesized on the CPU-read-back NV12 and the
         // result uploaded, since the GPU ycbcr pass produces the grain-free
         // reconstruction (see `grained_picture_to_texture`); a grain-free displayed
@@ -9257,7 +9536,7 @@ impl Av1DpbDecoder {
     fn decode_frame_to_texture(
         &mut self,
         payload: &[u8],
-    ) -> Result<Option<wgpu::Texture>, VulkanVideoError> {
+    ) -> Result<Option<DecodedTexture>, VulkanVideoError> {
         // Chain the decode to its ycbcr conversion via `sem_dc` (see the H.264
         // sibling); the decode is async and its bitstream held until convert done.
         self.core.chain_next = true;
@@ -10644,7 +10923,7 @@ impl DpbDecoderKind {
     fn decode_display_to_textures(
         &mut self,
         au: &[u8],
-    ) -> Result<alloc::vec::Vec<wgpu::Texture>, VulkanVideoError> {
+    ) -> Result<alloc::vec::Vec<DecodedTexture>, VulkanVideoError> {
         match self {
             DpbDecoderKind::Av1(d) => d.decode_display_to_textures(au),
             DpbDecoderKind::H264(_) | DpbDecoderKind::H265(_) => {
@@ -10675,8 +10954,13 @@ impl DpbDecoderKind {
     fn decode_push_to_textures(
         &mut self,
         au: &[u8],
-    ) -> Result<(alloc::vec::Vec<PictureMeta>, alloc::vec::Vec<wgpu::Texture>), VulkanVideoError>
-    {
+    ) -> Result<
+        (
+            alloc::vec::Vec<PictureMeta>,
+            alloc::vec::Vec<DecodedTexture>,
+        ),
+        VulkanVideoError,
+    > {
         match self {
             DpbDecoderKind::H264(d) => d.decode_push_to_textures(au),
             DpbDecoderKind::H265(d) => d.decode_push_to_textures(au),
@@ -10880,7 +11164,7 @@ pub struct VulkanVideoDec {
     /// (coded-video-sequence, POC) reorder over `wgpu::Texture` payloads, fed
     /// synchronously by `decode_push_to_textures` (metas pair 1:1, no FIFO).
     /// AV1's texture path needs none: its display order is the op order.
-    reorder_tex: ReorderBuffer<TimedPicture<wgpu::Texture>>,
+    reorder_tex: ReorderBuffer<TimedPicture<DecodedTexture>>,
     // of the last picture that codes fields, so a deinterlacer keeps its window through the others
     latched_interlace: g2g_core::Interlace,
     /// The reorder depth the current stream asks for (`ensure_decoder` derives it
@@ -10976,7 +11260,9 @@ impl VulkanVideoDec {
             let Some(vulkan_codec) = VulkanVideoCodec::from_video_codec(codec) else {
                 continue;
             };
-            let Ok(selected) = block_on(select_decode_adapter(&[vulkan_codec], None)) else {
+            let Ok(selected) =
+                block_on(select_decode_adapter(&[vulkan_codec], DecodeGpu::Preferred))
+            else {
                 continue;
             };
             let (_, caps) = &selected.codec_caps[0];
@@ -11094,6 +11380,13 @@ impl VulkanVideoDec {
     /// the caps settled on `Nv12` or `P010` (unsolved caps take the preferred
     /// `Rgba8`).
     fn texture_output(&self) -> TextureOutput {
+        #[cfg(all(target_os = "linux", feature = "gl-render"))]
+        {
+            let shares_planes = self.device.as_ref().is_some_and(|dev| dev.shares_planes);
+            if shares_planes && self.out_domain == MemoryDomainKind::VulkanTexture {
+                return TextureOutput::SharedPlanes;
+            }
+        }
         let format = self.out_format.unwrap_or(self.output_formats()[0]);
         if matches!(format, RawVideoFormat::Nv12 | RawVideoFormat::P010) {
             TextureOutput::Nv12
@@ -11566,7 +11859,7 @@ impl VulkanVideoDec {
     /// old-geometry stragglers emit against their own caps).
     async fn emit_textures(
         &mut self,
-        textures: alloc::vec::Vec<TimedPicture<wgpu::Texture>>,
+        textures: alloc::vec::Vec<TimedPicture<DecodedTexture>>,
         out: &mut dyn OutputSink,
     ) -> Result<(), G2gError> {
         for TimedPicture {
@@ -11588,11 +11881,17 @@ impl VulkanVideoDec {
                 continue;
             }
             self.input_stamps.send_segments_before(&input, out).await?;
-            let (w, h) = (tex.width(), tex.height());
-            let two_plane_format = match tex.format() {
-                wgpu::TextureFormat::NV12 => Some(RawVideoFormat::Nv12),
-                wgpu::TextureFormat::P010 => Some(RawVideoFormat::P010),
-                _ => None,
+            let ((w, h), two_plane_format) = match &tex {
+                DecodedTexture::Wgpu(tex) => {
+                    let format = match tex.format() {
+                        wgpu::TextureFormat::NV12 => Some(RawVideoFormat::Nv12),
+                        wgpu::TextureFormat::P010 => Some(RawVideoFormat::P010),
+                        _ => None,
+                    };
+                    ((tex.width(), tex.height()), format)
+                }
+                #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                DecodedTexture::Shared(planes) => (planes.size(), Some(planes.format())),
             };
             let two_plane = two_plane_format.is_some();
             let colorimetry = if two_plane {
@@ -11625,32 +11924,40 @@ impl VulkanVideoDec {
                 self.last_caps = Some(caps);
             }
             let device = self.device.as_ref().ok_or(G2gError::NotConfigured)?;
-            let domain = if self.out_domain == MemoryDomainKind::VulkanTexture {
-                let owner = VulkanImageOwner {
-                    texture: tex,
-                    device: device.raw_device.clone(),
-                };
-                MemoryDomain::VulkanTexture(g2g_core::memory::OwnedVulkanTexture::new(
-                    ash::vk::Handle::as_raw(owner.image()),
-                    owner.format().as_raw(),
-                    w,
-                    h,
-                    alloc::sync::Arc::new(owner),
-                ))
-            } else if two_plane {
-                let keep = alloc::sync::Arc::new(crate::gpu::WgpuNv12Texture::new(
-                    device.wgpu_device.clone(),
-                    device.wgpu_queue.clone(),
-                    tex,
-                ));
-                MemoryDomain::WgpuTexture(OwnedWgpuTexture::new(w, h, keep))
-            } else {
-                let keep = alloc::sync::Arc::new(crate::gpu::WgpuTextureKeepAlive::new(
-                    device.wgpu_device.clone(),
-                    device.wgpu_queue.clone(),
-                    tex,
-                ));
-                MemoryDomain::WgpuTexture(OwnedWgpuTexture::new(w, h, keep))
+            let domain = match tex {
+                #[cfg(all(target_os = "linux", feature = "gl-render"))]
+                DecodedTexture::Shared(planes) => {
+                    MemoryDomain::VulkanTexture(planes.into_frame_memory())
+                }
+                DecodedTexture::Wgpu(tex) if self.out_domain == MemoryDomainKind::VulkanTexture => {
+                    let owner = VulkanImageOwner {
+                        texture: tex,
+                        device: device.raw_device.clone(),
+                    };
+                    MemoryDomain::VulkanTexture(g2g_core::memory::OwnedVulkanTexture::new(
+                        ash::vk::Handle::as_raw(owner.image()),
+                        owner.format().as_raw(),
+                        w,
+                        h,
+                        alloc::sync::Arc::new(owner),
+                    ))
+                }
+                DecodedTexture::Wgpu(tex) if two_plane => {
+                    let keep = alloc::sync::Arc::new(crate::gpu::WgpuNv12Texture::new(
+                        device.wgpu_device.clone(),
+                        device.wgpu_queue.clone(),
+                        tex,
+                    ));
+                    MemoryDomain::WgpuTexture(OwnedWgpuTexture::new(w, h, keep))
+                }
+                DecodedTexture::Wgpu(tex) => {
+                    let keep = alloc::sync::Arc::new(crate::gpu::WgpuTextureKeepAlive::new(
+                        device.wgpu_device.clone(),
+                        device.wgpu_queue.clone(),
+                        tex,
+                    ));
+                    MemoryDomain::WgpuTexture(OwnedWgpuTexture::new(w, h, keep))
+                }
             };
             let out_frame = Frame {
                 domain,

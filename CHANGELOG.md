@@ -7,6 +7,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 ## Unreleased
 
 - M3442: `g2g-player` plays sound and pictures on time on Windows, with a 1 ms system timer.
+- M3438: `GlVideoRenderer` draws pictures `vulkanvideodec` decoded without a copy through system memory on Linux.
 - M3437: `g2g-player` scales the picture with Lanczos, or bilinear with `set_scale_method`.
 - M3436: `g2g-player` delays the sound or the subtitles and takes screenshots.
 - M3435: `g2g-player` repeats a file or a range of it.

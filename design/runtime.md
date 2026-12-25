@@ -1116,6 +1116,18 @@ its size, and every bilinear one, is drawn in the single pass that converts it.
 The filter runs on BT.709 codes, not in linear light. `wgpusink`, `glsink` and the
 CUDA display sinks stay bilinear.
 
+On Linux the GL renderer also draws `VulkanTexture` frames whose keep-alive is a
+`sharedplanes::SharedPlanes`. `MultiCodecDecodeDevice::open_for_gl` opens Vulkan
+Video on the GPU whose device and driver UUIDs the current GL context reports.
+`vulkanvideodec` then copies each decoded picture into an `R8` and an `RG8` image,
+16-bit ones for P010, whose memory `glsharedplanes` imports once per image with
+`GL_EXT_memory_object_fd`. That works with GLX as well as EGL, where a DMABUF
+import needs EGL. The copy inside the GPU remains, since the decoder uses its
+pictures as references. It signals a semaphore that GL waits on before the first
+draw. The renderer keeps a frame until a GL fence reports its draw calls done, and
+the decoder writes into an image again once no frame uses it. A picture that was
+never drawn leaves its semaphore signalled, so the next write gets a new one.
+
 `g2g_player.h` exposes these controls and events through version 1 of the
 player's C ABI. The player handle owns playback and the current event's error
 text. Any thread can call into it while one thread waits for events, and an

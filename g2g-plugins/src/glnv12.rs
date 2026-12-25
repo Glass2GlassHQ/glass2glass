@@ -33,9 +33,13 @@ use g2g_core::{Colorimetry, G2gError, MemoryDomain, RawVideoFormat};
 use crate::display_aspect::{letterbox, ViewportRectangle};
 use crate::filled_rectangles::{rectangle_vertices, FilledRectangle};
 use crate::gllanczos::{can_draw_lanczos, LanczosPasses};
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+use crate::glsharedplanes::GlSharedPlanes;
 use crate::hdr_to_sdr::HdrSource;
 use crate::hdr_to_sdr_shader::{ShaderColour, ShaderLanguage};
 use crate::overlay_image::OverlayImage;
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+use crate::sharedplanes::SharedPlanes;
 use crate::videoconvert::display::{display_sink_caps, DisplayInput};
 use crate::videoscale::ScaleMethod;
 use crate::yuvmatrix::{dither_step, YuvToRgbWeights, DITHER_NOISE_SCALE, DITHER_NOISE_WEIGHTS};
@@ -44,6 +48,8 @@ use crate::yuvmatrix::{dither_step, YuvToRgbWeights, DITHER_NOISE_SCALE, DITHER_
 use crate::cuda::{make_context_current, CudaGlInterop};
 #[cfg(any(feature = "cuda-gl", feature = "cuda-kms"))]
 use g2g_core::memory::OwnedCudaBuffer;
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+use g2g_core::memory::OwnedVulkanTexture;
 
 /// GLSL ES 1.00 vertex shader: pass the texcoords through and position a
 /// fullscreen quad. Paired with the fragment shaders below.
@@ -285,6 +291,9 @@ pub(crate) struct GlState {
     image: ImageLayer,
     // built for the first frame that is scaled with lanczos
     lanczos: Option<LanczosPasses>,
+    // the textures of a decoded picture, drawn instead of the uploaded ones
+    #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+    shared_planes: Option<[glow::Texture; 2]>,
     width: u32,
     height: u32,
     /// Registered on the first frame, when `OwnedCudaBuffer::context` is known.
@@ -486,6 +495,8 @@ impl GlState {
                 overlay,
                 image,
                 lanczos: None,
+                #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+                shared_planes: None,
                 width,
                 height,
                 #[cfg(any(feature = "cuda-gl", feature = "cuda-kms"))]
@@ -697,11 +708,15 @@ impl GlState {
                     uv_loc,
                     ..
                 } => {
+                    let planes = [*y_tex, *uv_tex];
+                    #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+                    let planes = self.shared_planes.unwrap_or(planes);
+                    let [y_tex, uv_tex] = planes;
                     gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(*y_tex));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(y_tex));
                     gl.uniform_1_i32(y_loc.as_ref(), 0);
                     gl.active_texture(glow::TEXTURE1);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(*uv_tex));
+                    gl.bind_texture(glow::TEXTURE_2D, Some(uv_tex));
                     gl.uniform_1_i32(uv_loc.as_ref(), 1);
                 }
                 Textures::Planar16 {
@@ -999,6 +1014,9 @@ pub struct GlVideoRenderer {
     stream_peak_nits: Option<f32>,
     scale_method: ScaleMethod,
     state: Option<BuiltState>,
+    // imports outlive a rebuilt state, since the pictures come back in turn
+    #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+    shared: Option<GlSharedPlanes>,
 }
 
 struct BuiltState {
@@ -1009,10 +1027,27 @@ struct BuiltState {
     gl: GlState,
 }
 
+impl BuiltState {
+    fn upload(&mut self, frame: &MemoryDomain) -> Result<(), G2gError> {
+        let bytes = frame.as_system_slice().ok_or(G2gError::UnsupportedDomain)?;
+        let converted = self.drawn.convert_frame(bytes)?;
+        self.gl.upload_system(converted.as_deref().unwrap_or(bytes))
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+fn shared_planes_of(frame: &MemoryDomain) -> Option<(&OwnedVulkanTexture, &SharedPlanes)> {
+    let MemoryDomain::VulkanTexture(memory) = frame else {
+        return None;
+    };
+    let planes = memory.keep_alive().as_any().downcast_ref()?;
+    Some((memory, planes))
+}
+
 // GLES 3 has no 16-bit normalized textures without this extension
 const NORM16_EXTENSION: &str = "GL_EXT_texture_norm16";
 
-fn has_16_bit_textures(gl: &glow::Context) -> bool {
+pub(crate) fn has_16_bit_textures(gl: &glow::Context) -> bool {
     !gl.version().is_embedded || gl.supported_extensions().contains(NORM16_EXTENSION)
 }
 
@@ -1032,6 +1067,8 @@ impl GlVideoRenderer {
             stream_peak_nits: None,
             scale_method: ScaleMethod::Bilinear,
             state: None,
+            #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+            shared: None,
         }
     }
 
@@ -1058,7 +1095,6 @@ impl GlVideoRenderer {
         target: GlTarget,
     ) -> Result<ViewportRectangle, G2gError> {
         let input = self.input.ok_or(G2gError::NotConfigured)?;
-        let bytes = frame.as_system_slice().ok_or(G2gError::UnsupportedDomain)?;
         let tone_mapped = HdrSource::of(input.colorimetry, self.stream_peak_nits);
         let built = self
             .state
@@ -1107,10 +1143,24 @@ impl GlVideoRenderer {
             });
         }
         let built = self.state.as_mut().expect("built above");
-        let converted = built.drawn.convert_frame(bytes)?;
-        let bytes = converted.as_deref().unwrap_or(bytes);
+        #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+        let shared = shared_planes_of(frame);
+        #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+        if let Some((_, planes)) = shared {
+            if self.shared.is_none() {
+                // SAFETY: the caller guarantees the context is current.
+                self.shared = Some(unsafe { GlSharedPlanes::new(&built.gl.gl, &self.loader) }?);
+            }
+            let importer = self.shared.as_mut().expect("built above");
+            // SAFETY: the caller guarantees the context is current.
+            built.gl.shared_planes = Some(unsafe { importer.textures(&built.gl.gl, planes) }?);
+        } else {
+            built.gl.shared_planes = None;
+            built.upload(frame)?;
+        }
+        #[cfg(not(all(target_os = "linux", feature = "vulkan-video")))]
+        built.upload(frame)?;
         let state = &mut built.gl;
-        state.upload_system(bytes)?;
         let viewport = letterbox(
             input.width,
             input.height,
@@ -1123,15 +1173,21 @@ impl GlVideoRenderer {
             && viewport.resizes(input.width, input.height)
         {
             state.draw_lanczos(viewport, target)?;
-            return Ok(viewport);
+        } else {
+            // SAFETY: the caller guarantees the framebuffer belongs to the current context.
+            unsafe { target.bind(&state.gl) };
+            state.draw(
+                viewport,
+                target.flip_y,
+                dither_step(Some(target.bits_per_channel)),
+            );
         }
-        // SAFETY: the caller guarantees the framebuffer belongs to the current context.
-        unsafe { target.bind(&state.gl) };
-        state.draw(
-            viewport,
-            target.flip_y,
-            dither_step(Some(target.bits_per_channel)),
-        );
+        #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+        if let Some((memory, _)) = shared {
+            let importer = self.shared.as_mut().expect("built above");
+            // SAFETY: the caller guarantees the context is current.
+            unsafe { importer.hold_until_drawn(&built.gl.gl, memory) }?;
+        }
         Ok(viewport)
     }
 
@@ -1201,6 +1257,14 @@ impl GlVideoRenderer {
     /// # Safety
     /// The GL context `loader` resolves entry points for must be current.
     pub unsafe fn destroy(mut self) {
+        #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+        if let Some(shared) = self.shared.take() {
+            // SAFETY: forwarded from the caller.
+            unsafe {
+                let gl = glow::Context::from_loader_function(|name| (self.loader)(name));
+                shared.destroy(&gl);
+            }
+        }
         // SAFETY: forwarded from the caller.
         unsafe { self.destroy_state() };
     }

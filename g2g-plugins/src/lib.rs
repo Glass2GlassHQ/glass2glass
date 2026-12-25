@@ -2632,6 +2632,8 @@ pub mod av1frameheader;
 // Vendor-neutral GPU-resident hardware video decode via Vulkan Video
 // (VK_KHR_video_queue). Linux + Windows (both expose the extensions on RADV /
 // ANV / the NVIDIA proprietary driver). See design/decode.md.
+#[cfg(all(target_os = "linux", feature = "gl-render", feature = "vulkan-video"))]
+pub mod sharedplanes;
 #[cfg(all(
     any(target_os = "linux", target_os = "windows"),
     feature = "vulkan-video"
@@ -2865,6 +2867,8 @@ pub mod svtjpegxs;
 mod gllanczos;
 #[cfg(feature = "gl-render")]
 pub mod glnv12;
+#[cfg(all(target_os = "linux", feature = "gl-render", feature = "vulkan-video"))]
+mod glsharedplanes;
 #[cfg(all(
     test,
     any(
