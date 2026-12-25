@@ -74,6 +74,28 @@ not gapless: `Event::Seek` and `AudioOutputEvent::Flush` arrive as for any other
 seek. A list of one entry with `set_loop_playlist` repeats without a gap. Media
 that cannot seek plays once with `set_loop_file`, and `set_ab_loop` refuses it.
 
+## Subtitles
+
+`set_subtitle_file` loads an SRT, WebVTT, SSA/ASS or TTML file. ASS keeps its
+styling in the `Subtitle` slot, from a file and from an embedded Matroska track.
+The `Caption` slot draws it as plain text.
+
+Drawn from ASS: `PlayResX` and `PlayResY`, `WrapStyle`, `ScaledBorderAndShadow`,
+`Kerning`, every style column but `SecondaryColour`, `AlphaLevel` and `Encoding`,
+layers, margins, and the tags `\b \i \u \s \fn \fs \fsp \fscx \fscy \frz \c`
+`\1c \3c \4c \alpha \1a \3a \4a \bord \shad \an \a \pos \move \fad \fade \q \r`
+`\N \n \h`.
+
+Not drawn, and left out of the text:
+
+- vector drawings (`\p`) and clips (`\clip`, `\iclip`)
+- animated tags (`\t`), karaoke (`\k`), its colour (`\2c`, `\2a`) and `Effect` scrolling
+- `\blur`, `\be`, `\frx`, `\fry`, `\fax`, `\fay`, `\org`, and borders or shadows
+  set per axis (`\xbord`, `\ybord`, `\xshad`, `\yshad`)
+- `BorderStyle` 4, drawn as an outline
+- fonts attached to a Matroska file. A font that is not installed is replaced by
+  the system's sans-serif one.
+
 ## GPU decode
 
 With the `vulkan-video` feature, `Player::with_gpu_decode()` opens a Vulkan

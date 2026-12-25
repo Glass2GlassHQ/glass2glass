@@ -3609,6 +3609,7 @@ dependencies = [
  "memchr",
  "pbkdf2",
  "pkg-config",
+ "png",
  "quinn-proto",
  "rcgen",
  "reed-solomon-simd",
@@ -3631,6 +3632,7 @@ dependencies = [
  "web-transport-quinn",
  "wgpu",
  "wgpu-hal",
+ "zeno",
  "zlib-rs",
  "zune-jpeg",
 ]

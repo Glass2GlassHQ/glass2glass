@@ -4992,6 +4992,7 @@ dependencies = [
  "winit",
  "x11rb 0.14.0",
  "zbus",
+ "zeno",
  "zenoh",
  "zeroize",
  "zlib-rs",

@@ -4,8 +4,11 @@
 
 use std::path::Path;
 
-use g2g_plugins::subparse::Cue;
-use g2g_plugins::textoverlay::{read_cue_file, TextOverlay};
+use g2g_core::TextFormat;
+use g2g_plugins::ass::AssPose;
+use g2g_plugins::assrender::{AssTarget, AssTrack};
+use g2g_plugins::subparse::{parse_cues, Cue};
+use g2g_plugins::textoverlay::{cue_file_format, TextOverlay};
 
 // mpv's two subtitle tracks, sid drawn at the bottom and secondary-sid at the top
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,24 +38,45 @@ impl SubtitleSlot {
     }
 }
 
+#[derive(Debug)]
+enum Track {
+    Cues(Box<TextOverlay>),
+    Ass(Box<AssTrack>),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Subtitles {
-    tracks: [Option<TextOverlay>; 2],
+    tracks: [Option<Track>; 2],
     hidden: [bool; 2],
     // changes with every file or visibility change, so render contexts draw the cues again
     generation: u64,
 }
 
 // the cues each slot shows at one time, with the subtitle settings they were picked under
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ShowingCues {
     generation: u64,
-    cues: [Vec<usize>; 2],
+    cues: [SlotCues; 2],
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum SlotCues {
+    Cues(Vec<usize>),
+    Ass(Vec<(usize, AssPose)>),
+}
+
+impl SlotCues {
+    fn is_empty(&self) -> bool {
+        match self {
+            SlotCues::Cues(cues) => cues.is_empty(),
+            SlotCues::Ass(cues) => cues.is_empty(),
+        }
+    }
 }
 
 impl ShowingCues {
     pub(crate) fn is_empty(&self) -> bool {
-        self.cues.iter().all(Vec::is_empty)
+        self.cues.iter().all(SlotCues::is_empty)
     }
 }
 
@@ -60,8 +84,17 @@ impl Subtitles {
     pub(crate) fn load(&mut self, slot: SubtitleSlot, path: Option<&Path>) -> std::io::Result<()> {
         let track = match path {
             Some(path) => {
-                let cues = read_cue_file(&path.to_string_lossy())?;
-                Some(TextOverlay::new().with_cues(slot.place(cues)))
+                let text = std::fs::read_to_string(path)?;
+                let format = cue_file_format(&path.to_string_lossy(), &text);
+                // mpv strips the styling of its secondary track too
+                Some(
+                    if format == TextFormat::Ssa && slot == SubtitleSlot::Subtitle {
+                        Track::Ass(Box::new(AssTrack::parse(&text)))
+                    } else {
+                        let cues = slot.place(parse_cues(&text, format));
+                        Track::Cues(Box::new(TextOverlay::new().with_cues(cues)))
+                    },
+                )
             }
             None => None,
         };
@@ -80,7 +113,7 @@ impl Subtitles {
         self.generation += 1;
     }
 
-    fn shown_track(&mut self, slot: SubtitleSlot) -> Option<&mut TextOverlay> {
+    fn shown_track(&mut self, slot: SubtitleSlot) -> Option<&mut Track> {
         if self.hidden[slot.index()] {
             return None;
         }
@@ -88,10 +121,10 @@ impl Subtitles {
     }
 
     pub(crate) fn showing_at(&mut self, pts_ns: u64) -> ShowingCues {
-        let cues = SLOTS.map(|slot| {
-            self.shown_track(slot)
-                .map(|track| track.showing_at(pts_ns))
-                .unwrap_or_default()
+        let cues = SLOTS.map(|slot| match self.shown_track(slot) {
+            Some(Track::Cues(track)) => SlotCues::Cues(track.showing_at(pts_ns)),
+            Some(Track::Ass(track)) => SlotCues::Ass(track.poses_at(pts_ns)),
+            None => SlotCues::Cues(Vec::new()),
         });
         ShowingCues {
             generation: self.generation,
@@ -99,11 +132,38 @@ impl Subtitles {
         }
     }
 
-    pub(crate) fn render(&mut self, rgba: &mut [u8], size: (u32, u32), pts_ns: u64) {
+    pub(crate) fn render(&mut self, rgba: &mut [u8], target: AssTarget, pts_ns: u64) {
         for slot in SLOTS {
-            if let Some(track) = self.shown_track(slot) {
-                track.render_onto(rgba, size, pts_ns);
+            match self.shown_track(slot) {
+                Some(Track::Cues(track)) => {
+                    track.render_onto(rgba, (target.width, target.height), pts_ns);
+                }
+                Some(Track::Ass(track)) => track.render_onto(rgba, target, pts_ns),
+                None => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NS_PER_MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_fade_is_redrawn_only_while_the_opacity_changes() {
+        let script = "[Events]\n\
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+            Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{\\fad(400,400)}text\n";
+        let mut subtitles = Subtitles {
+            tracks: [Some(Track::Ass(Box::new(AssTrack::parse(script)))), None],
+            ..Subtitles::default()
+        };
+        let mut showing_at = |ms| subtitles.showing_at(ms * NS_PER_MS);
+        assert_ne!(showing_at(40), showing_at(80));
+        assert_eq!(showing_at(500), showing_at(540));
+        assert_ne!(showing_at(1700), showing_at(1740));
+        assert!(showing_at(2000).is_empty());
     }
 }

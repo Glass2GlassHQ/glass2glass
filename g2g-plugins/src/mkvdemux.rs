@@ -1395,7 +1395,19 @@ fn block_frame(
             text,
             settings,
         };
-        return Some(crate::subparse::frame_of_cue(cue, timing, sequence));
+        let frame = crate::subparse::frame_of_cue(cue, timing, sequence);
+        #[cfg(all(feature = "text-shaping", feature = "metadata"))]
+        let frame = {
+            let mut frame = frame;
+            let script = demux.ass_script(block.track);
+            if let Some(event) = script.and_then(|script| script.block_event(&payload)) {
+                frame.meta.attach(crate::ass::AssEventMeta {
+                    event: alloc::sync::Arc::new(event),
+                });
+            }
+            frame
+        };
+        return Some(frame);
     }
     #[cfg(feature = "metadata")]
     let alpha = block.alpha;

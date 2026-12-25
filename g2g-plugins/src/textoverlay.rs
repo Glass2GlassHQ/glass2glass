@@ -59,8 +59,12 @@ use g2g_core::{
     PropError, PropKind, PropValue, PropertySpec, Rate, RawVideoFormat, Segment, TextFormat,
 };
 
+#[cfg(feature = "text-shaping")]
+use crate::assrender::{AssTarget, AssTrack};
 use crate::bitmapfont::{glyph, GLYPH_ADVANCE, GLYPH_HEIGHT};
-use crate::paint::{color_property, color_value, premultiply, stack_premultiplied, Canvas};
+use crate::paint::{color_property, color_value, stack_layer, Canvas};
+#[cfg(feature = "std")]
+use crate::subparse::{detect_format, parse_cues};
 // Only the coverage-blitting paths blend directly now; the bitmap path goes
 // through `Canvas::fill_rect`.
 #[cfg(any(feature = "truetype-overlay", feature = "text-shaping"))]
@@ -190,6 +194,7 @@ fn styled_spans<'a>(
             italic: settings.italic_at(offset).then_some(true),
             stretch: settings.stretch_at(offset),
             family: settings.font_family_at(offset),
+            is_unkerned: false,
         };
         match spans.last_mut() {
             Some(open) if open.end == offset && open.same_style(&span) => open.end = span.end,
@@ -629,9 +634,6 @@ impl core::fmt::Debug for FontFace {
         f.write_str("FontFace(..)")
     }
 }
-// Only the std `load_location` path sniffs the format; gate the import to match.
-#[cfg(feature = "std")]
-use crate::subparse::parse_auto;
 
 /// Renders the active subtitle cue's text onto an RGBA8 frame. Cue selection is
 /// by the frame's `pts_ns`; a frame with no covering cue passes through
@@ -692,6 +694,8 @@ pub struct TextOverlay {
     /// coverage pass scans the font database at most once per codepoint.
     #[cfg(feature = "text-shaping")]
     uncovered_chars: Vec<char>,
+    #[cfg(feature = "text-shaping")]
+    ass: AssTrack,
     drawn: u64,
 }
 
@@ -728,6 +732,8 @@ impl TextOverlay {
             shaper: None,
             #[cfg(feature = "text-shaping")]
             uncovered_chars: Vec::new(),
+            #[cfg(feature = "text-shaping")]
+            ass: AssTrack::default(),
             drawn: 0,
         }
     }
@@ -860,6 +866,8 @@ impl TextOverlay {
     /// Drop all cues (a flush / seek on the text stream).
     pub fn clear_cues(&mut self) {
         self.cues.clear();
+        #[cfg(feature = "text-shaping")]
+        self.ass.cues_mut().clear();
     }
 
     /// Parse SubRip (`.srt`) text into the cue list.
@@ -896,7 +904,11 @@ impl TextOverlay {
 
     /// Number of loaded cues.
     pub fn cue_count(&self) -> usize {
-        self.cues.len()
+        #[cfg(feature = "text-shaping")]
+        let ass_cues = self.ass.cue_count();
+        #[cfg(not(feature = "text-shaping"))]
+        let ass_cues = 0;
+        self.cues.len() + ass_cues
     }
 
     /// Count of frames processed (whether or not a cue was active).
@@ -925,11 +937,7 @@ impl TextOverlay {
         self.height = height;
         let mut layer = alloc::vec![0; rgba.len()];
         self.render_cues(&mut layer, t_ns);
-        premultiply(&mut layer);
-        let pixels = rgba.as_chunks_mut::<4>().0.iter_mut();
-        for (dst, src) in pixels.zip(layer.as_chunks::<4>().0) {
-            stack_premultiplied(dst, *src);
-        }
+        stack_layer(rgba, &mut layer);
     }
 
     /// Whether any cue covers `t_ns`: a frame with none needs no render pass
@@ -1864,6 +1872,7 @@ impl TextOverlay {
                             .font_family
                             .as_deref()
                             .or_else(|| s.font_family_at(at)),
+                        is_unkerned: false,
                     }];
                     let annotation = shaper.layout(
                         &run.text,
@@ -2132,18 +2141,22 @@ impl TextOverlay {
 #[cfg(feature = "std")]
 pub fn read_cue_file(path: &str) -> std::io::Result<Vec<Cue>> {
     let data = std::fs::read_to_string(path)?;
-    let cues = if path.ends_with(".vtt") {
-        parse_webvtt(&data)
+    Ok(parse_cues(&data, cue_file_format(path, &data)))
+}
+
+#[cfg(feature = "std")]
+pub fn cue_file_format(path: &str, data: &str) -> TextFormat {
+    if path.ends_with(".vtt") {
+        TextFormat::WebVtt
     } else if path.ends_with(".srt") {
-        parse_srt(&data)
+        TextFormat::Srt
     } else if path.ends_with(".ass") || path.ends_with(".ssa") {
-        parse_ssa(&data)
+        TextFormat::Ssa
     } else if path.ends_with(".ttml") || path.ends_with(".dfxp") {
-        parse_ttml(&data)
+        TextFormat::Ttml
     } else {
-        parse_auto(&data)
-    };
-    Ok(cues)
+        detect_format(data)
+    }
 }
 
 /// Parse a `tag=value` comma list of variable-font axes (`wght=700,wdth=87.5`).
@@ -2259,7 +2272,11 @@ impl AsyncElement for TextOverlay {
                     let t_ns = frame.timing.pts_ns;
                     // Draw only when a cue is showing; overlapping cues each get
                     // their own placement (see `render_active`).
-                    if self.has_cue_at(t_ns) {
+                    #[cfg(feature = "text-shaping")]
+                    let has_ass_cue = !self.ass.poses_at(t_ns).is_empty();
+                    #[cfg(not(feature = "text-shaping"))]
+                    let has_ass_cue = false;
+                    if self.has_cue_at(t_ns) || has_ass_cue {
                         let MemoryDomain::System(slice) = &mut frame.domain else {
                             return Err(G2gError::UnsupportedDomain);
                         };
@@ -2268,7 +2285,18 @@ impl AsyncElement for TextOverlay {
                         if buf.len() < need {
                             return Err(G2gError::CapsMismatch);
                         }
-                        self.render_cues(&mut buf[..need], t_ns);
+                        if self.has_cue_at(t_ns) {
+                            self.render_cues(&mut buf[..need], t_ns);
+                        }
+                        #[cfg(feature = "text-shaping")]
+                        if has_ass_cue {
+                            let target = AssTarget {
+                                width: self.width,
+                                height: self.height,
+                                video_height: self.height,
+                            };
+                            self.ass.draw(&mut buf[..need], target, t_ns);
+                        }
                     }
                     self.drawn += 1;
                     out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -2413,6 +2441,17 @@ impl TextOverlayN {
             cue.start_ns = shifted_cue_time(cue.start_ns, shift_ns);
             cue.end_ns = shifted_cue_time(cue.end_ns, shift_ns);
         }
+        #[cfg(feature = "text-shaping")]
+        for cue in self.inner.ass.cues_mut() {
+            cue.start_ns = shifted_cue_time(cue.start_ns, shift_ns);
+            cue.end_ns = shifted_cue_time(cue.end_ns, shift_ns);
+        }
+    }
+
+    fn retain_cues(&mut self, is_kept: impl Fn(u64) -> bool) {
+        self.inner.cues.retain(|cue| is_kept(cue.end_ns));
+        #[cfg(feature = "text-shaping")]
+        self.inner.ass.cues_mut().retain(|cue| is_kept(cue.end_ns));
     }
 
     /// Number of cues held, on screen or not. A live pipeline drops those that are over.
@@ -2571,7 +2610,7 @@ impl MultiInputElement for TextOverlayN {
                     self.inner.process(packet, out).await?;
                     // a subtitle file beside the video is read once, so its cues stay for a seek back
                     if let Some(drawn_ns) = drawn_ns {
-                        self.inner.cues.retain(|cue| cue.end_ns > drawn_ns);
+                        self.retain_cues(|end_ns| end_ns > drawn_ns);
                     }
                     Ok(())
                 }
@@ -2582,7 +2621,16 @@ impl MultiInputElement for TextOverlayN {
                     match packet {
                         PipelinePacket::DataFrame(frame) => {
                             if let Some(cue) = cue_of_frame(&frame) {
-                                self.inner.cues.retain(|cue| cue.end_ns != OPEN_END);
+                                self.retain_cues(|end_ns| end_ns != OPEN_END);
+                                #[cfg(all(feature = "text-shaping", feature = "metadata"))]
+                                if let Some(meta) = frame.meta.get::<crate::ass::AssEventMeta>() {
+                                    self.inner.ass.cues_mut().push(crate::ass::AssCue {
+                                        start_ns: cue.start_ns,
+                                        end_ns: cue.end_ns,
+                                        event: meta.event.clone(),
+                                    });
+                                    return Ok(());
+                                }
                                 if !cue.text.is_empty() {
                                     self.inner.push_cue(cue);
                                 }

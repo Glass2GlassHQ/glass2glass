@@ -1303,11 +1303,14 @@ redraw and calls the update callback, so a paused frame shows the change.
 
 `set_subtitle_file` loads an SRT, WebVTT, SSA or TTML file into the `Subtitle`
 slot at the bottom or the `Caption` slot at the top, mpv's `sid` and
-`secondary-sid`. SSA styling is dropped. The render contexts draw the cues that
-cover the shown frame's pts with `textoverlay`'s renderer onto an RGBA canvas
+`secondary-sid`. The `Subtitle` slot draws SSA with its styling (`AssTrack`, see
+[text.md](text.md)) and the `Caption` slot draws its plain text, as mpv does. The
+render contexts draw the cues that cover the shown frame's pts onto an RGBA canvas
 the size of the letterboxed picture, then draw it with `draw_image`, as mpv
 draws libass output at display size. The canvas is drawn again only when the
-cues shown, a slot's file or visibility, or the picture size change. `stop`
+cues shown, the opacity or position of an SSA cue, a slot's file or visibility,
+or the picture size change. The embedded tracks of a file are drawn by playbin's
+`textoverlayn` onto the video frames, SSA in Matroska with its styling. `stop`
 drops the files, as a load drops mpv's `sub-add` tracks, and visibility persists.
 
 ## Language bindings

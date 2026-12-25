@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use g2g_core::meta::HdrStaticMeta;
 use g2g_core::{Caps, Frame, G2gError};
+use g2g_plugins::assrender::AssTarget;
 use g2g_plugins::glnv12::{GlTarget, GlVideoRenderer};
 use g2g_plugins::software_render::{SoftwareTarget, SoftwareVideoRenderer};
 use g2g_plugins::{FilledRectangle, OverlayImage, ViewportRectangle};
@@ -88,7 +89,9 @@ impl FrameFeed {
     }
 
     fn subtitles_in_target(&mut self, picture: ViewportRectangle) -> Option<&OverlayImage> {
-        let pts_ns = self.current.as_ref()?.frame.timing.pts_ns;
+        let current = self.current.as_ref()?;
+        let pts_ns = current.frame.timing.pts_ns;
+        let video = video_size_of(&current.caps).expect("playervideosink caps have a fixed size");
         let mut subtitles = self.shared.subtitles.lock().expect("subtitles lock");
         let showing = subtitles.showing_at(pts_ns);
         let size = (picture.width, picture.height);
@@ -103,7 +106,12 @@ impl FrameFeed {
             Some(cached) => cached,
             None => {
                 let mut rgba = vec![0; picture.width as usize * picture.height as usize * 4];
-                subtitles.render(&mut rgba, size, pts_ns);
+                let target = AssTarget {
+                    width: picture.width,
+                    height: picture.height,
+                    video_height: video.height,
+                };
+                subtitles.render(&mut rgba, target, pts_ns);
                 self.subtitle_images_drawn += 1;
                 SubtitleImage {
                     showing,

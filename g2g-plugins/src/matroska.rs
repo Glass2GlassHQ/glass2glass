@@ -1023,6 +1023,8 @@ pub struct MatroskaDemuxer {
     /// Per-track `CodecPrivate` decoder-init bytes (track number, bytes), kept
     /// beside `tracks` so `MkvTrack` stays `Copy`. Empty entries are not stored.
     codec_privates: Vec<(u64, Vec<u8>)>,
+    #[cfg(all(feature = "text-shaping", feature = "metadata"))]
+    ass_scripts: Vec<(u64, crate::ass::AssScript)>,
     #[cfg(feature = "ffmpeg-long-tail")]
     tta_formats: Vec<(u64, WaveFormatEx)>,
     /// Per-track `ContentEncoding` chain (track number, steps), kept beside
@@ -1087,6 +1089,8 @@ impl MatroskaDemuxer {
             duration_ns: None,
             tracks: Vec::new(),
             codec_privates: Vec::new(),
+            #[cfg(all(feature = "text-shaping", feature = "metadata"))]
+            ass_scripts: Vec::new(),
             #[cfg(feature = "ffmpeg-long-tail")]
             tta_formats: Vec::new(),
             block_encodings: Vec::new(),
@@ -1242,6 +1246,14 @@ impl MatroskaDemuxer {
     // the end of the segment on the axis of the frames' pts, which `complete` moves later by the reorder shift
     pub fn presented_end_ns(&self) -> Option<u64> {
         Some(self.duration_ns?.saturating_add(self.reorder_shift_ns))
+    }
+
+    #[cfg(all(feature = "text-shaping", feature = "metadata"))]
+    pub(crate) fn ass_script(&self, track: u64) -> Option<&crate::ass::AssScript> {
+        self.ass_scripts
+            .iter()
+            .find(|(number, _)| *number == track)
+            .map(|(_, script)| script)
     }
 
     /// Decoder-init bytes for a track number, from its non-empty `CodecPrivate`
@@ -1546,6 +1558,15 @@ impl MatroskaDemuxer {
                                 self.av2_packets.push((
                                     parsed.track.number,
                                     PacketDemuxer::with_config_obus(config_obus),
+                                ));
+                            }
+                            #[cfg(all(feature = "text-shaping", feature = "metadata"))]
+                            if parsed.track.codec == MkvCodec::Subtitle(TextFormat::Ssa) {
+                                let header =
+                                    alloc::string::String::from_utf8_lossy(&parsed.codec_private);
+                                self.ass_scripts.push((
+                                    parsed.track.number,
+                                    crate::ass::AssScript::parse(&header),
                                 ));
                             }
                             if !parsed.codec_private.is_empty() {

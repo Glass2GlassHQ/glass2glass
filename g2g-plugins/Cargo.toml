@@ -670,7 +670,7 @@ truetype-overlay = ["std", "dep:ab_glyph"]
 # so Arabic joins, Hebrew runs read right-to-left, and text renders with no
 # `font=` set at all. Extends `truetype-overlay`, whose `ab_glyph` column
 # renderer stays for `vertical:rl` / `lr` cues (cosmic-text is horizontal-only).
-text-shaping = ["truetype-overlay", "dep:cosmic-text"]
+text-shaping = ["truetype-overlay", "dep:cosmic-text", "dep:zeno"]
 # Analytics overlay (M101): AnalyticsOverlay draws AnalyticsMeta detection boxes
 # onto a raw RGBA8 frame (the detector -> overlay visible end). Pulls in the
 # `metadata` container so frames carry the typed graph. CPU, no_std baseline; the
@@ -1160,6 +1160,9 @@ cosmic-text = { version = "0.17", optional = true, default-features = false, fea
     "std",
     "swash",
 ] }
+# Fills and strokes the glyph outlines of ASS subtitles (text-shaping feature).
+# Pure Rust, the rasterizer cosmic-text's swash uses, whose path types it takes.
+zeno = { version = "0.3", optional = true }
 # Vello GPU 2D renderer (vello-overlay feature, M102). Renders detection boxes
 # into a wgpu texture; re-exports wgpu 29 (matching g2g-ml) as `vello::wgpu`.
 vello = { version = "0.11", optional = true }

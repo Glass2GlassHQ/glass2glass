@@ -318,6 +318,29 @@ plain `Utf8` payload, so it travels as a `TextCueMeta` frame-meta under the
 WebVTT and SSA positioning. On the ZST baseline, with no meta, streamed cues draw
 at the renderer default.
 
+### Styled SSA and ASS
+
+`ssareader` reads the sections, `Format:` columns and lines of a script. `parse_ssa`
+makes plain cues with a placement out of them. With `text-shaping`, `ass` makes
+an `AssEvent` out of each dialogue line: the text without its tags, a style per run,
+the margins, the placement and the fade. `AssTrack` (`assrender`) draws the events of
+one script. `g2g-player` uses it for a file. For an `S_TEXT/ASS` track, `matroskademux`
+sends the plain text and attaches the event as an `AssEventMeta` (`metadata`), and
+`TextOverlayN` draws the event in place of the text. `textoverlay location=` and
+`subparse` have the plain cues only.
+
+The layout is libass's. A font size is the height of a line, the Windows ascent plus
+descent of the font, not its em. Kerning is off unless the script turns it on. Long lines
+break at spaces and are then evened out. Events of one layer without a `\pos` move away
+from the edge until they cover no other, and stay there while they show. Glyph
+outlines come from swash through cosmic-text, and `zeno` fills and strokes them under
+the scale, slant and rotation of their run. Each run becomes coverage masks for shadow,
+outline and fill, kept while the event shows at one position, so a `\fad` only changes
+the opacity they are blended with.
+
+A script is untrusted: an event keeps 4096 characters, a glyph over 4096 pixels wide or
+high is not drawn, and one event rasterizes at most 16 canvases of pixels.
+
 ### Subtitle tracks in containers
 
 Cue streams also go back into a container. A `Caps::Text{Utf8}` pad on either

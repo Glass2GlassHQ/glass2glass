@@ -90,6 +90,15 @@ pub(crate) fn premultiply(layer: &mut [u8]) {
     }
 }
 
+// `layer` has straight alpha, `canvas` is premultiplied
+pub(crate) fn stack_layer(canvas: &mut [u8], layer: &mut [u8]) {
+    premultiply(layer);
+    let pixels = canvas.as_chunks_mut::<4>().0.iter_mut();
+    for (dst, src) in pixels.zip(layer.as_chunks::<4>().0) {
+        stack_premultiplied(dst, *src);
+    }
+}
+
 pub(crate) fn stack_premultiplied(dst: &mut [u8], src: [u8; 4]) {
     let inverse = 255 - u16::from(src[3]);
     for (dst, src) in dst.iter_mut().zip(src) {

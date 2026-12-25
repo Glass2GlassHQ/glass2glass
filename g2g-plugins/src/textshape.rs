@@ -20,9 +20,11 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use cosmic_text::skrifa::raw::TableProvider;
+use cosmic_text::skrifa::FontRef;
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Stretch, Style, SwashCache, SwashContent,
-    Weight, Wrap,
+    Attrs, Buffer, CacheKeyFlags, Command, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
+    Shaping, Stretch, Style, SubpixelBin, SwashCache, SwashContent, Weight, Wrap,
 };
 
 use cosmic_text::fontdb::{Database, FaceInfo, Family as DbFamily};
@@ -91,6 +93,7 @@ pub struct StyledSpan<'a> {
     /// `sans-serif`, `monospace`, `cursive`, `fantasy`) or a family the font
     /// database is queried for by name.
     pub family: Option<&'a str>,
+    pub is_unkerned: bool,
 }
 
 impl StyledSpan<'_> {
@@ -102,6 +105,7 @@ impl StyledSpan<'_> {
             || self.italic.is_some()
             || self.stretch.is_some()
             || self.family.is_some()
+            || self.is_unkerned
     }
 
     /// Whether two spans ask for the same attributes, so an adjacent pair can be
@@ -112,6 +116,7 @@ impl StyledSpan<'_> {
             && self.italic == other.italic
             && self.stretch == other.stretch
             && self.family == other.family
+            && self.is_unkerned == other.is_unkerned
     }
 }
 
@@ -231,6 +236,7 @@ type SpanFields = (
     Option<u16>,
     Option<bool>,
     Option<FontStretch>,
+    bool,
 );
 
 fn span_fields(span: &StyledSpan<'_>) -> SpanFields {
@@ -241,6 +247,7 @@ fn span_fields(span: &StyledSpan<'_>) -> SpanFields {
         span.weight,
         span.italic,
         span.stretch,
+        span.is_unkerned,
     )
 }
 
@@ -291,6 +298,11 @@ fn styled_attrs<'text, 'attrs>(
         if let Some(family) = span.family {
             attrs = attrs.family(family_of(family));
         }
+        if span.is_unkerned {
+            let mut features = FontFeatures::new();
+            features.disable(FeatureTag::KERNING);
+            attrs = attrs.font_features(features);
+        }
         spans.push((&text[span.start..span.end], attrs));
         at = span.end;
     }
@@ -333,6 +345,84 @@ fn use_an_installed_sans_serif(db: &mut Database) {
     });
     if let Some(name) = first_installed {
         db.set_sans_serif_family(*name);
+    }
+}
+
+// where a bar's middle is above the baseline and how thick it is, in ems
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Bar {
+    pub(crate) centre: f32,
+    pub(crate) thickness: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FaceMetrics {
+    pub(crate) ascent: f32,
+    pub(crate) descent: f32,
+    pub(crate) underline: Bar,
+    pub(crate) strikeout: Bar,
+    pub(crate) is_variable: bool,
+}
+
+impl FaceMetrics {
+    fn read(data: &[u8], index: u32) -> Option<Self> {
+        let font = FontRef::from_index(data, index).ok()?;
+        let em = f32::from(font.head().ok()?.units_per_em());
+        let header = font.hhea().ok()?;
+        let line = font.os2().ok();
+        // GDI and libass take a line's height from these, whatever hhea has
+        let windows_line = line
+            .as_ref()
+            .map(|os2| {
+                (
+                    f32::from(os2.us_win_ascent()),
+                    f32::from(os2.us_win_descent()),
+                )
+            })
+            .filter(|(ascent, descent)| ascent + descent > 0.0);
+        let (ascent, descent) = windows_line.unwrap_or_else(|| {
+            let ascent = f32::from(header.ascender().to_i16());
+            (ascent, -f32::from(header.descender().to_i16()))
+        });
+        let bar = |top: i16, thickness: i16| Bar {
+            centre: (f32::from(top) - f32::from(thickness) / 2.0) / em,
+            thickness: f32::from(thickness).max(0.0) / em,
+        };
+        let no_bar = bar(0, 0);
+        let metrics = Self {
+            ascent: ascent / em,
+            descent: descent / em,
+            underline: font.post().map_or(no_bar, |post| {
+                bar(
+                    post.underline_position().to_i16(),
+                    post.underline_thickness().to_i16(),
+                )
+            }),
+            strikeout: line.map_or(no_bar, |os2| {
+                let size = os2.y_strikeout_size();
+                // libass has the middle of the bar where the font has its top
+                bar(os2.y_strikeout_position().saturating_add(size / 2), size)
+            }),
+            is_variable: font.fvar().is_ok(),
+        };
+        (em > 0.0 && metrics.ascent + metrics.descent > 0.0).then_some(metrics)
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FoundFace {
+    pub(crate) family: String,
+    pub(crate) weight: u16,
+    pub(crate) is_italic: bool,
+    pub(crate) metrics: FaceMetrics,
+}
+
+pub(crate) fn unhinted(key: GlyphKey) -> GlyphKey {
+    GlyphKey {
+        flags: key.flags | CacheKeyFlags::DISABLE_HINTING,
+        x_bin: SubpixelBin::Zero,
+        y_bin: SubpixelBin::Zero,
+        ..key
     }
 }
 
@@ -527,6 +617,34 @@ impl TextShaper {
     #[cfg(test)]
     fn has_faces(&self) -> bool {
         !self.fonts.db().is_empty()
+    }
+
+    // the sans-serif face when no installed family has the name
+    pub(crate) fn find_face(&self, name: &str, weight: u16, italic: bool) -> Option<FoundFace> {
+        let db = self.fonts.db();
+        let families = || db.faces().flat_map(|face| &face.families);
+        let installed = families()
+            .map(|(family, _)| family)
+            .find(|family| family.eq_ignore_ascii_case(name));
+        let family = installed.map_or(DbFamily::SansSerif, |family| DbFamily::Name(family));
+        let id = db.query(&cosmic_text::fontdb::Query {
+            families: &[family],
+            weight: Weight(weight),
+            style: if italic { Style::Italic } else { Style::Normal },
+            ..cosmic_text::fontdb::Query::default()
+        })?;
+        let face = db.face(id)?;
+        Some(FoundFace {
+            family: db.family_name(&family).into(),
+            weight: face.weight.0,
+            is_italic: face.style != Style::Normal,
+            metrics: db.with_face_data(id, FaceMetrics::read)??,
+        })
+    }
+
+    // y grows upwards from the baseline
+    pub(crate) fn outline(&mut self, key: GlyphKey) -> Option<&[Command]> {
+        self.cache.get_outline_commands(&mut self.fonts, key)
     }
 
     /// Rasterize (or fetch from the cache) one shaped glyph. `None` for a glyph

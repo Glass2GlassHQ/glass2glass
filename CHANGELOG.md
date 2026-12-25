@@ -10,6 +10,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 - M3434: `g2g-player` lists the chapters of a file and seeks to them.
 - M3433: `g2g-player` plays a list of entries without a gap between them.
 - M3430: `g2g-player` tone maps PQ and HLG video to SDR in all three render contexts.
+- M3431: `g2g-player` draws SSA/ASS subtitles with their styling, from a file or a Matroska track.
 - M3429: `g2g-player` sets the playback speed at an unchanged pitch, the volume and the mute.
 - M3428: `volume` and `scaletempo` take every PCM format.
 

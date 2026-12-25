@@ -712,6 +712,7 @@ pub mod y4m;
 // Subtitle cue parsing (SRT / WebVTT) and the embedded bitmap font, both no_std,
 // feeding the `textoverlay` element below.
 pub mod bitmapfont;
+mod ssareader;
 pub mod subparse;
 pub mod textoverlay;
 // The writers that invert `subparse`: timed cues out as a SubRip / WebVTT
@@ -731,6 +732,10 @@ pub mod textregex;
 pub mod textwrap;
 
 // Shaping / bidi / system-font discovery behind the overlay's horizontal path.
+#[cfg(feature = "text-shaping")]
+pub mod ass;
+#[cfg(feature = "text-shaping")]
+pub mod assrender;
 #[cfg(feature = "text-shaping")]
 pub mod textshape;
 // Shared H.264/H.265 SEI message walk + the HDR10 static-metadata payloads.

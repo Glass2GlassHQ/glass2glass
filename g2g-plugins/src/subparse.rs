@@ -43,6 +43,9 @@ use g2g_core::{
 };
 
 use crate::access_unit::lowers_start;
+use crate::ssareader::{
+    drawing_mode_after, parse_positive, style_key, Fields, SsaLine, SsaMargins, SsaReader,
+};
 pub use crate::ttml::parse_ttml;
 use crate::ttml::parse_ttml_documents;
 
@@ -1299,22 +1302,38 @@ fn named_css_color(name: &str) -> Option<[u8; 4]> {
     })
 }
 
-/// Auto-detect the format from the content and parse: a leading `WEBVTT`
-/// signature selects WebVTT, a leading `[` section header selects SSA/ASS,
-/// otherwise SRT (all after an optional BOM).
+/// Auto-detect the format from the content and parse it.
 pub fn parse_auto(input: &str) -> Vec<Cue> {
+    parse_cues(input, detect_format(input))
+}
+
+/// The format of a document: a leading `WEBVTT` signature selects WebVTT, a
+/// leading `[` section header selects SSA/ASS, a leading `<` selects TTML,
+/// otherwise SRT (all after an optional BOM).
+pub fn detect_format(input: &str) -> TextFormat {
     let trimmed = input.strip_prefix('\u{feff}').unwrap_or(input).trim_start();
     if trimmed.starts_with("WEBVTT") {
-        parse_webvtt(input)
+        TextFormat::WebVtt
     } else if trimmed.starts_with('[') {
         // SSA/ASS always opens with a section header (`[Script Info]`); SRT /
         // WebVTT never start with `[`.
-        parse_ssa(input)
+        TextFormat::Ssa
     } else if trimmed.starts_with('<') {
         // TTML / DFXP is XML, opening with `<?xml ...` or the `<tt>` root.
-        parse_ttml(input)
+        TextFormat::Ttml
     } else {
-        parse_srt(input)
+        TextFormat::Srt
+    }
+}
+
+/// Parse a document of a known format. A format without a document of its own
+/// parses as SRT.
+pub fn parse_cues(input: &str, format: TextFormat) -> Vec<Cue> {
+    match format {
+        TextFormat::WebVtt => parse_webvtt(input),
+        TextFormat::Ssa => parse_ssa(input),
+        TextFormat::Ttml => parse_ttml(input),
+        _ => parse_srt(input),
     }
 }
 
@@ -1346,256 +1365,104 @@ pub fn parse_ssa(input: &str) -> Vec<Cue> {
     cues
 }
 
-/// One style's placement defaults: its `\an` alignment (1-9) and its
-/// `MarginL` / `MarginR` / `MarginV` insets in script pixels, which a dialogue
-/// line inherits wherever its own margin column is `0`.
 #[derive(Debug, Clone, Copy, Default)]
 struct SsaStyle {
     align: Option<u8>,
     margins: SsaMargins,
 }
 
-/// Margin insets in script (`PlayRes`) pixels: from the left and right edges and
-/// from the top or bottom (whichever the alignment anchors to). `0` means "not
-/// set" in both SSA and ASS, which is why a dialogue line's zero falls back to
-/// its style's value.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct SsaMargins {
-    left: u32,
-    right: u32,
-    vertical: u32,
-}
-
-impl SsaMargins {
-    /// This line's margins with each unset (`0`) component taken from `style`.
-    fn or(self, style: SsaMargins) -> SsaMargins {
-        SsaMargins {
-            left: if self.left != 0 {
-                self.left
-            } else {
-                style.left
-            },
-            right: if self.right != 0 {
-                self.right
-            } else {
-                style.right
-            },
-            vertical: if self.vertical != 0 {
-                self.vertical
-            } else {
-                style.vertical
-            },
-        }
-    }
-}
-
 /// Per-line SSA parse state, shared by the whole-document [`parse_ssa`] and the
-/// streaming `SubParse` element: which section the scan is in, the resolved
-/// `[Events]` column indices, the script canvas (`PlayResX` / `PlayResY`), and
-/// the style table collected from the styles section. Held across chunks so a
-/// `Dialogue:` line in a later chunk parses with the column order, canvas and
-/// styles declared by an earlier one.
-#[derive(Debug, Clone)]
+/// streaming `SubParse` element: the section and `Format:` columns the scan is
+/// in, the script canvas (`PlayResX` / `PlayResY`), and the style table
+/// collected from the styles section. Held across chunks so a `Dialogue:` line
+/// in a later chunk parses with the column order, canvas and styles declared by
+/// an earlier one.
+#[derive(Debug, Clone, Default)]
 struct SsaState {
-    in_events: bool,
-    /// Inside `[V4 Styles]` / `[V4+ Styles]`, whose `Style:` lines are read.
-    in_styles: bool,
-    /// Inside `[Script Info]`, whose `PlayResX` / `PlayResY` give the canvas the
-    /// pixel placements are expressed in.
-    in_script_info: bool,
-    /// The styles section is legacy `[V4 Styles]`, whose `Alignment` column uses
-    /// the old `\a` numbering rather than the `\an` numpad one.
-    styles_legacy: bool,
+    reader: SsaReader,
     /// `PlayResX` / `PlayResY`, `0` until the script declares them (without both,
     /// pixel placement cannot be made frame-relative and is ignored).
     play_res: (u32, u32),
-    i_start: usize,
-    i_end: usize,
-    i_text: usize,
-    i_style: usize,
-    /// `MarginL` / `MarginR` / `MarginV` columns of the `[Events]` `Format:` line.
-    i_margins: (usize, usize, usize),
-    /// `Name` / `Alignment` columns of the styles `Format:` line; alignment is
-    /// read only once a `Format:` names it.
-    i_style_name: usize,
-    i_style_align: Option<usize>,
-    /// `MarginL` / `MarginR` / `MarginV` columns of the styles `Format:` line.
-    i_style_margins: (Option<usize>, Option<usize>, Option<usize>),
-    /// Lowercased style name -> the placement defaults its first declaration gives.
+    /// Lowercased style name -> the placement defaults its last declaration gives.
     styles: BTreeMap<String, SsaStyle>,
-}
-
-impl Default for SsaState {
-    fn default() -> Self {
-        // V4+ default column order, used until an explicit `Format:` line
-        // overrides it: Layer, Start, End, Style, Name, MarginL, MarginR,
-        // MarginV, Effect, Text.
-        Self {
-            in_events: false,
-            in_styles: false,
-            in_script_info: false,
-            styles_legacy: false,
-            play_res: (0, 0),
-            i_start: 1,
-            i_end: 2,
-            i_text: 9,
-            i_style: 3,
-            i_margins: (5, 6, 7),
-            i_style_name: 0,
-            i_style_align: None,
-            i_style_margins: (None, None, None),
-            styles: BTreeMap::new(),
-        }
-    }
 }
 
 impl SsaState {
     /// Feed one SSA line, returning a cue if it is a `Dialogue:` line in the
-    /// `[Events]` section. Section headers, `Format:` and `Style:` lines update
-    /// the state.
+    /// `[Events]` section. Every other line updates the state.
     fn feed_line(&mut self, line: &str) -> Option<Cue> {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            let name = name.trim();
-            self.in_events = name.eq_ignore_ascii_case("Events");
-            self.in_script_info = name.eq_ignore_ascii_case("Script Info");
-            // Both `[V4 Styles]` and `[V4+ Styles]` (and the `[V4+ Styles]`
-            // localizations that keep the suffix) carry the style table.
-            self.in_styles = name.to_ascii_lowercase().ends_with("styles");
-            self.styles_legacy = self.in_styles && !name.contains('+');
-            return None;
-        }
-        if self.in_script_info {
-            // `PlayResX: 1920`. An unparseable or zero value leaves the canvas
-            // unset, so pixel placement stays unmapped rather than dividing by 0.
-            if let Some(v) = strip_prefix_ci(line, "PlayResX:").and_then(parse_ssa_u32) {
-                self.play_res.0 = v;
-            } else if let Some(v) = strip_prefix_ci(line, "PlayResY:").and_then(parse_ssa_u32) {
-                self.play_res.1 = v;
-            }
-            return None;
-        }
-        if self.in_styles {
-            self.feed_style_line(line);
-            return None;
-        }
-        if !self.in_events {
-            return None;
-        }
-        if let Some(rest) = strip_prefix_ci(line, "Format:") {
-            let cols: Vec<&str> = rest.split(',').map(str::trim).collect();
-            self.i_start = col_index(&cols, "Start").unwrap_or(self.i_start);
-            self.i_end = col_index(&cols, "End").unwrap_or(self.i_end);
-            self.i_style = col_index(&cols, "Style").unwrap_or(self.i_style);
-            self.i_margins = (
-                col_index(&cols, "MarginL").unwrap_or(self.i_margins.0),
-                col_index(&cols, "MarginR").unwrap_or(self.i_margins.1),
-                col_index(&cols, "MarginV").unwrap_or(self.i_margins.2),
-            );
-            // Text is the last column by spec; fall back to that if unnamed.
-            self.i_text = col_index(&cols, "Text").unwrap_or(cols.len().saturating_sub(1));
-            None
-        } else if let Some(rest) = strip_prefix_ci(line, "Dialogue:") {
-            self.parse_dialogue(rest)
-        } else {
-            None
-        }
-    }
-
-    /// Read a `Format:` / `Style:` line of the styles section into the table.
-    fn feed_style_line(&mut self, line: &str) {
-        if let Some(rest) = strip_prefix_ci(line, "Format:") {
-            let cols: Vec<&str> = rest.split(',').map(str::trim).collect();
-            self.i_style_name = col_index(&cols, "Name").unwrap_or(0);
-            self.i_style_align = col_index(&cols, "Alignment");
-            self.i_style_margins = (
-                col_index(&cols, "MarginL"),
-                col_index(&cols, "MarginR"),
-                col_index(&cols, "MarginV"),
-            );
-            return;
-        }
-        let Some(rest) = strip_prefix_ci(line, "Style:") else {
-            return;
-        };
-        let cols: Vec<&str> = rest.split(',').map(str::trim).collect();
-        let Some(name) = cols.get(self.i_style_name) else {
-            return;
-        };
-        let align = self
-            .i_style_align
-            .and_then(|i| cols.get(i))
-            .and_then(|a| a.parse::<u8>().ok())
-            .and_then(|a| {
-                if self.styles_legacy {
-                    legacy_alignment(a)
-                } else {
-                    (1..=9).contains(&a).then_some(a)
+        match self.reader.feed_line(line)? {
+            SsaLine::Info { name, value } => {
+                // An unparseable or zero value leaves the canvas unset, so pixel
+                // placement stays unmapped rather than dividing by 0.
+                if name.eq_ignore_ascii_case("PlayResX") {
+                    self.play_res.0 = parse_positive(value).unwrap_or(0);
+                } else if name.eq_ignore_ascii_case("PlayResY") {
+                    self.play_res.1 = parse_positive(value).unwrap_or(0);
                 }
-            });
-        let column = |i: Option<usize>| i.and_then(|i| cols.get(i)).and_then(|v| parse_ssa_u32(v));
-        let margins = SsaMargins {
-            left: column(self.i_style_margins.0).unwrap_or(0),
-            right: column(self.i_style_margins.1).unwrap_or(0),
-            vertical: column(self.i_style_margins.2).unwrap_or(0),
-        };
-        if align.is_none() && margins == SsaMargins::default() {
-            return; // nothing placeable in this style
+                None
+            }
+            SsaLine::Style {
+                name,
+                alignment,
+                fields,
+                ..
+            } => {
+                let margins = fields.margins();
+                self.styles.insert(
+                    name,
+                    SsaStyle {
+                        align: alignment,
+                        margins,
+                    },
+                );
+                None
+            }
+            SsaLine::Dialogue(fields) => ssa_cue(&fields, &self.styles, self.play_res),
         }
-        self.styles
-            .entry(name.to_ascii_lowercase())
-            .or_insert(SsaStyle { align, margins });
+    }
+}
+
+/// One `Dialogue:` line as a cue. Alignment is the inline `{\an}` override if
+/// present, else the dialogue style's; pixel placement is the inline
+/// `{\pos(x,y)}` if present, else the margin columns, both scaled by the
+/// script's `PlayRes`.
+fn ssa_cue(
+    fields: &Fields<'_, '_>,
+    styles: &BTreeMap<String, SsaStyle>,
+    play_res: (u32, u32),
+) -> Option<Cue> {
+    let start_ns = parse_timestamp(fields.value("Start")?)?;
+    let end_ns = parse_timestamp(fields.value("End")?)?;
+    let raw = fields.raw("Text")?;
+    let text = strip_ass_markup(raw);
+    if text.trim().is_empty() {
+        return None;
+    }
+    let style = fields
+        .value("Style")
+        .and_then(|name| styles.get(&style_key(name)))
+        .copied()
+        .unwrap_or_default();
+    let an = ass_inline_alignment(raw).or(style.align);
+    let mut settings = an.map(ass_alignment_settings).unwrap_or_default();
+
+    // Pixel placement, in the script's own canvas. `\pos` wins over margins,
+    // which are the dialogue's own falling back to its style's.
+    match ass_inline_pos(raw) {
+        Some((x, y)) => ass_apply_pos(&mut settings, play_res, x, y),
+        None => {
+            let margins = fields.margins().or(style.margins);
+            ass_apply_margins(&mut settings, play_res, an.unwrap_or(2), margins);
+        }
     }
 
-    /// Parse one `Dialogue:` body into a cue using the resolved column indices.
-    /// The `Text` column is last, so we split on only the leading commas and keep
-    /// its remainder (commas and all) intact. Alignment is the inline `{\an}`
-    /// override if present, else the dialogue style's; pixel placement is the
-    /// inline `{\pos(x,y)}` if present, else the margin columns, both scaled by
-    /// the script's `PlayRes`.
-    fn parse_dialogue(&self, body: &str) -> Option<Cue> {
-        // splitn keeps everything after the i_text-th comma as the final field.
-        let fields: Vec<&str> = body.splitn(self.i_text + 1, ',').collect();
-        if fields.len() <= self.i_text {
-            return None;
-        }
-        let start_ns = parse_timestamp(fields.get(self.i_start)?.trim())?;
-        let end_ns = parse_timestamp(fields.get(self.i_end)?.trim())?;
-        let raw = fields[self.i_text];
-        let text = strip_ass_markup(raw);
-        if text.trim().is_empty() {
-            return None;
-        }
-        let style = fields
-            .get(self.i_style)
-            .map(|s| s.trim())
-            .and_then(|name| self.styles.get(&name.to_ascii_lowercase()))
-            .copied()
-            .unwrap_or_default();
-        let an = ass_inline_alignment(raw).or(style.align);
-        let mut settings = an.map(ass_alignment_settings).unwrap_or_default();
-
-        // Pixel placement, in the script's own canvas. `\pos` wins over margins,
-        // which are the dialogue's own falling back to its style's.
-        let column = |i: usize| fields.get(i).and_then(|v| parse_ssa_u32(v)).unwrap_or(0);
-        let margins = SsaMargins {
-            left: column(self.i_margins.0),
-            right: column(self.i_margins.1),
-            vertical: column(self.i_margins.2),
-        }
-        .or(style.margins);
-        match ass_inline_pos(raw) {
-            Some((x, y)) => ass_apply_pos(&mut settings, self.play_res, x, y),
-            None => ass_apply_margins(&mut settings, self.play_res, an.unwrap_or(2), margins),
-        }
-
-        Some(Cue {
-            start_ns,
-            end_ns,
-            text,
-            settings,
-        })
-    }
+    Some(Cue {
+        start_ns,
+        end_ns,
+        text,
+        settings,
+    })
 }
 
 /// Place a cue at an `{\pos(x,y)}` point, as a percentage of the script canvas.
@@ -1646,13 +1513,6 @@ fn ass_apply_margins(
 /// `extent` is non-zero (the callers check), and a value past the canvas clamps.
 fn pixel_percent(value: u32, extent: u32) -> u8 {
     ((value as u64 * 100 / extent as u64).min(100)) as u8
-}
-
-/// Parse an SSA integer field (a `PlayRes` or a margin). `0` reads as unset, and
-/// so does an empty, negative, or out-of-range value: untrusted numbers are
-/// dropped rather than wrapping.
-fn parse_ssa_u32(v: &str) -> Option<u32> {
-    v.trim().parse::<u32>().ok().filter(|n| *n != 0)
 }
 
 /// The `{\pos(x,y)}` override in an ASS text field, if any (the last one wins,
@@ -1708,7 +1568,7 @@ fn ass_alignment_settings(an: u8) -> CueSettings {
 
 /// Map a legacy SSA `\a` alignment code to the ASS numpad `\an` value: the low
 /// two bits pick the column, bit 2 the top row and bit 3 the middle row.
-fn legacy_alignment(a: u8) -> Option<u8> {
+pub(crate) fn legacy_alignment(a: u8) -> Option<u8> {
     let col = match a & 3 {
         1 => 1,
         2 => 2,
@@ -1756,31 +1616,30 @@ fn ass_inline_alignment(raw: &str) -> Option<u8> {
     out
 }
 
-/// Case-insensitive `name -> column index` lookup in a `Format:` column list.
-fn col_index(cols: &[&str], name: &str) -> Option<usize> {
-    cols.iter().position(|c| c.eq_ignore_ascii_case(name))
-}
-
 /// Case-insensitively strip an ASCII keyword prefix (`"Dialogue:"`), returning
 /// the remainder. `str::get` keeps the byte-slice on a char boundary so a line
 /// opening with a multi-byte char never panics.
-fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+pub(crate) fn strip_prefix_ci<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     let head = line.get(..prefix.len())?;
     head.eq_ignore_ascii_case(prefix)
         .then(|| &line[prefix.len()..])
 }
 
 /// Strip ASS override blocks (`{...}`) and turn the `\N` / `\n` line breaks and
-/// `\h` hard space into plain text, the SSA analog of [`strip_cue_text`].
+/// `\h` hard space into plain text, the SSA analog of [`strip_cue_text`]. The
+/// vector drawing commands between `{\p1}` and `{\p0}` are not text.
 fn strip_ass_markup(raw: &str) -> String {
     let mut out = String::new();
     let mut chars = raw.chars().peekable();
-    let mut in_brace = false;
+    let mut is_drawing = false;
     while let Some(c) = chars.next() {
         match c {
-            '{' => in_brace = true,
-            '}' => in_brace = false,
-            _ if in_brace => {}
+            '{' => {
+                let block: String = chars.by_ref().take_while(|&c| c != '}').collect();
+                is_drawing = drawing_mode_after(&block).unwrap_or(is_drawing);
+            }
+            '}' => {}
+            _ if is_drawing => {}
             '\\' => match chars.peek() {
                 // `\N` hard break and `\n` soft break both render as a newline.
                 Some('N') | Some('n') => {
