@@ -1166,6 +1166,10 @@ whose run fails while the current one still plays gets a second try at its turn,
 since the current one can hold the audio device. A list where every entry fails
 stops after one pass.
 
+`chapter-list` has the top-level chapters that `mkvdemux` and `mp4demux` post as
+`BusMessage::Chapters`, sorted by start, and `chapter` is the last one that starts
+at or before `time-pos`.
+
 `edlsrc uri="edl://..."` plays one stream of an mpv EDL timeline (`g2g_plugins::edl`
 parses the URI). `stream` picks the stream, counting each `!new_stream`, and
 `media` picks what is decoded from its files: `video`, delivered as NV12 in system

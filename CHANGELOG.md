@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3434: `g2g-player` lists the chapters of a file and seeks to them.
 - M3433: `g2g-player` plays a list of entries without a gap between them.
 - M3430: `g2g-player` tone maps PQ and HLG video to SDR in all three render contexts.
 - M3429: `g2g-player` sets the playback speed at an unchanged pitch, the volume and the mute.

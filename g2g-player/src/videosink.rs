@@ -316,8 +316,8 @@ impl AsyncElement for PlayerVideoSink {
                         }
                     });
                     if self.awaiting_frame_after_flush {
-                        self.awaiting_frame_after_flush = false;
-                        self.reports.send(Shared::seek_landed);
+                        let landed = self.reports.active().is_none_or(Shared::latest_seek_landed);
+                        self.awaiting_frame_after_flush = !landed;
                     }
                 }
                 PipelinePacket::CapsChanged(caps) => self.adopt_caps(caps),

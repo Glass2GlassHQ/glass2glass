@@ -40,6 +40,7 @@ mod audio_controls;
 mod audiosink;
 pub mod capi;
 mod caps_probe;
+mod chapters;
 mod demux_probe;
 mod picture_filters;
 mod playlist;
@@ -51,6 +52,7 @@ mod videosink;
 
 pub use audio_controls::AudioLevels;
 pub use audiosink::{AudioOutputEvent, PcmBuffer};
+pub use chapters::{Chapter, ChapterError};
 pub use g2g_core::{AudioFormat, ChannelLayout, ChannelPosition, FrameTiming, StreamType};
 #[cfg(feature = "ffmpeg")]
 pub use g2g_plugins::ffmpegdec::Lowres;
@@ -223,6 +225,9 @@ pub enum Property {
     // the index of the entry that plays, mpv's playlist-pos
     PlaylistPos,
     LoopPlaylist,
+    ChapterList,
+    // the index of the chapter time-pos is in, None before the first one
+    Chapter,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -248,6 +253,8 @@ pub enum PropertyChange {
     Playlist(Arc<[PlaylistEntry]>),
     PlaylistPos(Option<usize>),
     LoopPlaylist(bool),
+    ChapterList(Arc<[Chapter]>),
+    Chapter(Option<usize>),
 }
 
 impl PropertyChange {
@@ -274,6 +281,8 @@ impl PropertyChange {
             PropertyChange::Playlist(_) => Property::Playlist,
             PropertyChange::PlaylistPos(_) => Property::PlaylistPos,
             PropertyChange::LoopPlaylist(_) => Property::LoopPlaylist,
+            PropertyChange::ChapterList(_) => Property::ChapterList,
+            PropertyChange::Chapter(_) => Property::Chapter,
         }
     }
 }
@@ -500,11 +509,14 @@ pub(crate) struct Shared {
     audio_params: Mutex<Option<AudioParams>>,
     audio_levels: Mutex<Option<AudioLevels>>,
     tracks: Mutex<TrackCatalog>,
+    chapters: Mutex<Arc<[Chapter]>>,
     hide_video: AtomicBool,
     // what time-pos shows from a seek request until its first frame is presented, as mpv's does
     seek_target: Mutex<Option<Duration>>,
     // set by a seek request, taken by the flush that seek sends through playervideosink
     seek_flush_pending: AtomicBool,
+    // seek requests the run has not taken yet, frames of an earlier seek still arrive meanwhile
+    untaken_seeks: Mutex<u64>,
     overlay: Mutex<Vec<OverlayRectangle>>,
     subtitles: Mutex<Subtitles>,
     // the playlist goes on once the current entry ends
@@ -694,6 +706,22 @@ impl Shared {
     pub(crate) fn seek_landed(&self) {
         *self.seek_target.lock().expect("seek target lock") = None;
         self.seek_flush_pending.store(false, Ordering::SeqCst);
+        *self.untaken_seeks.lock().expect("untaken seeks lock") = 0;
+    }
+
+    fn seek_taken(&self) {
+        let mut untaken = self.untaken_seeks.lock().expect("untaken seeks lock");
+        // seek_landed can clear the count while a request is still queued
+        *untaken = untaken.saturating_sub(1);
+    }
+
+    // a frame of an earlier seek must not end the display of a later seek's target
+    pub(crate) fn latest_seek_landed(&self) -> bool {
+        let is_latest = *self.untaken_seeks.lock().expect("untaken seeks lock") == 0;
+        if is_latest {
+            self.seek_landed();
+        }
+        is_latest
     }
 
     pub(crate) fn take_seek_flush(&self) -> bool {
@@ -708,7 +736,9 @@ impl Shared {
     }
 
     fn report_progress(&self, progress: &PipelineProgress) {
-        self.report(PropertyChange::TimePos(self.time_pos(Some(progress))));
+        let position = self.time_pos(Some(progress));
+        self.report(PropertyChange::TimePos(position));
+        self.report(PropertyChange::Chapter(self.chapter_at(position)));
         self.report(PropertyChange::DemuxerCacheDuration(
             self.demuxer_cache_duration(Some(progress)),
         ));
@@ -1195,6 +1225,7 @@ impl PlayerCore {
 
     fn forget_file(&self) {
         self.shared.set_track_list(Vec::new());
+        self.shared.set_chapters(&[]);
         // mpv drops the tracks of sub-add on every load
         self.shared
             .subtitles
@@ -1356,6 +1387,11 @@ impl Player {
         if playback.seek.is_none() {
             return Err(SeekError::NotSeekable);
         }
+        *self
+            .shared
+            .untaken_seeks
+            .lock()
+            .expect("untaken seeks lock") += 1;
         self.shared.show_seek_target(shown);
         // the playback thread is gone once the file ended, nothing is loaded then
         playback.seeks.send(target).map_err(|_| {
@@ -1546,6 +1582,10 @@ impl Player {
             Property::Playlist => PropertyChange::Playlist(self.playlist()),
             Property::PlaylistPos => PropertyChange::PlaylistPos(self.playlist_position()),
             Property::LoopPlaylist => PropertyChange::LoopPlaylist(self.loops_playlist()),
+            Property::ChapterList => PropertyChange::ChapterList(self.shared.chapters()),
+            Property::Chapter => {
+                PropertyChange::Chapter(self.shared.chapter_at(self.shared.time_pos(progress)))
+            }
         }
     }
 
@@ -1976,6 +2016,7 @@ impl PlaybackRun {
             let mut paused_filter_position = None;
             let mut pending_controls: Option<Pin<Box<dyn Future<Output = AudioControls> + '_>>> = None;
             let mut controls_changed = false;
+            let mut declared_chapters: Vec<g2g_core::Chapter> = Vec::new();
             loop {
                 if controls_changed && pending_controls.is_none() {
                     controls_changed = false;
@@ -2047,8 +2088,8 @@ impl PlaybackRun {
                     }
                     _ = reports.activated(), if reports.is_held() => {}
                     Ok(()) = stream_ends.changed() => {}
-                    Some(message) = bus.recv() => {
-                        if let (BusMessage::Level { element, peak_db, rms_db, .. }, true) = (message, is_playing_entry) {
+                    Some(message) = bus.recv() => match message {
+                        BusMessage::Level { element, peak_db, rms_db, .. } if is_playing_entry => {
                             let mut levels = shared.audio_levels.lock().expect("audio levels lock");
                             // readings posted before the meter was switched off still arrive after it
                             let metering = audio_controls
@@ -2058,7 +2099,14 @@ impl PlaybackRun {
                                 *levels = Some(AudioLevels { peak_db, rms_db });
                             }
                         }
-                    }
+                        // mkvdemux posts only the chapters it has not posted before
+                        BusMessage::Chapters(chapters) => {
+                            declared_chapters.extend(chapters);
+                            let declared = declared_chapters.clone();
+                            reports.send(move |shared| shared.set_chapters(&declared));
+                        }
+                        _ => {}
+                    },
                     Ok(()) = picture_filters.changed() => filters_changed = true,
                     Ok(()) = decoded.changed() => filters_changed = true,
                     Ok(()) = async { source_size.as_mut().expect("guarded by is_some").changed().await }, if source_size.is_some() => {
@@ -2073,6 +2121,7 @@ impl PlaybackRun {
                         paused_filter_position = None;
                         awaiting_audio_resume = false;
                         pending_seek = Some(seek_while_paused(&state, controller, shared.seek_at_speed(position)));
+                        shared.seek_taken();
                         shared.set_eof_reached(false);
                         shared.events.push(Event::Seek);
                     }
@@ -2084,7 +2133,9 @@ impl PlaybackRun {
                         // A replacement audio sink has no position until it prerolls.
                         if outcome != SeekOutcome::Served || (!has_video_sink && !awaiting_audio_resume) {
                             awaiting_audio_resume = false;
-                            reports.send(Shared::seek_landed);
+                            reports.send(|shared| {
+                                shared.latest_seek_landed();
+                            });
                         }
                     }
                     () = state.await_prerolled(), if state.state() == PipelineState::Paused && !paused => {
@@ -2095,7 +2146,7 @@ impl PlaybackRun {
                     _ = poll.tick(), if is_playing_entry => {
                         if awaiting_audio_resume && pending_seek.is_none() && progress.position().is_some() {
                             awaiting_audio_resume = false;
-                            shared.seek_landed();
+                            shared.latest_seek_landed();
                         }
                         shared.report_progress(&progress);
                         if seek.is_some() && progress.position().is_some() {

@@ -58,6 +58,13 @@ starts late. Position, duration, tracks and seeks are those of the current entry
 open posts its error and the next one is played. The last entry stays open at
 its end.
 
+## Chapters
+
+`Property::ChapterList` is the title and start of each Matroska or MP4 chapter,
+and `Property::Chapter` the index of the current one. `seek_to_chapter`,
+`next_chapter` and `previous_chapter` seek to them. More than five seconds into a
+chapter, `previous_chapter` goes back to its start.
+
 ## GPU decode
 
 With the `vulkan-video` feature, `Player::with_gpu_decode()` opens a Vulkan
