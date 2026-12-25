@@ -1501,8 +1501,8 @@ g2g-launch <span class="flag">--script</span> build.rhai</div>
 
 <div class="tab-panel active" id="rtsp-wayland"><pre><span class="cmt"># Cargo.toml</span>
 [dependencies]
-g2g-core    = "0.20"
-g2g-plugins = { version = "0.20", features = [<span class="str">"rtsp"</span>, <span class="str">"ffmpeg"</span>, <span class="str">"wayland-sink"</span>] }
+g2g-core    = "0.21"
+g2g-plugins = { version = "0.21", features = [<span class="str">"rtsp"</span>, <span class="str">"ffmpeg"</span>, <span class="str">"wayland-sink"</span>] }
 
 <span class="cmt">// main.rs</span>
 <span class="kw">use</span> g2g_core::runtime::<span class="fn">run_source_transform_sink</span>;
@@ -1517,8 +1517,8 @@ g2g-plugins = { version = "0.20", features = [<span class="str">"rtsp"</span>, <
 
 <div class="tab-panel" id="nvdec-gl"><pre><span class="cmt"># Linux + NVIDIA; zero PCIe round-trip after decode.</span>
 [dependencies]
-g2g-core = "0.20"
-g2g-plugins = { version = "0.20", features = [<span class="str">"rtsp"</span>, <span class="str">"ffmpeg"</span>, <span class="str">"cuda"</span>, <span class="str">"cuda-gl"</span>] }
+g2g-core = "0.21"
+g2g-plugins = { version = "0.21", features = [<span class="str">"rtsp"</span>, <span class="str">"ffmpeg"</span>, <span class="str">"cuda"</span>, <span class="str">"cuda-gl"</span>] }
 
 <span class="kw">use</span> g2g_core::runtime::<span class="fn">run_source_transform_sink</span>;
 <span class="kw">use</span> g2g_plugins::{<span class="ty">clock::WallClock</span>, rtspsrc::<span class="ty">RtspSrc</span>,
@@ -1532,9 +1532,9 @@ g2g-plugins = { version = "0.20", features = [<span class="str">"rtsp"</span>, <
 
 <div class="tab-panel" id="ml-chain"><pre><span class="cmt"># RTSP to NV12 decode, GPU preprocessing, ONNX Runtime, and classification.</span>
 [dependencies]
-g2g-core = "0.20"
-g2g-plugins = { version = "0.20", features = ["rtsp", "ffmpeg"] }
-g2g-ml = { version = "0.20", features = ["wgpu", "cuda"] }
+g2g-core = "0.21"
+g2g-plugins = { version = "0.21", features = ["rtsp", "ffmpeg"] }
+g2g-ml = { version = "0.21", features = ["wgpu", "cuda"] }
 
 <span class="kw">use</span> g2g_core::runtime::run_linear_chain;
 <span class="kw">use</span> g2g_ml::{ortinfer::OrtInference, postprocess::TensorPostprocess,
@@ -1554,8 +1554,8 @@ g2g-ml = { version = "0.20", features = ["wgpu", "cuda"] }
 
 <div class="tab-panel" id="rtp-egress"><pre><span class="cmt"># Windows with a Media Foundation H.264 encoder.</span>
 [dependencies]
-g2g-core = "0.20"
-g2g-plugins = { version = "0.20", features = ["udp-egress", "mf-encode"] }
+g2g-core = "0.21"
+g2g-plugins = { version = "0.21", features = ["udp-egress", "mf-encode"] }
 
 <span class="kw">use</span> g2g_core::{runtime::run_linear_chain, RawVideoFormat};
 <span class="kw">use</span> g2g_plugins::{clock::WallClock, mfencode::MfEncode,
@@ -1573,8 +1573,8 @@ g2g-plugins = { version = "0.20", features = ["udp-egress", "mf-encode"] }
 
 <div class="tab-panel" id="browser"><pre><span class="cmt"># wasm32-unknown-unknown with --cfg=web_sys_unstable_apis for WebCodecs.</span>
 [dependencies]
-g2g-core = "0.20"
-g2g-plugins = { version = "0.20", features = ["web", "web-codecs"] }
+g2g-core = "0.21"
+g2g-plugins = { version = "0.21", features = ["web", "web-codecs"] }
 wasm-bindgen-futures = "0.4"
 
 <span class="kw">use</span> g2g_core::runtime::run_source_transform_sink;
