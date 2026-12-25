@@ -3584,6 +3584,7 @@ dependencies = [
  "g2g-plugins",
  "tokio",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

@@ -4832,6 +4832,7 @@ dependencies = [
  "pollster",
  "tokio",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

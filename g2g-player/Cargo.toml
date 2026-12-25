@@ -30,6 +30,9 @@ g2g-plugins = { workspace = true, features = ["std", "multi-thread", "gl-render"
 tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 wgpu = { version = "30", optional = true }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media"] }
+
 [dev-dependencies]
 pollster = "0.4"
 

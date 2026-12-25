@@ -44,6 +44,8 @@ mod chapters;
 mod controls;
 mod demux_probe;
 mod loops;
+#[cfg(windows)]
+mod millisecond_timer;
 mod picture_filters;
 mod playlist;
 mod render;
@@ -2069,6 +2071,8 @@ impl PlaybackRun {
             mut installed_controls,
             has_video_sink,
         } = self;
+        #[cfg(windows)]
+        let _timer = millisecond_timer::MillisecondTimer::start();
         let registry = default_registry();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

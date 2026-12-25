@@ -1075,6 +1075,8 @@ loads a URI or a launch line and runs it on a `g2g-player` thread under a
 `StateController`. It reports through one event queue (`wait_event`, a wakeup
 callback) and the `pause`, `time-pos`, `duration` and `eof-reached` properties,
 read from `PipelineProgress` every 50 ms and posted to observers on change.
+On Windows the thread requests a 1 ms timer period while it runs. At the default
+period a sleep ends up to 15.6 ms late.
 
 `Player::with_gpu_decode` (feature `vulkan-video`) opens one Vulkan Video device
 with every decode profile its GPU has, since the codec of the next file is not
