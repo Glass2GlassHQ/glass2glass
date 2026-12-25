@@ -75,7 +75,7 @@ const CODE_COUNT: usize = SAMPLE_MAX as usize + 1;
 /// The light linear 1.0 stands for: HDR reference white, 203 cd/m2 (ITU-R
 /// BT.2408). An SDR curve puts code 255 here, so the SDR and HDR halves of a
 /// conversion meet on one scale.
-const REFERENCE_WHITE_NITS: f64 = 203.0;
+pub(crate) const REFERENCE_WHITE_NITS: f64 = 203.0;
 
 /// The `hdr-peak-nits` default, the mastering peak of a common HDR10 grade.
 pub const DEFAULT_HDR_PEAK_NITS: u32 = 1000;
@@ -271,7 +271,7 @@ impl ColorTransform {
 /// light-dependent gains, and the target code nearest each light. Built once
 /// per negotiated colorimetry pair, so the per-pixel cost is table reads and a
 /// 3x3 multiply.
-struct LightTransform {
+pub(crate) struct LightTransform {
     source_linear: [f32; CODE_COUNT],
     target_linear: [f32; CODE_COUNT],
     gamut: [[f32; 3]; 3],
@@ -301,7 +301,7 @@ impl LightTransform {
     /// `None` when the transfer and primaries both stay put. `Err` when the
     /// conversion needs linear light but one end is untagged, which has no
     /// curve to linearize with.
-    fn build(
+    pub(crate) fn build(
         source: Colorimetry,
         target: Colorimetry,
         pq_peak_nits: f64,
@@ -348,7 +348,7 @@ impl LightTransform {
     }
 
     /// Source 8-bit RGB to target 8-bit RGB through linear light.
-    fn apply(&self, r: i32, g: i32, b: i32) -> (i32, i32, i32) {
+    pub(crate) fn apply(&self, r: i32, g: i32, b: i32) -> (i32, i32, i32) {
         let code = |v: i32| self.source_linear[v.clamp(0, SAMPLE_MAX) as usize];
         let mut linear = [code(r), code(g), code(b)];
         if let Some(ootf) = &self.source_ootf {
@@ -450,16 +450,16 @@ impl GainTable {
 /// An SDR opto-electronic transfer function in the shape BT.709 and sRGB share:
 /// a linear segment of slope `slope` up to `linear_break`, then
 /// `alpha * L^exponent - (alpha - 1)`.
-struct TransferCurve {
-    slope: f64,
-    linear_break: f64,
-    alpha: f64,
-    exponent: f64,
+pub(crate) struct TransferCurve {
+    pub(crate) slope: f64,
+    pub(crate) linear_break: f64,
+    pub(crate) alpha: f64,
+    pub(crate) exponent: f64,
 }
 
 /// BT.709's OETF, which BT.601 and BT.2020 tag as their own: 4.5 L below the
 /// break, 1.099 L^0.45 - 0.099 above it.
-const BT709_CURVE: TransferCurve = TransferCurve {
+pub(crate) const BT709_CURVE: TransferCurve = TransferCurve {
     slope: 4.5,
     linear_break: 0.018,
     alpha: 1.099,
@@ -494,15 +494,15 @@ impl TransferCurve {
 }
 
 /// PQ's peak (SMPTE ST 2084), the light its signal 1.0 names.
-const PQ_PEAK_NITS: f64 = 10_000.0;
-const PQ_M1: f64 = 2610.0 / 16384.0;
-const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
-const PQ_C1: f64 = 3424.0 / 4096.0;
-const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
-const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
+pub(crate) const PQ_PEAK_NITS: f64 = 10_000.0;
+pub(crate) const PQ_M1: f64 = 2610.0 / 16384.0;
+pub(crate) const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
+pub(crate) const PQ_C1: f64 = 3424.0 / 4096.0;
+pub(crate) const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
+pub(crate) const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
 /// PQ's EOTF: signal in 0..1 to display light in cd/m2.
-fn pq_to_nits(signal: f64) -> f64 {
+pub(crate) fn pq_to_nits(signal: f64) -> f64 {
     let encoded = powf(signal.clamp(0.0, 1.0), 1.0 / PQ_M2);
     let numerator = (encoded - PQ_C1).max(0.0);
     // The denominator only vanishes past signal 1, which the clamp above cuts.
@@ -516,16 +516,16 @@ fn nits_to_pq(nits: f64) -> f64 {
 }
 
 /// HLG's OETF constants (ARIB STD-B67 / BT.2100).
-const HLG_A: f64 = 0.178_832_77;
-const HLG_B: f64 = 0.284_668_92;
-const HLG_C: f64 = 0.559_910_73;
+pub(crate) const HLG_A: f64 = 0.178_832_77;
+pub(crate) const HLG_B: f64 = 0.284_668_92;
+pub(crate) const HLG_C: f64 = 0.559_910_73;
 /// Where HLG's OETF changes from the square-root part to the logarithmic one.
-const HLG_OETF_BREAK: f64 = 0.5;
+pub(crate) const HLG_OETF_BREAK: f64 = 0.5;
 /// The display HLG's OOTF is defined against, and so the peak an HLG source
 /// carries.
-const HLG_DISPLAY_PEAK_NITS: f64 = 1000.0;
+pub(crate) const HLG_DISPLAY_PEAK_NITS: f64 = 1000.0;
 /// BT.2100's system gamma for that display.
-const HLG_SYSTEM_GAMMA: f64 = 1.2;
+pub(crate) const HLG_SYSTEM_GAMMA: f64 = 1.2;
 
 /// HLG's inverse OETF: signal in 0..1 to scene light in 0..1, before the OOTF.
 fn hlg_to_scene(signal: f64) -> f64 {
@@ -566,17 +566,17 @@ fn hlg_inverse_ootf_gain(luminance: f64) -> f64 {
 /// of the source range lands on, and where the roll-off starts. Source black is
 /// 0, so BT.2390's black-lift term is zero and left out.
 #[derive(Debug)]
-struct ToneMap {
-    peak_signal: f64,
-    maximum_luminance: f64,
-    knee_start: f64,
+pub(crate) struct ToneMap {
+    pub(crate) peak_signal: f64,
+    pub(crate) maximum_luminance: f64,
+    pub(crate) knee_start: f64,
 }
 
 impl ToneMap {
     /// `None` when the source peaks at reference white or below: the knee then
     /// sits at the top of the range, there is nothing to compress, and the
     /// spline's `1 - knee_start` would divide by zero.
-    fn new(peak_nits: f64) -> Option<Self> {
+    pub(crate) fn new(peak_nits: f64) -> Option<Self> {
         let peak_signal = nits_to_pq(peak_nits);
         let maximum_luminance = nits_to_pq(REFERENCE_WHITE_NITS) / peak_signal;
         let knee_start = 1.5 * maximum_luminance - 0.5;
@@ -623,7 +623,7 @@ fn scale(channels: &mut [f32; 3], gain: f32) {
 
 /// The transfers this converts between: the SDR shape BT.709 and sRGB share,
 /// PQ, and HLG.
-enum Transfer {
+pub(crate) enum Transfer {
     Sdr(TransferCurve),
     Pq,
     Hlg,
@@ -648,7 +648,7 @@ impl Transfer {
     /// The peak light this carries, `None` for an SDR curve. PQ's comes from
     /// the property, since the signal reaches 10000 cd/m2 but a grade does not;
     /// HLG's is the display its OOTF is defined against.
-    fn peak_nits(&self, pq_peak: f64) -> Option<f64> {
+    pub(crate) fn peak_nits(&self, pq_peak: f64) -> Option<f64> {
         match self {
             Transfer::Sdr(_) => None,
             Transfer::Pq => Some(pq_peak),
@@ -659,7 +659,7 @@ impl Transfer {
 
 /// The curve a transfer names, or `None` for an untagged stream, which has none
 /// to linearize with.
-fn transfer_curve(transfer: TransferCharacteristics) -> Option<Transfer> {
+pub(crate) fn transfer_curve(transfer: TransferCharacteristics) -> Option<Transfer> {
     match transfer {
         TransferCharacteristics::Srgb => Some(Transfer::Sdr(SRGB_CURVE)),
         TransferCharacteristics::Bt601
@@ -748,7 +748,10 @@ fn rgb_to_xyz(set: &Chromaticities) -> Option<[[f64; 3]; 3]> {
 
 /// Source linear RGB -> target linear RGB. The identity when the two sets match
 /// or either is untagged, since there is then nothing to map between.
-fn gamut_matrix(source: ColorPrimaries, target: ColorPrimaries) -> Result<[[f32; 3]; 3], G2gError> {
+pub(crate) fn gamut_matrix(
+    source: ColorPrimaries,
+    target: ColorPrimaries,
+) -> Result<[[f32; 3]; 3], G2gError> {
     const IDENTITY: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
     if source == target {
         return Ok(IDENTITY);

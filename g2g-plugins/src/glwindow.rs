@@ -354,7 +354,14 @@ fn run_gl_window<P: FramePresenter>(
             // SAFETY: `gl` wraps the GL ES 3 context `EglWindow::new` made
             // current on this thread.
             let state = unsafe {
-                GlState::build(gl, video.width, video.height, video.mode, video.colorimetry)
+                GlState::build(
+                    gl,
+                    video.width,
+                    video.height,
+                    video.mode,
+                    video.colorimetry,
+                    None,
+                )
             }?;
             Ok(GlRenderer {
                 gl: state,

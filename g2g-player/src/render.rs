@@ -5,7 +5,8 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use g2g_core::{Caps, G2gError};
+use g2g_core::meta::HdrStaticMeta;
+use g2g_core::{Caps, Frame, G2gError};
 use g2g_plugins::glnv12::{GlTarget, GlVideoRenderer};
 use g2g_plugins::software_render::{SoftwareTarget, SoftwareVideoRenderer};
 use g2g_plugins::{FilledRectangle, OverlayImage, ViewportRectangle};
@@ -132,6 +133,17 @@ impl FrameFeed {
     }
 }
 
+fn stream_peak_nits(frame: &Frame) -> Option<f32> {
+    let meta = frame.meta.get::<HdrStaticMeta>()?;
+    let mastering_peak = meta.mastering.map(|mastering| mastering.max_luminance);
+    let brightest_pixel = meta.max_content_light_level.map(f32::from);
+    // CTA-861.3 writes an unknown light level as 0
+    [mastering_peak, brightest_pixel]
+        .into_iter()
+        .flatten()
+        .find(|&nits| nits > 0.0)
+}
+
 #[derive(Debug)]
 pub struct GlRenderContext {
     feed: FrameFeed,
@@ -161,6 +173,8 @@ impl GlRenderContext {
         if let Some(caps) = new_caps {
             self.renderer.configure(caps)?;
         }
+        self.renderer
+            .set_stream_peak_nits(stream_peak_nits(&frame.frame));
         // SAFETY: forwarded from the caller.
         let picture = unsafe { self.renderer.draw(&frame.frame.domain, target) }?;
         let overlay = self.feed.overlay_in_target(picture);
@@ -207,6 +221,8 @@ impl SoftwareRenderContext {
         if let Some(caps) = new_caps {
             self.renderer.configure(caps)?;
         }
+        self.renderer
+            .set_stream_peak_nits(stream_peak_nits(&frame.frame));
         let picture = self.renderer.draw(&frame.frame.domain, &mut target)?;
         SoftwareVideoRenderer::draw_rectangles(&self.feed.overlay_in_target(picture), &mut target);
         if let Some(subtitles) = self.feed.subtitles_in_target(picture) {
@@ -227,7 +243,7 @@ mod wgpu_target {
     use g2g_plugins::gpu::GpuContext;
     use g2g_plugins::wgpusink::VideoRenderer;
 
-    use super::FrameFeed;
+    use super::{stream_peak_nits, FrameFeed};
     use crate::Player;
 
     fn dither_bits(format: wgpu::TextureFormat) -> Option<u32> {
@@ -262,11 +278,11 @@ mod wgpu_target {
                 .as_ref()
                 .is_none_or(|renderer| renderer.target_format() != format)
             {
-                self.renderer = Some(VideoRenderer::new(
-                    self.context.clone(),
-                    format,
-                    dither_bits(format),
-                ));
+                let mut renderer =
+                    VideoRenderer::new(self.context.clone(), format, dither_bits(format));
+                // wgpu texture formats have no colour space, so every target is drawn as SDR
+                renderer.set_tone_map_to_sdr(true);
+                self.renderer = Some(renderer);
                 self.feed.configured_caps = None;
             }
             let renderer = self.renderer.as_mut().expect("built above");
@@ -278,6 +294,7 @@ mod wgpu_target {
             if let Some(caps) = new_caps {
                 renderer.configure(caps)?;
             }
+            renderer.set_stream_peak_nits(stream_peak_nits(&frame.frame));
             let target_size = (target.width(), target.height());
             let picture = renderer.draw(&frame.frame.domain, &view, target_size)?;
             renderer.draw_rectangles(&self.feed.overlay_in_target(picture), &view, target_size);
@@ -382,5 +399,38 @@ mod wgpu_target {
             );
             player.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use g2g_core::meta::{Chromaticity, HdrStaticMeta, MasteringDisplay};
+    use g2g_core::{Frame, FrameTiming};
+
+    use super::stream_peak_nits;
+
+    fn peak_of(mastering_peak: Option<f32>, max_content_light_level: Option<u16>) -> Option<f32> {
+        let mut frame = Frame::from_system_bytes(Vec::new(), FrameTiming::default(), 0);
+        let unset = Chromaticity { x: 0.0, y: 0.0 };
+        frame.meta.attach(HdrStaticMeta {
+            mastering: mastering_peak.map(|max_luminance| MasteringDisplay {
+                display_primaries: [unset; 3],
+                white_point: unset,
+                max_luminance,
+                min_luminance: 0.0,
+            }),
+            max_content_light_level,
+            max_frame_average_light_level: None,
+        });
+        stream_peak_nits(&frame)
+    }
+
+    #[test]
+    fn the_mastering_peak_comes_before_the_brightest_pixel_and_zero_is_unknown() {
+        assert_eq!(peak_of(Some(4000.0), Some(1200)), Some(4000.0));
+        assert_eq!(peak_of(None, Some(1200)), Some(1200.0));
+        assert_eq!(peak_of(Some(0.0), Some(1200)), Some(1200.0));
+        assert_eq!(peak_of(Some(0.0), Some(0)), None);
+        assert_eq!(peak_of(None, None), None);
     }
 }

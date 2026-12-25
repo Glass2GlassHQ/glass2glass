@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3430: `g2g-player` tone maps PQ and HLG video to SDR in all three render contexts.
 - M3429: `g2g-player` sets the playback speed at an unchanged pitch, the volume and the mute.
 - M3428: `volume` and `scaletempo` take every PCM format.
 

@@ -690,7 +690,8 @@ impl WorkerState {
             })
         };
         // SAFETY: `gl` wraps the GL ES 3 context made current above.
-        let gl_state = unsafe { GlState::build(gl, width, height, GlMode::Nv12, colorimetry) }?;
+        let gl_state =
+            unsafe { GlState::build(gl, width, height, GlMode::Nv12, colorimetry, None) }?;
 
         Ok(WorkerState {
             gl: gl_state,

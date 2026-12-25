@@ -2,9 +2,13 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
-use g2g_core::{Caps, G2gError, MemoryDomain, RawVideoFormat};
+use alloc::boxed::Box;
 
+use g2g_core::{Caps, Colorimetry, G2gError, MemoryDomain, RawVideoFormat};
+
+use crate::colorspace::LightTransform;
 use crate::display_aspect::{letterbox, ViewportRectangle};
+use crate::hdr_to_sdr::HdrSource;
 use crate::videoconvert::display::DisplayInput;
 use crate::videoscale::{scale, ScaleMethod};
 use crate::{FilledRectangle, OverlayImage};
@@ -52,6 +56,14 @@ impl<'a> SoftwareTarget<'a> {
 #[derive(Debug, Default)]
 pub struct SoftwareVideoRenderer {
     input: Option<DisplayInput>,
+    stream_peak_nits: Option<f32>,
+    tone_map: Option<SourceToneMap>,
+}
+
+#[derive(Debug)]
+struct SourceToneMap {
+    source: HdrSource,
+    light: Box<LightTransform>,
 }
 
 impl SoftwareVideoRenderer {
@@ -67,6 +79,26 @@ impl SoftwareVideoRenderer {
         Ok(())
     }
 
+    // the peak PQ video is graded to, `None` when the stream does not carry it
+    pub fn set_stream_peak_nits(&mut self, stream_peak_nits: Option<f32>) {
+        self.stream_peak_nits = stream_peak_nits;
+    }
+
+    fn adopt_hdr_source(&mut self, colorimetry: Colorimetry) -> Result<(), G2gError> {
+        let source = HdrSource::of(colorimetry, self.stream_peak_nits);
+        if self.tone_map.as_ref().map(|built| built.source) == source {
+            return Ok(());
+        }
+        self.tone_map = match source {
+            Some(source) => Some(SourceToneMap {
+                source,
+                light: source.light_transform()?,
+            }),
+            None => None,
+        };
+        Ok(())
+    }
+
     pub fn draw(
         &mut self,
         frame: &MemoryDomain,
@@ -74,7 +106,15 @@ impl SoftwareVideoRenderer {
     ) -> Result<ViewportRectangle, G2gError> {
         let input = self.input.ok_or(G2gError::NotConfigured)?;
         let bytes = frame.as_system_slice().ok_or(G2gError::UnsupportedDomain)?;
-        let converted = input.convert_frame(bytes)?;
+        self.adopt_hdr_source(input.colorimetry)?;
+        let mut converted = input.convert_frame(bytes)?;
+        if let Some(SourceToneMap { light, .. }) = &self.tone_map {
+            let rgba = converted.get_or_insert_with(|| bytes.into());
+            for [red, green, blue, _] in rgba.as_chunks_mut::<BYTES_PER_PIXEL>().0 {
+                let (r, g, b) = light.apply((*red).into(), (*green).into(), (*blue).into());
+                (*red, *green, *blue) = (r as u8, g as u8, b as u8);
+            }
+        }
         let rgba = converted.as_deref().unwrap_or(bytes);
         let viewport = letterbox(
             input.width,
@@ -292,5 +332,77 @@ mod tests {
         assert_eq!(pixel_at(&pixels, 3, 0, 0), [200, 200, 200, 255]);
         assert_eq!(pixel_at(&pixels, 3, 1, 0), [50 + 100, 100, 100, 255]);
         assert_eq!(pixel_at(&pixels, 3, 2, 0), [200, 200, 200, 255]);
+    }
+
+    // the matrix and the light transform each round to 8 bits, and one PQ code is up to four BT.709 codes
+    const STANDARD_TOLERANCE: i32 = 6;
+
+    #[test]
+    fn hdr_patches_are_tone_mapped_to_sdr() {
+        use crate::hdr_patches::{
+            assert_patches, colorspace_codes, patches_caps, patches_frame, standard_codes,
+            HDR_CASES, PATCHES_HEIGHT, PATCHES_WIDTH,
+        };
+        let mut renderer = SoftwareVideoRenderer::new();
+        for (colorimetry, peak) in HDR_CASES {
+            for format in [
+                RawVideoFormat::P010,
+                RawVideoFormat::Nv12,
+                RawVideoFormat::Rgba8,
+            ] {
+                renderer
+                    .configure(&patches_caps(format, colorimetry))
+                    .unwrap();
+                renderer.set_stream_peak_nits(peak);
+                let mut pixels =
+                    vec![0; (PATCHES_WIDTH * PATCHES_HEIGHT) as usize * BYTES_PER_PIXEL];
+                let mut target = SoftwareTarget::new(&mut pixels, PATCHES_WIDTH, PATCHES_HEIGHT);
+                renderer.draw(&patches_frame(format), &mut target).unwrap();
+                assert_patches(
+                    &pixels,
+                    &standard_codes(format, colorimetry, peak),
+                    STANDARD_TOLERANCE,
+                    format_args!("software {format:?} {peak:?} against the standards"),
+                );
+                if format != RawVideoFormat::P010 {
+                    assert_patches(
+                        &pixels,
+                        &colorspace_codes(colorimetry, peak),
+                        0,
+                        format_args!("software {format:?} {peak:?} against colorspace"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sdr_video_is_drawn_without_a_light_transform() {
+        let mut renderer = SoftwareVideoRenderer::new();
+        let codes = [16u8, 90, 180, 235];
+        let mut frame = codes.repeat(2);
+        frame.extend([100, 160, 100, 160]);
+        for colorimetry in [Colorimetry::BT709, Colorimetry::BT2020] {
+            let mut sdr_caps = caps(RawVideoFormat::Nv12, 4, 2);
+            if let Caps::RawVideo { colorimetry: c, .. } = &mut sdr_caps {
+                *c = colorimetry;
+            }
+            renderer.configure(&sdr_caps).unwrap();
+            renderer.set_stream_peak_nits(Some(4000.0));
+            let mut pixels = vec![0; 4 * 2 * BYTES_PER_PIXEL];
+            let domain =
+                MemoryDomain::System(SystemSlice::from_boxed(frame.clone().into_boxed_slice()));
+            renderer
+                .draw(&domain, &mut SoftwareTarget::new(&mut pixels, 4, 2))
+                .unwrap();
+            let matrix = crate::yuvmatrix::YuvRgbMatrix::new(colorimetry);
+            for (x, code) in codes.into_iter().enumerate() {
+                let (r, g, b) = matrix.yuv_to_rgb(code.into(), 100, 160);
+                assert_eq!(
+                    pixel_at(&pixels, 4, x as u32, 0),
+                    [r as u8, g as u8, b as u8, 255]
+                );
+            }
+        }
     }
 }

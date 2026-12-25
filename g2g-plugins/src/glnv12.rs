@@ -32,6 +32,8 @@ use g2g_core::{Colorimetry, G2gError, MemoryDomain, RawVideoFormat};
 
 use crate::display_aspect::{letterbox, ViewportRectangle};
 use crate::filled_rectangles::{rectangle_vertices, FilledRectangle};
+use crate::hdr_to_sdr::HdrSource;
+use crate::hdr_to_sdr_shader::{ShaderColour, ShaderLanguage};
 use crate::overlay_image::OverlayImage;
 use crate::videoconvert::display::{display_sink_caps, DisplayInput};
 use crate::yuvmatrix::{dither_step, YuvToRgbWeights, DITHER_NOISE_SCALE, DITHER_NOISE_WEIGHTS};
@@ -71,9 +73,15 @@ out vec4 g2g_frag_color;
 /// planar 10 or 12 bit format, and convert YCbCr -> RGB with `colorimetry`'s
 /// matrix and range. The weights are compiled in, so a mid-stream colorimetry
 /// change rebuilds the program.
-pub(crate) fn fragment_shader_yuv(colorimetry: Colorimetry, format: RawVideoFormat) -> String {
+pub(crate) fn fragment_shader_yuv(
+    colorimetry: Colorimetry,
+    format: RawVideoFormat,
+    tone_mapped: Option<HdrSource>,
+) -> String {
     let (precision, sample_scale) = match format {
-        RawVideoFormat::Nv12 => ("mediump", 1.0f32),
+        // PQ codes span more light than mediump floats hold
+        RawVideoFormat::Nv12 if tone_mapped.is_some() => ("highp", 1.0f32),
+        RawVideoFormat::Nv12 => ("mediump", 1.0),
         // P010 keeps each 10-bit code in the top bits of a 16-bit word, so it samples as code * 64 / 65535, not the code / 255 the weights take
         RawVideoFormat::P010 => ("highp", 65535.0 / 65280.0),
         // planar 10 and 12 bit formats keep each code in the low bits of a 16-bit word
@@ -92,6 +100,8 @@ pub(crate) fn fragment_shader_yuv(colorimetry: Colorimetry, format: RawVideoForm
         ),
     };
     let w = YuvToRgbWeights::new(colorimetry);
+    let ShaderColour { functions, rgb } =
+        ShaderColour::new(tone_mapped, ShaderLanguage::Glsl, "vec3(r, g, b)");
     format!(
         "\
 precision {precision} float;
@@ -99,7 +109,7 @@ varying vec2 v_uv;
 uniform sampler2D y_tex;
 {samplers}
 uniform float u_dither_step;
-void main() {{
+{functions}void main() {{
     float y = texture2D(y_tex, v_uv).r * {sample_scale:?};
     vec2  c = {chroma} * {sample_scale:?};
     y = {luma_gain:?} * (y - {luma_floor:?});
@@ -108,10 +118,10 @@ void main() {{
     float r = y + ({red_from_cr:?}) * cr;
     float g = y + ({green_from_cb:?}) * cb + ({green_from_cr:?}) * cr;
     float b = y + ({blue_from_cb:?}) * cb;
-    highp float noise = fract({noise_scale:?} * fract(dot(gl_FragCoord.xy, vec2({noise_x:?}, {noise_y:?}))));
-    gl_FragColor = vec4(vec3(r, g, b) + (noise - 0.5) * u_dither_step, 1.0);
+{dither_noise}    gl_FragColor = vec4({rgb} + (noise - 0.5) * u_dither_step, 1.0);
 }}
 ",
+        dither_noise = dither_noise(),
         luma_gain = w.luma_gain,
         luma_floor = w.luma_floor,
         chroma_neutral = w.chroma_neutral,
@@ -119,9 +129,36 @@ void main() {{
         green_from_cb = w.green_from_cb,
         green_from_cr = w.green_from_cr,
         blue_from_cb = w.blue_from_cb,
-        noise_scale = DITHER_NOISE_SCALE,
-        noise_x = DITHER_NOISE_WEIGHTS[0],
-        noise_y = DITHER_NOISE_WEIGHTS[1],
+    )
+}
+
+fn dither_noise() -> String {
+    let [x, y] = DITHER_NOISE_WEIGHTS;
+    format!(
+        "    highp float noise = fract({DITHER_NOISE_SCALE:?} * fract(dot(gl_FragCoord.xy, vec2({x:?}, {y:?}))));\n"
+    )
+}
+
+fn fragment_shader_rgba(tone_mapped: Option<HdrSource>) -> String {
+    if tone_mapped.is_none() {
+        return FRAGMENT_SHADER_RGBA.into();
+    }
+    let ShaderColour { functions, rgb } = ShaderColour::new(
+        tone_mapped,
+        ShaderLanguage::Glsl,
+        "texture2D(rgba_tex, v_uv).rgb",
+    );
+    format!(
+        "\
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D rgba_tex;
+uniform float u_dither_step;
+{functions}void main() {{
+{dither_noise}    gl_FragColor = vec4({rgb} + (noise - 0.5) * u_dither_step, 1.0);
+}}
+",
+        dither_noise = dither_noise(),
     )
 }
 
@@ -325,14 +362,15 @@ impl GlState {
         height: u32,
         mode: GlMode,
         colorimetry: Colorimetry,
+        tone_mapped: Option<HdrSource>,
     ) -> Result<GlState, alloc::boxed::Box<dyn std::error::Error>> {
         // SAFETY: the caller guarantees a current GL ES 3 context.
         unsafe {
             let fragment = match mode {
-                GlMode::Nv12 => fragment_shader_yuv(colorimetry, RawVideoFormat::Nv12),
-                GlMode::P010 => fragment_shader_yuv(colorimetry, RawVideoFormat::P010),
-                GlMode::Planar16(format) => fragment_shader_yuv(colorimetry, format),
-                GlMode::Rgba => String::from(FRAGMENT_SHADER_RGBA),
+                GlMode::Nv12 => fragment_shader_yuv(colorimetry, RawVideoFormat::Nv12, tone_mapped),
+                GlMode::P010 => fragment_shader_yuv(colorimetry, RawVideoFormat::P010, tone_mapped),
+                GlMode::Planar16(format) => fragment_shader_yuv(colorimetry, format, tone_mapped),
+                GlMode::Rgba => fragment_shader_rgba(tone_mapped),
             };
             let program = link_for(&gl, VERTEX_SHADER, &fragment)?;
             let overlay_program = link_for(&gl, OVERLAY_VERTEX_SHADER, OVERLAY_FRAGMENT_SHADER)?;
@@ -883,11 +921,13 @@ pub struct GlTarget {
 pub struct GlVideoRenderer {
     loader: GlLoader,
     input: Option<DisplayInput>,
+    stream_peak_nits: Option<f32>,
     state: Option<BuiltState>,
 }
 
 struct BuiltState {
     configured: DisplayInput,
+    tone_mapped: Option<HdrSource>,
     drawn: DisplayInput,
     gl: GlState,
 }
@@ -912,8 +952,14 @@ impl GlVideoRenderer {
         Self {
             loader: alloc::boxed::Box::new(loader),
             input: None,
+            stream_peak_nits: None,
             state: None,
         }
+    }
+
+    // the peak PQ video is graded to, `None` when the stream does not carry it
+    pub fn set_stream_peak_nits(&mut self, stream_peak_nits: Option<f32>) {
+        self.stream_peak_nits = stream_peak_nits;
     }
 
     pub fn configure(&mut self, absolute_caps: &g2g_core::Caps) -> Result<(), G2gError> {
@@ -931,7 +977,12 @@ impl GlVideoRenderer {
     ) -> Result<ViewportRectangle, G2gError> {
         let input = self.input.ok_or(G2gError::NotConfigured)?;
         let bytes = frame.as_system_slice().ok_or(G2gError::UnsupportedDomain)?;
-        if self.state.as_ref().map(|built| built.configured) != Some(input) {
+        let tone_mapped = HdrSource::of(input.colorimetry, self.stream_peak_nits);
+        let built = self
+            .state
+            .as_ref()
+            .map(|built| (built.configured, built.tone_mapped));
+        if built != Some((input, tone_mapped)) {
             // SAFETY: the caller guarantees the context is current.
             unsafe { self.destroy_state() };
             // SAFETY: the caller guarantees the context `loader` resolves for is current.
@@ -947,11 +998,20 @@ impl GlVideoRenderer {
                 planar => GlMode::Planar16(planar),
             };
             // SAFETY: the caller guarantees the context `loader` resolves for is current.
-            let state =
-                unsafe { GlState::build(gl, input.width, input.height, mode, input.colorimetry) }
-                    .map_err(|_| G2gError::Hardware(g2g_core::HardwareError::Other))?;
+            let state = unsafe {
+                GlState::build(
+                    gl,
+                    input.width,
+                    input.height,
+                    mode,
+                    input.colorimetry,
+                    tone_mapped,
+                )
+            }
+            .map_err(|_| G2gError::Hardware(g2g_core::HardwareError::Other))?;
             self.state = Some(BuiltState {
                 configured: input,
+                tone_mapped,
                 drawn,
                 gl: state,
             });
@@ -1220,7 +1280,7 @@ mod tests {
     fn shaders_declare_the_nv12_sampler_pair() {
         // Lock the Appendix A contract the CUDA upload side relies on: a
         // full-res luma sampler and a half-res interleaved chroma sampler.
-        let shader = fragment_shader_yuv(Colorimetry::UNKNOWN, RawVideoFormat::Nv12);
+        let shader = fragment_shader_yuv(Colorimetry::UNKNOWN, RawVideoFormat::Nv12, None);
         assert!(shader.contains("uniform sampler2D y_tex"));
         assert!(shader.contains("uniform sampler2D uv_tex"));
         // Vertex shader feeds the fragment shader's texcoord varying.
@@ -1239,13 +1299,14 @@ mod tests {
                 ..Colorimetry::BT709
             },
             RawVideoFormat::Nv12,
+            None,
         );
         assert!(shader.contains("(y - 0.0)"), "{shader}");
         assert!(shader.contains("y = 1.0 *"), "{shader}");
         // At the same range, the matrix still reaches the shader.
         assert_ne!(
-            fragment_shader_yuv(Colorimetry::BT709, RawVideoFormat::Nv12),
-            fragment_shader_yuv(Colorimetry::BT601, RawVideoFormat::Nv12)
+            fragment_shader_yuv(Colorimetry::BT709, RawVideoFormat::Nv12, None),
+            fragment_shader_yuv(Colorimetry::BT601, RawVideoFormat::Nv12, None)
         );
     }
 }
@@ -1421,18 +1482,37 @@ mod host_target_tests {
         rows: u32,
         texture: TextureTarget,
     ) -> Option<alloc::vec::Vec<u8>> {
+        let (caps, frame) = p010_frame(luma_row, rows);
+        draw_into_texture(HeadlessApi::DesktopCore32, &caps, &frame, None, texture)
+    }
+
+    // the target's pixels, read back in its own format, or None without a context of `api`
+    fn draw_into_texture(
+        api: HeadlessApi,
+        caps: &Caps,
+        frame: &MemoryDomain,
+        stream_peak_nits: Option<f32>,
+        texture: TextureTarget,
+    ) -> Option<alloc::vec::Vec<u8>> {
         let _egl = crate::EGL_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (_headless, gl) = headless_context(HeadlessApi::DesktopCore32).ok()?;
+        let (_headless, gl) = headless_context(api).ok()?;
         let egl = crate::egl_library::load().expect("loaded once already");
         let mut renderer = GlVideoRenderer::new(move |name| match egl.get_proc_address(name) {
             Some(entry) => entry as *const core::ffi::c_void,
             None => core::ptr::null(),
         });
-        let (caps, frame) = p010_frame(luma_row, rows);
-        renderer.configure(&caps).unwrap();
-        let width = luma_row.len() as u32;
+        renderer.configure(caps).unwrap();
+        renderer.set_stream_peak_nits(stream_peak_nits);
+        let Caps::RawVideo {
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(rows),
+            ..
+        } = *caps
+        else {
+            panic!("the drawn caps have a fixed size");
+        };
         // SAFETY: headless_context made its context current on this thread, and the
         // framebuffer and its texture are created in it at the frame's size.
         unsafe {
@@ -1465,7 +1545,7 @@ mod host_target_tests {
                 flip_y: true,
                 bits_per_channel: texture.bits_per_channel,
             };
-            renderer.draw(&frame, target).unwrap();
+            renderer.draw(frame, target).unwrap();
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             let mut pixels = alloc::vec![0u8; (width * rows * texture.bytes_per_pixel) as usize];
             gl.read_pixels(
@@ -1522,19 +1602,20 @@ mod host_target_tests {
     const DITHERED_MEAN_TOLERANCE: f64 = 0.1;
     const EIGHT_BIT_MAX: u32 = 255;
 
+    const EIGHT_BIT_TARGET: TextureTarget = TextureTarget {
+        internal_format: glow::RGBA8,
+        format: glow::RGBA,
+        sample_type: glow::UNSIGNED_BYTE,
+        bytes_per_pixel: 4,
+        bits_per_channel: EIGHT_BITS,
+    };
+
     #[test]
     fn a_ten_bit_frame_dithers_to_an_eight_bit_framebuffer() {
-        let eight_bit_target = TextureTarget {
-            internal_format: glow::RGBA8,
-            format: glow::RGBA,
-            sample_type: glow::UNSIGNED_BYTE,
-            bytes_per_pixel: 4,
-            bits_per_channel: EIGHT_BITS,
-        };
         let Some(pixels) = draw_p010_into_texture(
             &[BETWEEN_EIGHT_BIT_CODES; DITHERED_SIDE],
             DITHERED_SIDE as u32,
-            eight_bit_target,
+            EIGHT_BIT_TARGET,
         ) else {
             return;
         };
@@ -1565,6 +1646,92 @@ mod host_target_tests {
             assert_eq!(upright, [BLACK, BLUE, GREEN, BLACK], "{api:?} flip_y");
             let unflipped = draw_into_framebuffer(api, false, &over_the_red_row).unwrap();
             assert_eq!(unflipped, [BLACK, GREEN, BLUE, BLACK], "{api:?} no flip_y");
+        }
+    }
+
+    // the dither moves a value to either neighbour of the rounded one
+    const HDR_STANDARD_TOLERANCE: i32 = 2;
+    // colorspace rounds R'G'B' to 8 bits ahead of the light transform, and the shader does not
+    const HDR_COLORSPACE_TOLERANCE: i32 = 2;
+
+    #[test]
+    fn hdr_patches_are_tone_mapped_to_sdr() {
+        use crate::hdr_patches::{
+            assert_patches, colorspace_codes, patches_caps, patches_frame, standard_codes,
+            HDR_CASES,
+        };
+        for api in [HeadlessApi::GlEs3, HeadlessApi::DesktopCore32] {
+            for (colorimetry, peak) in HDR_CASES {
+                for format in [
+                    RawVideoFormat::P010,
+                    RawVideoFormat::Nv12,
+                    RawVideoFormat::Rgba8,
+                ] {
+                    let Some(pixels) = draw_into_texture(
+                        api,
+                        &patches_caps(format, colorimetry),
+                        &patches_frame(format),
+                        peak,
+                        EIGHT_BIT_TARGET,
+                    ) else {
+                        std::eprintln!("no {api:?} context; skipping the HDR tone map test");
+                        continue;
+                    };
+                    assert_patches(
+                        &pixels,
+                        &standard_codes(format, colorimetry, peak),
+                        HDR_STANDARD_TOLERANCE,
+                        format_args!("{api:?} {format:?} {peak:?} standards"),
+                    );
+                    if format != RawVideoFormat::P010 {
+                        assert_patches(
+                            &pixels,
+                            &colorspace_codes(colorimetry, peak),
+                            HDR_COLORSPACE_TOLERANCE,
+                            format_args!("{api:?} {format:?} {peak:?} colorspace"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sdr_video_is_drawn_with_the_matrix_alone() {
+        let codes = [16u8, 60, 120, 180, 200, 235];
+        let (cb, cr) = (100u8, 160u8);
+        let mut bytes = codes.repeat(FRAME_HEIGHT as usize);
+        bytes.extend([cb, cr].repeat(codes.len() / 2));
+        let frame = MemoryDomain::System(SystemSlice::from_boxed(bytes.into_boxed_slice()));
+        for colorimetry in [Colorimetry::BT709, Colorimetry::BT2020] {
+            assert_eq!(HdrSource::of(colorimetry, None), None);
+            let caps = Caps::RawVideo {
+                format: RawVideoFormat::Nv12,
+                width: Dim::Fixed(codes.len() as u32),
+                height: Dim::Fixed(FRAME_HEIGHT),
+                framerate: Rate::Any,
+                interlace: Interlace::Any,
+                colorimetry,
+                pixel_aspect: PixelAspect::Any,
+            };
+            let matrix = crate::yuvmatrix::YuvRgbMatrix::new(colorimetry);
+            for api in [HeadlessApi::GlEs3, HeadlessApi::DesktopCore32] {
+                let Some(pixels) =
+                    draw_into_texture(api, &caps, &frame, Some(4000.0), EIGHT_BIT_TARGET)
+                else {
+                    std::eprintln!("no {api:?} context; skipping the SDR test");
+                    continue;
+                };
+                for (pixel, code) in pixels.chunks(4).zip(codes) {
+                    let (r, g, b) = matrix.yuv_to_rgb(code.into(), cb.into(), cr.into());
+                    for (&got, want) in pixel.iter().zip([r, g, b]) {
+                        assert!(
+                            (i32::from(got) - want).abs() <= 1,
+                            "{api:?} {colorimetry:?} luma {code}: {pixel:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

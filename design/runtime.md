@@ -1090,6 +1090,20 @@ picture filter chain starts with a `wgpudownload`. `decodebin` reads the
 memory preference past elements that declare `output_domain_follows_input`,
 such as playbin's `deinterlace mode=auto`, as the allocation cascade does.
 
+The render contexts draw PQ and HLG video as SDR, since a framebuffer or a texture
+format does not name a colour space. That includes `Rgba16Float` and
+`Rgb10a2Unorm` wgpu targets, which get BT.709 codes in 0..1 like the 8-bit ones.
+`hdr_to_sdr::HdrSource` is set when the caps' transfer is PQ or HLG. The software
+renderer runs `colorspace`'s `LightTransform` with BT.709 as the target.
+`hdr_to_sdr_shader` writes the same steps as GLSL or WGSL text from the constants
+in `colorspace`, between the YCbCr matrix and the dither: the PQ EOTF, or the HLG
+inverse OETF and OOTF, the BT.2390 tone map, the primaries matrix and the BT.709
+OETF. The text of an SDR shader has none of them. The RGBA shaders get the same
+step, for the `Rgba16Float` textures Vulkan Video decodes HDR into. The PQ peak
+comes from the frame's `HdrStaticMeta`, else it is 1000 cd/m2, and a new peak
+rebuilds the shader. `wgpusink` draws through the same `VideoRenderer` with
+`set_tone_map_to_sdr` off, so PQ values reach an HDR surface unchanged.
+
 `g2g_player.h` exposes these controls and events through version 1 of the
 player's C ABI. The player handle owns playback and the current event's error
 text. Any thread can call into it while one thread waits for events, and an

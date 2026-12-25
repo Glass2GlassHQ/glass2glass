@@ -48,6 +48,15 @@ let mut render = WgpuRenderContext::new(&player, context.clone());
 While picture filters are set, the decoded textures are read back to system
 memory in front of them.
 
+## HDR video
+
+PQ and HLG video is tone mapped to BT.709 in every render context, down to the
+203 cd/m2 reference white. A PQ picture is mapped from the mastering peak in its
+H.264, H.265 or AV1 metadata, then from its MaxCLL, then from 1000 cd/m2. The
+player draws SDR into every wgpu texture format, `Rgba16Float` and
+`Rgb10a2Unorm` included, since a format does not name a colour space.
+`SoftwareRenderContext` converts at 8 bits, so 10-bit gradients can show bands.
+
 ## C and C++
 
 Build `g2g-player` as a shared library with the codecs the application needs.

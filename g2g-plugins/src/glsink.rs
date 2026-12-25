@@ -495,9 +495,15 @@ mod tests {
         // SAFETY: the caller's context is current on this thread; the FBO and its
         // colour texture are created here and sized w x h, the extent read back below.
         unsafe {
-            let mut state =
-                GlState::build(gl, video.width, video.height, video.mode, video.colorimetry)
-                    .map_err(|e| alloc::format!("{e}"))?;
+            let mut state = GlState::build(
+                gl,
+                video.width,
+                video.height,
+                video.mode,
+                video.colorimetry,
+                None,
+            )
+            .map_err(|e| alloc::format!("{e}"))?;
             let gl = state.gl();
             let color = gl.create_texture()?;
             gl.bind_texture(glow::TEXTURE_2D, Some(color));

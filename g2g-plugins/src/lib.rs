@@ -2855,6 +2855,23 @@ pub mod svtjpegxs;
 // the caller.
 #[cfg(feature = "gl-render")]
 pub mod glnv12;
+#[cfg(all(
+    test,
+    any(
+        feature = "software-render",
+        feature = "wgpu-sink",
+        all(target_os = "linux", feature = "gl-sink")
+    )
+))]
+mod hdr_patches;
+#[cfg(any(
+    feature = "gl-render",
+    feature = "software-render",
+    feature = "wgpu-sink"
+))]
+mod hdr_to_sdr;
+#[cfg(any(feature = "gl-render", feature = "wgpu-sink"))]
+mod hdr_to_sdr_shader;
 #[cfg(feature = "software-render")]
 pub mod software_render;
 

@@ -59,6 +59,8 @@ use crate::gpu::{
     nv12_plane_views, packed_nv12_extent, read_texture_plane, texture_holds_picture,
     texture_layout, texture_of, GpuContext, WgpuTextureLayout,
 };
+use crate::hdr_to_sdr::HdrSource;
+use crate::hdr_to_sdr_shader::{ShaderColour, ShaderLanguage};
 use crate::overlay_image::OverlayImage;
 #[cfg(feature = "metadata")]
 use crate::overlaycomposition::{RENDER_OVERLAYS_NAME, RENDER_OVERLAYS_PROPERTY};
@@ -237,10 +239,13 @@ pub(crate) fn fragment_nv12(
     colorimetry: Colorimetry,
     plane_fetch: &str,
     dither_step: f32,
+    tone_mapped: Option<HdrSource>,
 ) -> alloc::string::String {
     let w = YuvToRgbWeights::new(colorimetry);
+    let ShaderColour { functions, rgb } =
+        ShaderColour::new(tone_mapped, ShaderLanguage::Wgsl, "rgb");
     alloc::format!(
-        r#"
+        r#"{functions}
 fn ycbcr_to_rgb(pixel: vec2<f32>, luma_value: f32, cb_value: f32, cr_value: f32) -> vec4<f32> {{
     let luma = {luma_gain:?} * (luma_value - {luma_floor:?});
     let cb = cb_value - {chroma_neutral:?};
@@ -250,8 +255,7 @@ fn ycbcr_to_rgb(pixel: vec2<f32>, luma_value: f32, cb_value: f32, cr_value: f32)
         luma + ({green_from_cb:?}) * cb + ({green_from_cr:?}) * cr,
         luma + ({blue_from_cb:?}) * cb,
     );
-    let noise = fract({noise_scale:?} * fract(dot(pixel, vec2<f32>({noise_x:?}, {noise_y:?}))));
-    return vec4<f32>(rgb + (noise - 0.5) * {dither_step:?}, 1.0);
+{dither_noise}    return vec4<f32>({rgb} + (noise - 0.5) * {dither_step:?}, 1.0);
 }}
 {plane_fetch}
 "#,
@@ -262,9 +266,39 @@ fn ycbcr_to_rgb(pixel: vec2<f32>, luma_value: f32, cb_value: f32, cr_value: f32)
         green_from_cb = w.green_from_cb,
         green_from_cr = w.green_from_cr,
         blue_from_cb = w.blue_from_cb,
-        noise_scale = DITHER_NOISE_SCALE,
-        noise_x = DITHER_NOISE_WEIGHTS[0],
-        noise_y = DITHER_NOISE_WEIGHTS[1],
+        dither_noise = dither_noise(),
+    )
+}
+
+// a statement for a scope where `pixel` is the fragment position
+fn dither_noise() -> alloc::string::String {
+    let [x, y] = DITHER_NOISE_WEIGHTS;
+    alloc::format!(
+        "    let noise = fract({DITHER_NOISE_SCALE:?} * fract(dot(pixel, vec2<f32>({x:?}, {y:?}))));\n"
+    )
+}
+
+fn fragment_rgba(tone_mapped: Option<HdrSource>, dither_step: f32) -> alloc::string::String {
+    if tone_mapped.is_none() {
+        return FRAGMENT_RGBA.into();
+    }
+    let ShaderColour { functions, rgb } = ShaderColour::new(
+        tone_mapped,
+        ShaderLanguage::Wgsl,
+        "textureSample(src_tex, src_smp, in.uv).rgb",
+    );
+    alloc::format!(
+        r#"{functions}
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_smp: sampler;
+
+@fragment
+fn fs(in: VsOut) -> @location(0) vec4<f32> {{
+    let pixel = in.pos.xy;
+{dither_noise}    return vec4<f32>({rgb} + (noise - 0.5) * {dither_step:?}, 1.0);
+}}
+"#,
+        dither_noise = dither_noise(),
     )
 }
 
@@ -845,12 +879,10 @@ pub struct VideoRenderer {
     /// frame. Same caps as `nv12_blit`, different bindings, so which one runs is
     /// decided per frame from the texture.
     nv12_planes_blit: OnceLock<BlitPipeline>,
-    packed_yuv16_blit: Option<PackedYuv16Blit>,
-    /// Colorimetry of both NV12 pipelines' shaders, so a mid-stream refinement
-    /// rebuilds them.
-    nv12_colorimetry: Colorimetry,
-    // `nv12_planes_blit` samples P010 textures instead of NV12 ones
-    planes_are_p010: bool,
+    packed_yuv16_blit: OnceLock<BlitPipeline>,
+    shaded: ShadedVideo,
+    tone_map_to_sdr: bool,
+    stream_peak_nits: Option<f32>,
     /// Format of whatever the blits render into, needed to rebuild a pipeline.
     target_format: wgpu::TextureFormat,
     dither_step: f32,
@@ -868,11 +900,15 @@ pub struct VideoRenderer {
     image_upload: Option<UploadedImage>,
 }
 
-#[derive(Debug)]
-struct PackedYuv16Blit {
-    format: RawVideoFormat,
+/// What the blit shaders have compiled in, so a mid-stream refinement rebuilds
+/// them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ShadedVideo {
     colorimetry: Colorimetry,
-    pipeline: BlitPipeline,
+    // `nv12_planes_blit` samples P010 textures instead of NV12 ones
+    planes_are_p010: bool,
+    presented: RawVideoFormat,
+    tone_mapped: Option<HdrSource>,
 }
 
 #[derive(Debug)]
@@ -965,9 +1001,15 @@ impl VideoRenderer {
             rgba_blit: OnceLock::new(),
             nv12_blit: OnceLock::new(),
             nv12_planes_blit: OnceLock::new(),
-            packed_yuv16_blit: None,
-            nv12_colorimetry: Colorimetry::UNKNOWN,
-            planes_are_p010: false,
+            packed_yuv16_blit: OnceLock::new(),
+            shaded: ShadedVideo {
+                colorimetry: Colorimetry::UNKNOWN,
+                planes_are_p010: false,
+                presented: RawVideoFormat::Nv12,
+                tone_mapped: None,
+            },
+            tone_map_to_sdr: false,
+            stream_peak_nits: None,
             target_format,
             dither_step,
             ctx,
@@ -986,79 +1028,80 @@ impl VideoRenderer {
         self.target_format
     }
 
-    /// Drop both NV12 blits for a new colorimetry or plane depth. The weights are compiled
-    /// into the shader, so a mid-stream refinement means new pipelines.
-    fn set_nv12_colorimetry(&mut self, colorimetry: Colorimetry, negotiated: RawVideoFormat) {
-        let planes_are_p010 = negotiated == RawVideoFormat::P010;
-        if (colorimetry, planes_are_p010) == (self.nv12_colorimetry, self.planes_are_p010) {
+    // HDR surfaces take PQ and HLG values unchanged, so this is off for them
+    pub fn set_tone_map_to_sdr(&mut self, tone_map_to_sdr: bool) {
+        self.tone_map_to_sdr = tone_map_to_sdr;
+        self.set_shaded(self.shaded);
+    }
+
+    // the peak PQ video is graded to, `None` when the stream does not carry it
+    pub fn set_stream_peak_nits(&mut self, stream_peak_nits: Option<f32>) {
+        self.stream_peak_nits = stream_peak_nits;
+        self.set_shaded(self.shaded);
+    }
+
+    /// Drop the blits whose compiled-in values change, so each is rebuilt for
+    /// the next frame it draws.
+    fn set_shaded(&mut self, video: ShadedVideo) {
+        let shaded = ShadedVideo {
+            tone_mapped: self
+                .tone_map_to_sdr
+                .then(|| HdrSource::of(video.colorimetry, self.stream_peak_nits))
+                .flatten(),
+            ..video
+        };
+        if shaded == self.shaded {
             return;
+        }
+        if shaded.tone_mapped != self.shaded.tone_mapped {
+            self.rgba_blit = OnceLock::new();
         }
         self.nv12_blit = OnceLock::new();
         self.nv12_planes_blit = OnceLock::new();
-        self.nv12_colorimetry = colorimetry;
-        self.planes_are_p010 = planes_are_p010;
+        self.packed_yuv16_blit = OnceLock::new();
+        self.shaded = shaded;
     }
 
-    fn build_blit(&self, layout: WgpuTextureLayout) -> BlitPipeline {
-        let nv12 =
-            |plane_fetch| fragment_nv12(self.nv12_colorimetry, plane_fetch, self.dither_step);
+    fn build_blit(&self, layout: BlitLayout) -> BlitPipeline {
+        let ShadedVideo {
+            colorimetry,
+            planes_are_p010,
+            presented,
+            tone_mapped,
+        } = self.shaded;
+        let yuv =
+            |plane_fetch| fragment_nv12(colorimetry, plane_fetch, self.dither_step, tone_mapped);
         let fragment_stage = match layout {
-            WgpuTextureLayout::Rgba => FRAGMENT_RGBA.into(),
-            WgpuTextureLayout::PackedNv12 => nv12(FRAGMENT_PACKED_NV12),
-            WgpuTextureLayout::MultiplanarNv12 if self.planes_are_p010 => {
-                nv12(FRAGMENT_MULTIPLANAR_P010)
+            BlitLayout::Gpu(WgpuTextureLayout::Rgba) => {
+                fragment_rgba(tone_mapped, self.dither_step)
             }
-            WgpuTextureLayout::MultiplanarNv12 => nv12(FRAGMENT_MULTIPLANAR_NV12),
+            BlitLayout::Gpu(WgpuTextureLayout::PackedNv12) => yuv(FRAGMENT_PACKED_NV12),
+            BlitLayout::Gpu(WgpuTextureLayout::MultiplanarNv12) if planes_are_p010 => {
+                yuv(FRAGMENT_MULTIPLANAR_P010)
+            }
+            BlitLayout::Gpu(WgpuTextureLayout::MultiplanarNv12) => yuv(FRAGMENT_MULTIPLANAR_NV12),
+            BlitLayout::PackedYuv16 if presented == RawVideoFormat::P010 => {
+                yuv(FRAGMENT_PACKED_P010)
+            }
+            BlitLayout::PackedYuv16 => yuv(&fragment_stacked_planar(presented)),
         };
         BlitPipeline::build(
             &self.ctx.device,
             self.target_format,
-            layout.into(),
+            layout,
             &fragment_stage,
             BlitCompositing::ReplaceTarget,
         )
     }
 
-    fn blit(&self, layout: BlitLayout) -> Result<&BlitPipeline, G2gError> {
-        let BlitLayout::Gpu(layout) = layout else {
-            let packed = self.packed_yuv16_blit.as_ref();
-            return Ok(&packed.ok_or(G2gError::NotConfigured)?.pipeline);
-        };
+    fn blit(&self, layout: BlitLayout) -> &BlitPipeline {
         let built = match layout {
-            WgpuTextureLayout::Rgba => &self.rgba_blit,
-            WgpuTextureLayout::PackedNv12 => &self.nv12_blit,
-            WgpuTextureLayout::MultiplanarNv12 => &self.nv12_planes_blit,
+            BlitLayout::Gpu(WgpuTextureLayout::Rgba) => &self.rgba_blit,
+            BlitLayout::Gpu(WgpuTextureLayout::PackedNv12) => &self.nv12_blit,
+            BlitLayout::Gpu(WgpuTextureLayout::MultiplanarNv12) => &self.nv12_planes_blit,
+            BlitLayout::PackedYuv16 => &self.packed_yuv16_blit,
         };
-        Ok(built.get_or_init(|| self.build_blit(layout)))
-    }
-
-    fn build_packed_yuv16_blit(&mut self, format: RawVideoFormat, colorimetry: Colorimetry) {
-        let built = self
-            .packed_yuv16_blit
-            .as_ref()
-            .is_some_and(|blit| (blit.format, blit.colorimetry) == (format, colorimetry));
-        if built {
-            return;
-        }
-        let planar;
-        let plane_fetch = if format == RawVideoFormat::P010 {
-            FRAGMENT_PACKED_P010
-        } else {
-            planar = fragment_stacked_planar(format);
-            &planar
-        };
-        let pipeline = BlitPipeline::build(
-            &self.ctx.device,
-            self.target_format,
-            BlitLayout::PackedYuv16,
-            &fragment_nv12(colorimetry, plane_fetch, self.dither_step),
-            BlitCompositing::ReplaceTarget,
-        );
-        self.packed_yuv16_blit = Some(PackedYuv16Blit {
-            format,
-            colorimetry,
-            pipeline,
-        });
+        built.get_or_init(|| self.build_blit(layout))
     }
 
     /// Stretch the picture to fill the target (`false`) instead of letterboxing
@@ -1093,10 +1136,12 @@ impl VideoRenderer {
             ..
         } = absolute_caps
         {
-            self.set_nv12_colorimetry(*colorimetry, source.input.negotiated);
-            if source.layout == BlitLayout::PackedYuv16 {
-                self.build_packed_yuv16_blit(source.input.presented, *colorimetry);
-            }
+            self.set_shaded(ShadedVideo {
+                colorimetry: *colorimetry,
+                planes_are_p010: source.input.negotiated == RawVideoFormat::P010,
+                presented: source.input.presented,
+                ..self.shaded
+            });
             self.pixel_aspect = *pixel_aspect;
         }
         self.resources
@@ -1115,8 +1160,8 @@ impl VideoRenderer {
         texture: Option<WgpuTextureLayout>,
     ) -> Result<(), G2gError> {
         let source = self.source.ok_or(G2gError::NotConfigured)?;
-        self.blit(texture.map_or(source.layout, BlitLayout::Gpu))
-            .map(drop)
+        self.blit(texture.map_or(source.layout, BlitLayout::Gpu));
+        Ok(())
     }
 
     #[cfg(all(
@@ -1179,7 +1224,7 @@ impl VideoRenderer {
                 self.upload_system(slice)?
             }
         };
-        let blit = self.blit(layout)?;
+        let blit = self.blit(layout);
         let mut encoder = self
             .ctx
             .device
@@ -2692,6 +2737,136 @@ mod tests {
             (mean - exact).abs() < DITHERED_MEAN_TOLERANCE,
             "mean red {mean:.3}, exact {exact:.3}"
         );
+    }
+
+    struct HdrDrawing {
+        format: RawVideoFormat,
+        colorimetry: Colorimetry,
+        stream_peak_nits: Option<f32>,
+        tone_map_to_sdr: bool,
+    }
+
+    fn draw_patches(ctx: &GpuContext, frame: &MemoryDomain, drawing: HdrDrawing) -> Vec<u8> {
+        use crate::hdr_patches::{patches_caps, PATCHES_HEIGHT, PATCHES_WIDTH};
+        let size = (PATCHES_WIDTH, PATCHES_HEIGHT);
+        let mut renderer = VideoRenderer::new(ctx.clone(), WgpuSink::OFFSCREEN_FORMAT, None);
+        renderer.set_tone_map_to_sdr(drawing.tone_map_to_sdr);
+        renderer
+            .configure(&patches_caps(drawing.format, drawing.colorimetry))
+            .unwrap();
+        let texture = offscreen_texture(ctx, size.0, size.1);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        // drawn once without the peak first, so the peak arrives mid-stream
+        renderer.draw(frame, &view, size).unwrap();
+        renderer.set_stream_peak_nits(drawing.stream_peak_nits);
+        renderer.draw(frame, &view, size).unwrap();
+        read_texture_plane(
+            &ctx.device,
+            &ctx.queue,
+            &texture,
+            wgpu::TextureAspect::All,
+            crate::gpu::whole_texture(size.0, size.1),
+            RGBA_BYTES_PER_PIXEL,
+        )
+        .unwrap()
+    }
+
+    // the patches as Vulkan Video hands them over, the matrix applied and the light still PQ or HLG
+    fn rgba_patches_texture(ctx: &GpuContext) -> MemoryDomain {
+        use crate::hdr_patches::{patches_bytes, PATCHES_HEIGHT, PATCHES_WIDTH};
+        let (w, h) = (PATCHES_WIDTH, PATCHES_HEIGHT);
+        let texture = source_texture(ctx, w, h, &patches_bytes(RawVideoFormat::Rgba8));
+        wgpu_frame(ctx, w, h, texture, 0).domain
+    }
+
+    // rounding alone, plus the four digits BT.2407 prints of its matrix
+    const HDR_STANDARD_TOLERANCE: i32 = 1;
+    // colorspace rounds R'G'B' to 8 bits ahead of the light transform, and the shader does not
+    const HDR_COLORSPACE_TOLERANCE: i32 = 2;
+
+    #[tokio::test]
+    async fn hdr_patches_are_tone_mapped_to_sdr() {
+        use crate::hdr_patches::{
+            assert_patches, colorspace_codes, patches_frame, standard_codes, HDR_CASES,
+        };
+        let _gpu = crate::GPU_TEST_LOCK.lock().await;
+        let Some(ctx) = shared_ctx().await else {
+            std::eprintln!("no wgpu adapter; skipping the HDR tone map test");
+            return;
+        };
+        for (colorimetry, stream_peak_nits) in HDR_CASES {
+            for (format, frame) in [
+                (RawVideoFormat::P010, patches_frame(RawVideoFormat::P010)),
+                (RawVideoFormat::Nv12, patches_frame(RawVideoFormat::Nv12)),
+                (RawVideoFormat::Rgba8, patches_frame(RawVideoFormat::Rgba8)),
+                (RawVideoFormat::Rgba8, rgba_patches_texture(&ctx)),
+            ] {
+                let pixels = draw_patches(
+                    &ctx,
+                    &frame,
+                    HdrDrawing {
+                        format,
+                        colorimetry,
+                        stream_peak_nits,
+                        tone_map_to_sdr: true,
+                    },
+                );
+                let memory = frame.kind();
+                assert_patches(
+                    &pixels,
+                    &standard_codes(format, colorimetry, stream_peak_nits),
+                    HDR_STANDARD_TOLERANCE,
+                    format_args!("wgpu {format:?} {memory:?} {stream_peak_nits:?} standards"),
+                );
+                if format != RawVideoFormat::P010 {
+                    assert_patches(
+                        &pixels,
+                        &colorspace_codes(colorimetry, stream_peak_nits),
+                        HDR_COLORSPACE_TOLERANCE,
+                        format_args!("wgpu {format:?} {memory:?} {stream_peak_nits:?} colorspace"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sdr_video_and_an_hdr_target_get_no_tone_map() {
+        use crate::hdr_patches::{patches_bytes, patches_frame};
+        let _gpu = crate::GPU_TEST_LOCK.lock().await;
+        let Some(ctx) = shared_ctx().await else {
+            std::eprintln!("no wgpu adapter; skipping the untouched light test");
+            return;
+        };
+        let drawn = |format, colorimetry, tone_map_to_sdr| {
+            draw_patches(
+                &ctx,
+                &patches_frame(format),
+                HdrDrawing {
+                    format,
+                    colorimetry,
+                    stream_peak_nits: None,
+                    tone_map_to_sdr,
+                },
+            )
+        };
+        // the same matrix and range, so only the transfer tells HDR from SDR
+        for format in [RawVideoFormat::P010, RawVideoFormat::Nv12] {
+            let sdr = drawn(format, Colorimetry::BT2020, false);
+            assert_eq!(drawn(format, Colorimetry::BT2020, true), sdr);
+            assert_eq!(drawn(format, Colorimetry::BT2100_PQ, false), sdr);
+            assert_eq!(drawn(format, Colorimetry::BT2100_HLG, false), sdr);
+            assert_ne!(drawn(format, Colorimetry::BT2100_PQ, true), sdr);
+        }
+        let rgba = patches_bytes(RawVideoFormat::Rgba8);
+        for (colorimetry, tone_map_to_sdr) in
+            [(Colorimetry::BT2020, true), (Colorimetry::BT2100_PQ, false)]
+        {
+            assert_eq!(
+                drawn(RawVideoFormat::Rgba8, colorimetry, tone_map_to_sdr),
+                rgba
+            );
+        }
     }
 
     /// The zero-copy input the CUDA / GPU-decode bridges emit: an R8Uint packed

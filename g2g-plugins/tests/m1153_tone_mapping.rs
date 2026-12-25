@@ -6,14 +6,22 @@
 //! tone mapping an HDR source down to the 203 cd/m2 reference white that the
 //! SDR curves put at code 255.
 //!
-//! The oracle is a straight f64 implementation of the same chain, written out
-//! below: PQ EOTF, the BT.2390 EETF, the BT.709 OETF. The element folds each
+//! The oracle is a straight f64 implementation of the same chain, in
+//! `common/hdr_curves.rs`: PQ EOTF, the BT.2390 EETF, the BT.709 OETF. The element folds each
 //! curve into a 256-entry table and searches it to encode, so the two agree
 //! only if the tables and the per-pixel steps are right.
 
 #[path = "common/collect_sink.rs"]
 mod collect_sink;
 use collect_sink::CollectSink;
+
+#[path = "common/hdr_curves.rs"]
+mod hdr_curves;
+use hdr_curves::{
+    bt709_code, hlg_to_scene, nits_to_pq, pq_to_nits, tone_map, BT709_ALPHA, BT709_EXPONENT,
+    BT709_LINEAR_BREAK, BT709_SLOPE, CODE_MAX, HLG_DISPLAY_PEAK_NITS, HLG_SYSTEM_GAMMA,
+    REFERENCE_WHITE_NITS,
+};
 
 use g2g_core::{
     AsyncElement, Caps, Colorimetry, Dim, Frame, FrameTiming, PipelinePacket, PropValue, Rate,
@@ -26,10 +34,7 @@ const HEIGHT: usize = 4;
 const PIXELS: usize = WIDTH * HEIGHT;
 const BYTES_PER_PIXEL: usize = 4;
 const OPAQUE: u8 = 255;
-const CODE_MAX: i32 = 255;
 
-/// Reference white (ITU-R BT.2408), the light both sides call 1.0.
-const REFERENCE_WHITE_NITS: f64 = 203.0;
 /// A specular level above reference white, to exercise the roll-off.
 const HIGHLIGHT_NITS: f64 = 600.0;
 /// BT.2408 puts HDR reference white at 75% of the HLG signal.
@@ -53,40 +58,6 @@ const HUE_RATIO_TOLERANCE: f64 = 0.05;
 /// reference white.
 const ROUND_TRIP_TOLERANCE: i32 = 3;
 
-// PQ (SMPTE ST 2084).
-const PQ_PEAK_NITS: f64 = 10_000.0;
-const PQ_M1: f64 = 2610.0 / 16384.0;
-const PQ_M2: f64 = 2523.0 / 4096.0 * 128.0;
-const PQ_C1: f64 = 3424.0 / 4096.0;
-const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
-const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
-
-// HLG (ARIB STD-B67 / BT.2100).
-const HLG_A: f64 = 0.178_832_77;
-const HLG_B: f64 = 0.284_668_92;
-const HLG_C: f64 = 0.559_910_73;
-const HLG_DISPLAY_PEAK_NITS: f64 = 1000.0;
-const HLG_SYSTEM_GAMMA: f64 = 1.2;
-
-// BT.709's OETF.
-const BT709_SLOPE: f64 = 4.5;
-const BT709_LINEAR_BREAK: f64 = 0.018;
-const BT709_ALPHA: f64 = 1.099;
-const BT709_EXPONENT: f64 = 0.45;
-
-/// PQ's EOTF: signal in 0..1 to cd/m2.
-fn pq_to_nits(signal: f64) -> f64 {
-    let encoded = signal.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
-    let numerator = (encoded - PQ_C1).max(0.0);
-    (numerator / (PQ_C2 - PQ_C3 * encoded)).powf(1.0 / PQ_M1) * PQ_PEAK_NITS
-}
-
-/// PQ's inverse EOTF: cd/m2 to signal in 0..1.
-fn nits_to_pq(nits: f64) -> f64 {
-    let light = (nits / PQ_PEAK_NITS).clamp(0.0, 1.0).powf(PQ_M1);
-    ((PQ_C1 + PQ_C2 * light) / (1.0 + PQ_C3 * light)).powf(PQ_M2)
-}
-
 /// The 8-bit PQ code that carries `nits`.
 fn pq_code(nits: f64) -> u8 {
     (nits_to_pq(nits) * f64::from(CODE_MAX)).round() as u8
@@ -96,31 +67,8 @@ fn pq_code(nits: f64) -> u8 {
 /// OOTF is defined against, for a grey (all three channels equal, so the scene
 /// luminance is the channel value).
 fn hlg_grey_to_nits(signal: f64) -> f64 {
-    let scene = match signal <= 0.5 {
-        true => signal * signal / 3.0,
-        false => (((signal - HLG_C) / HLG_A).exp() + HLG_B) / 12.0,
-    };
+    let scene = hlg_to_scene(signal);
     HLG_DISPLAY_PEAK_NITS * scene.powf(HLG_SYSTEM_GAMMA - 1.0) * scene
-}
-
-/// The BT.2390 EETF: cd/m2 in, reference-white-relative light out.
-fn tone_map(nits: f64, peak_nits: f64) -> f64 {
-    let peak_signal = nits_to_pq(peak_nits);
-    let maximum_luminance = nits_to_pq(REFERENCE_WHITE_NITS) / peak_signal;
-    let knee_start = 1.5 * maximum_luminance - 0.5;
-    if knee_start >= 1.0 {
-        return nits / REFERENCE_WHITE_NITS;
-    }
-    let signal = nits_to_pq(nits) / peak_signal;
-    if signal < knee_start {
-        return nits / REFERENCE_WHITE_NITS;
-    }
-    let t = ((signal - knee_start) / (1.0 - knee_start)).min(1.0);
-    let (square, cube) = (t * t, t * t * t);
-    let rolled = (2.0 * cube - 3.0 * square + 1.0) * knee_start
-        + (cube - 2.0 * square + t) * (1.0 - knee_start)
-        + (-2.0 * cube + 3.0 * square) * maximum_luminance;
-    pq_to_nits(rolled * peak_signal) / REFERENCE_WHITE_NITS
 }
 
 /// The light at which the EETF stops being the identity, in reference-white
@@ -132,16 +80,6 @@ fn knee_light(peak_nits: f64) -> f64 {
         true => f64::INFINITY,
         false => pq_to_nits(knee_start * peak_signal) / REFERENCE_WHITE_NITS,
     }
-}
-
-/// BT.709's OETF, to the 8-bit code the element writes.
-fn bt709_code(linear: f64) -> i32 {
-    let linear = linear.clamp(0.0, 1.0);
-    let signal = match linear <= BT709_LINEAR_BREAK {
-        true => BT709_SLOPE * linear,
-        false => BT709_ALPHA * linear.powf(BT709_EXPONENT) - (BT709_ALPHA - 1.0),
-    };
-    (signal * f64::from(CODE_MAX)).round() as i32
 }
 
 /// The light an 8-bit BT.709 code carries.
