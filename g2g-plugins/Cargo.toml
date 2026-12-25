@@ -10,6 +10,14 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 repository.workspace = true
+# crates.io refuses packages over 10 MiB. the examples include these two clips
+exclude = [
+    "/tests/*",
+    "!/tests/fixtures",
+    "/tests/fixtures/*",
+    "!/tests/fixtures/h264_640x480.h264",
+    "!/tests/fixtures/h265_640x480_pq.hevc",
+]
 
 [features]
 default = []
