@@ -80,17 +80,12 @@ pub(crate) fn fragment_shader_yuv(
     format: RawVideoFormat,
     tone_mapped: Option<HdrSource>,
 ) -> String {
-    let (precision, sample_scale) = match format {
-        // PQ codes span more light than mediump floats hold
-        RawVideoFormat::Nv12 if tone_mapped.is_some() => ("highp", 1.0f32),
-        RawVideoFormat::Nv12 => ("mediump", 1.0),
+    let sample_scale = match format {
+        RawVideoFormat::Nv12 => 1.0f32,
         // P010 keeps each 10-bit code in the top bits of a 16-bit word, so it samples as code * 64 / 65535, not the code / 255 the weights take
-        RawVideoFormat::P010 => ("highp", 65535.0 / 65280.0),
+        RawVideoFormat::P010 => 65535.0 / 65280.0,
         // planar 10 and 12 bit formats keep each code in the low bits of a 16-bit word
-        planar => (
-            "highp",
-            65535.0 / (255u32 << (planar.bit_depth() - 8)) as f32,
-        ),
+        planar => 65535.0 / (255u32 << (planar.bit_depth() - 8)) as f32,
     };
     let (samplers, chroma) = match format {
         RawVideoFormat::Nv12 | RawVideoFormat::P010 => {
@@ -104,9 +99,10 @@ pub(crate) fn fragment_shader_yuv(
     let w = YuvToRgbWeights::new(colorimetry);
     let ShaderColour { functions, rgb } =
         ShaderColour::new(tone_mapped, ShaderLanguage::Glsl, "vec3(r, g, b)");
+    // mediump floats have 16 bits on AMD, which puts a scaled picture more than one code off
     format!(
         "\
-precision {precision} float;
+precision highp float;
 varying vec2 v_uv;
 uniform sampler2D y_tex;
 {samplers}
