@@ -1210,6 +1210,12 @@ posted before it was switched off still arrive after. A probe in front of the me
 sets `audio-params` from the decoded caps: the rate, the channel count and the
 speaker layout, the conventional layout for the count when the stream names none.
 The video and audio probes are one `CapsProbe` element with a callback.
+A `scaletempo` and a `volume` named `playervolume` follow the meter. `set_volume`,
+a linear gain, and `set_mute` reach it through the `GraphMutator`. `set_speed`
+seeks to the current position with the speed as the segment rate, which
+`scaletempo` turns into sound at the same pitch and `playervideosink`'s pacer
+into earlier or later deadlines. Every later seek and load has the same rate.
+Media that cannot seek refuse a speed other than 1.
 `set_sound_output(SoundOutput::Discard)`, mpv's `ao=null`, ends the sound branch
 in `fakeaudiosink` instead of `autoaudiosink` from the next load on.
 `set_audio_callback` selects `playeraudiosink` for the next URI load. It holds

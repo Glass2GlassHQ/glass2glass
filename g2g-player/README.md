@@ -26,6 +26,12 @@ conversion chain. A launch line can pin its own format and rate.
 `AudioOutputEvent::Flush` tells the host to discard previously queued samples
 after seeking.
 
+## Speed and volume
+
+`set_speed(2.0)` plays twice as fast at the same pitch, by a seek to the current
+position, so the media has to be seekable. `set_volume` is a linear gain with 1.0
+as the unchanged sound. The speed, the volume and `set_mute` stay set across loads.
+
 ## GPU decode
 
 With the `vulkan-video` feature, `Player::with_gpu_decode()` opens a Vulkan

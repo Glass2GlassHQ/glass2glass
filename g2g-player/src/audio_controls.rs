@@ -9,11 +9,14 @@ use g2g_core::graph::{Graph, NodeId};
 use g2g_core::runtime::{GraphMutator, GraphNode, GraphNodeRef};
 use g2g_core::{AsyncElement, Caps, ChannelLayout, ElementMetadata, PropValue};
 use g2g_plugins::level::Level;
+use g2g_plugins::scaletempo::ScaleTempo;
+use g2g_plugins::volume::Volume;
 
 use crate::caps_probe::CapsProbe;
 use crate::{AudioParams, Shared};
 
 pub(crate) const LEVEL_METER: &str = "playerlevelmeter";
+const PLAYER_VOLUME: &str = "playervolume";
 const AUDIO_PARAMS_PROBE: &str = "playeraudioparams";
 const AUDIO_SINK_CLASSIFICATION: &str = "Sink/Audio";
 const AUDIO_CONVERTER_CLASSIFICATION: &str = "Filter/Converter/Audio";
@@ -22,6 +25,24 @@ const AUDIO_CONVERTER_CLASSIFICATION: &str = "Filter/Converter/Audio";
 pub struct AudioLevels {
     pub peak_db: Vec<f64>,
     pub rms_db: Vec<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct AudioControls {
+    pub(crate) level_window: Option<Duration>,
+    // linear gain, 1.0 leaves the samples unchanged
+    pub(crate) volume: f64,
+    pub(crate) mute: bool,
+}
+
+impl Default for AudioControls {
+    fn default() -> Self {
+        Self {
+            level_window: None,
+            volume: 1.0,
+            mute: false,
+        }
+    }
 }
 
 fn classification(graph: &Graph<GraphNode>, node: NodeId) -> Option<&'static str> {
@@ -76,9 +97,9 @@ fn audio_params_probe(shared: &Arc<Shared>) -> CapsProbe {
     )
 }
 
-pub(crate) fn insert_level_meter(
+pub(crate) fn insert_audio_controls(
     graph: &mut Graph<GraphNode>,
-    window: Option<Duration>,
+    controls: AudioControls,
     shared: &Arc<Shared>,
 ) -> bool {
     let Some(sink) = (0..graph.node_count() as u32)
@@ -99,6 +120,14 @@ pub(crate) fn insert_level_meter(
             None => break,
         }
     }
+    // insert_on_edge puts each new element in front of the one inserted before it
+    let volume = Volume::new()
+        .with_volume(controls.volume)
+        .with_mute(controls.mute);
+    let volume = graph.insert_on_edge(into, GraphNodeRef::element(volume));
+    graph.set_node_name(volume, PLAYER_VOLUME.to_string());
+    graph.insert_on_edge(into, GraphNodeRef::element(ScaleTempo::new()));
+    let window = controls.level_window;
     let mut level = Level::new();
     level
         .set_property("post-messages", PropValue::Bool(window.is_some()))
@@ -119,21 +148,38 @@ pub(crate) fn insert_level_meter(
     true
 }
 
-pub(crate) async fn apply_level_meter(mutator: &GraphMutator<'_>, window: Option<Duration>) {
+pub(crate) async fn apply_audio_controls(
+    mutator: &GraphMutator<'_>,
+    applied: AudioControls,
+    wanted: AudioControls,
+) -> AudioControls {
     let target = g2g_core::log::Target::category("g2g-player");
-    let settings = [
-        ("post-messages", Some(PropValue::Bool(window.is_some()))),
-        (
-            "interval",
-            window.map(|window| PropValue::Uint(interval_ns(window))),
-        ),
-    ];
-    for (name, value) in settings {
-        let Some(value) = value else {
-            continue;
-        };
-        if let Err(error) = mutator.set_property(LEVEL_METER, name, value).await {
-            g2g_core::g2g_error!(target, "cannot set the level meter's {name}: {error:?}");
+    let mut settings = Vec::new();
+    if wanted.level_window != applied.level_window {
+        let window = wanted.level_window;
+        settings.push((
+            LEVEL_METER,
+            "post-messages",
+            PropValue::Bool(window.is_some()),
+        ));
+        settings.extend(window.map(|window| {
+            (
+                LEVEL_METER,
+                "interval",
+                PropValue::Uint(interval_ns(window)),
+            )
+        }));
+    }
+    if wanted.volume != applied.volume {
+        settings.push((PLAYER_VOLUME, "volume", PropValue::Double(wanted.volume)));
+    }
+    if wanted.mute != applied.mute {
+        settings.push((PLAYER_VOLUME, "mute", PropValue::Bool(wanted.mute)));
+    }
+    for (element, name, value) in settings {
+        if let Err(error) = mutator.set_property(element, name, value).await {
+            g2g_core::g2g_error!(target, "cannot set {element}'s {name}: {error:?}");
         }
     }
+    wanted
 }

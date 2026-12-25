@@ -18,7 +18,7 @@ use g2g_core::{
     Pace, PadTemplate, PadTemplates, PipelinePacket, PresentationPacer,
 };
 
-use crate::level_meter::audio_params_of;
+use crate::audio_controls::audio_params_of;
 use crate::{AudioParams, PROPERTY_POLL_INTERVAL};
 
 pub(crate) const PLAYER_AUDIO_SINK: &str = "playeraudiosink";

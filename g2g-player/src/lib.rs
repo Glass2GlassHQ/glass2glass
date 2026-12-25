@@ -36,16 +36,17 @@ use g2g_plugins::uridecodebin::{
     file_track_playbin, FileTrackPlaybin, PlaybinTrackSelection, PLAYBIN_MAX_DEPTH,
 };
 
+mod audio_controls;
 mod audiosink;
 pub mod capi;
 mod caps_probe;
 mod demux_probe;
-mod level_meter;
 mod picture_filters;
 mod render;
 mod subtitles;
 mod videosink;
 
+pub use audio_controls::AudioLevels;
 pub use audiosink::{AudioOutputEvent, PcmBuffer};
 pub use g2g_core::{AudioFormat, ChannelLayout, ChannelPosition, FrameTiming, StreamType};
 #[cfg(feature = "ffmpeg")]
@@ -53,7 +54,6 @@ pub use g2g_plugins::ffmpegdec::Lowres;
 pub use g2g_plugins::glnv12::GlTarget;
 pub use g2g_plugins::software_render::SoftwareTarget;
 pub use g2g_plugins::uridecodebin::{PlaybinTrack as Track, PlaybinTrackChoice as TrackChoice};
-pub use level_meter::AudioLevels;
 pub use picture_filters::VideoFilterError;
 #[cfg(feature = "wgpu")]
 pub use render::WgpuRenderContext;
@@ -62,6 +62,7 @@ pub use subtitles::SubtitleSlot;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+use audio_controls::{apply_audio_controls, insert_audio_controls, AudioControls, LEVEL_METER};
 use audiosink::{AudioCallback, PlayerAudioSink, PLAYER_AUDIO_SINK, PLAYER_AUDIO_SINK_METADATA};
 use caps_probe::CapsProbe;
 use demux_probe::DemuxProbe;
@@ -71,7 +72,6 @@ use g2g_plugins::gpu::GpuContext;
 use g2g_plugins::vulkanvideo::{
     MultiCodecDecodeDevice, VulkanVideoDec, VulkanVideoError, VULKANVIDEODEC_METADATA,
 };
-use level_meter::{apply_level_meter, insert_level_meter, LEVEL_METER};
 use picture_filters::{
     launch_chain, parse_filters, video_size_of, PictureFilter, VIDEO_PARAMS_PROBE,
 };
@@ -209,6 +209,9 @@ pub enum Property {
     // how far the demuxer has read past time-pos
     DemuxerCacheDuration,
     TrackList,
+    Speed,
+    Volume,
+    Mute,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,6 +231,9 @@ pub enum PropertyChange {
     EstimatedVfFps(Option<f64>),
     DemuxerCacheDuration(Option<Duration>),
     TrackList(Arc<[Track]>),
+    Speed(f64),
+    Volume(f64),
+    Mute(bool),
 }
 
 impl PropertyChange {
@@ -248,6 +254,9 @@ impl PropertyChange {
             PropertyChange::AudioParams(_) => Property::AudioParams,
             PropertyChange::ContainerFps(_) => Property::ContainerFps,
             PropertyChange::TrackList(_) => Property::TrackList,
+            PropertyChange::Speed(_) => Property::Speed,
+            PropertyChange::Volume(_) => Property::Volume,
+            PropertyChange::Mute(_) => Property::Mute,
         }
     }
 }
@@ -277,6 +286,7 @@ pub enum LoadError {
     NoVideoSink,
     NoAudioCallback,
     StartNotSeekable,
+    SpeedNotSeekable,
     Spawn(std::io::Error),
     #[cfg(feature = "vulkan-video")]
     DecoderProperty {
@@ -302,6 +312,9 @@ impl fmt::Display for LoadError {
             }
             LoadError::StartNotSeekable => {
                 f.write_str("a start position was given, but the media cannot seek")
+            }
+            LoadError::SpeedNotSeekable => {
+                f.write_str("the speed is not 1, but the media cannot seek")
             }
             LoadError::Spawn(error) => write!(f, "failed to spawn the playback thread: {error}"),
             #[cfg(feature = "vulkan-video")]
@@ -335,6 +348,34 @@ impl fmt::Display for SeekError {
 }
 
 impl std::error::Error for SeekError {}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpeedError {
+    NotPositive(f64),
+    Seek(SeekError),
+}
+
+impl fmt::Display for SpeedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotPositive(speed) => write!(f, "a speed is a number above 0, not {speed}"),
+            Self::Seek(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for SpeedError {}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InvalidVolume(pub f64);
+
+impl fmt::Display for InvalidVolume {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a volume is a number of at least 0, not {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidVolume {}
 
 #[derive(Debug)]
 pub enum SelectTrackError {
@@ -406,11 +447,24 @@ struct TrackCatalog {
     from_container: bool,
 }
 
+// mpv keeps its speed across loads
+#[derive(Debug)]
+struct Speed(Mutex<f64>);
+
+const NORMAL_SPEED: f64 = 1.0;
+
+impl Default for Speed {
+    fn default() -> Self {
+        Self(Mutex::new(NORMAL_SPEED))
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     events: EventQueue,
     frames: FrameSlot,
     paused: AtomicBool,
+    speed: Speed,
     eof_reached: AtomicBool,
     framerate_q16: Mutex<Option<u32>>,
     demux_size: tokio::sync::watch::Sender<Option<VideoSize>>,
@@ -501,6 +555,22 @@ impl Shared {
             }
         }
         self.report(PropertyChange::Pause(paused));
+    }
+
+    fn speed(&self) -> f64 {
+        *self.speed.0.lock().expect("speed lock")
+    }
+
+    fn set_speed(&self, speed: f64) {
+        *self.speed.0.lock().expect("speed lock") = speed;
+        self.report(PropertyChange::Speed(speed));
+    }
+
+    fn seek_at_speed(&self, position: Duration) -> Seek {
+        Seek {
+            rate: self.speed(),
+            ..Seek::flush_to(nanoseconds(position))
+        }
     }
 
     fn set_eof_reached(&self, reached: bool) {
@@ -652,6 +722,8 @@ struct Playback {
     seeks: tokio::sync::mpsc::UnboundedSender<Duration>,
     stopping: Arc<Mutex<PlaybackStop>>,
     selected_file: Option<SelectedFile>,
+    // where the run opened, its position until the first frame
+    start: Duration,
     thread: JoinHandle<()>,
 }
 
@@ -668,7 +740,7 @@ pub struct Player {
     playback: Mutex<Option<Playback>>,
     // mpv keeps its vf chain across loads
     picture_filters: tokio::sync::watch::Sender<Vec<PictureFilter>>,
-    level_meter_window: tokio::sync::watch::Sender<Option<Duration>>,
+    audio_controls: tokio::sync::watch::Sender<AudioControls>,
     sound_output: Mutex<AudioRoute>,
     #[cfg(feature = "ffmpeg")]
     lowres: Mutex<Lowres>,
@@ -788,7 +860,7 @@ impl Player {
             shared: Arc::default(),
             playback: Mutex::new(None),
             picture_filters: tokio::sync::watch::Sender::new(Vec::new()),
-            level_meter_window: tokio::sync::watch::Sender::new(None),
+            audio_controls: tokio::sync::watch::Sender::new(AudioControls::default()),
             sound_output: Mutex::new(AudioRoute::BuiltIn(SoundOutput::default())),
             #[cfg(feature = "ffmpeg")]
             lowres: Mutex::new(Lowres::default()),
@@ -889,12 +961,9 @@ impl Player {
             insert_video_params_probe(&mut graph, first_sink, &self.shared, decoded_video);
             insert_demux_probe(&mut graph, first_sink, &self.shared);
         }
-        let mut level_meter_window = self.level_meter_window.subscribe();
-        let has_level_meter = insert_level_meter(
-            &mut graph,
-            *level_meter_window.borrow_and_update(),
-            &self.shared,
-        );
+        let mut audio_controls = self.audio_controls.subscribe();
+        let installed_controls = *audio_controls.borrow_and_update();
+        let has_sound = insert_audio_controls(&mut graph, installed_controls, &self.shared);
         let (seek, initial_seek, previous) = if let Some(replacement) = replacement {
             (
                 Some(replacement.seek),
@@ -902,15 +971,18 @@ impl Player {
                 Some(replacement.previous),
             )
         } else {
-            let seek = match options.start {
+            let has_normal_speed = self.shared.speed() == NORMAL_SPEED;
+            let seek = if options.start.is_none() && has_normal_speed {
                 // a source that cannot seek still plays, seek() refuses it
-                None => attach_seek_controller(&mut graph).ok(),
-                Some(start) => {
-                    let (seek, _ticket) =
-                        attach_seek(&mut graph, Seek::flush_to(nanoseconds(start)))
-                            .map_err(|_| LoadError::StartNotSeekable)?;
-                    Some(seek)
-                }
+                attach_seek_controller(&mut graph).ok()
+            } else {
+                let first_seek = self.shared.seek_at_speed(options.start.unwrap_or_default());
+                let (seek, _ticket) =
+                    attach_seek(&mut graph, first_seek).map_err(|_| match options.start {
+                        Some(_) => LoadError::StartNotSeekable,
+                        None => LoadError::SpeedNotSeekable,
+                    })?;
+                Some(seek)
             };
             (seek, None, None)
         };
@@ -933,7 +1005,8 @@ impl Player {
             picture_filters: self.picture_filters.subscribe(),
             decoded,
             source_size: lowres.then(|| self.shared.demux_size.subscribe()),
-            level_meter_window: has_level_meter.then_some(level_meter_window),
+            audio_controls: has_sound.then_some(audio_controls),
+            installed_controls,
             has_video_sink: !video_sinks.is_empty(),
         };
         // A replacement holds its predecessor until its worker exists. The
@@ -980,6 +1053,7 @@ impl Player {
             seeks,
             stopping,
             selected_file: opened.selected_file,
+            start: options.start.unwrap_or_default(),
             thread,
         });
         start.send(()).expect("new playback worker waits for start");
@@ -1034,7 +1108,7 @@ impl Player {
                 .shared
                 .time_pos(Some(&old.progress))
                 .unwrap_or_default();
-            let (seek, ticket) = attach_seek(&mut graph, Seek::flush_to(nanoseconds(position)))
+            let (seek, ticket) = attach_seek(&mut graph, self.shared.seek_at_speed(position))
                 .map_err(|_| SelectTrackError::Unsupported)?;
             (
                 position,
@@ -1135,6 +1209,54 @@ impl Player {
             self.shared.seek_landed();
             SeekError::NoMedia
         })
+    }
+
+    /// Play faster or slower at the same pitch, 1.0 being normal. The change is a
+    /// seek to the current position, and it stays set for later loads.
+    pub fn set_speed(&self, speed: f64) -> Result<(), SpeedError> {
+        if !(speed.is_finite() && speed > 0.0) {
+            return Err(SpeedError::NotPositive(speed));
+        }
+        if speed == self.shared.speed() {
+            return Ok(());
+        }
+        let position = {
+            let playback = self.playback.lock().expect("playback lock");
+            match playback.as_ref() {
+                None => None,
+                Some(playback) if playback.seek.is_none() => {
+                    return Err(SpeedError::Seek(SeekError::NotSeekable));
+                }
+                Some(playback) => Some(
+                    self.shared
+                        .time_pos(Some(&playback.progress))
+                        .unwrap_or(playback.start),
+                ),
+            }
+        };
+        self.shared.set_speed(speed);
+        match position {
+            Some(position) => self.seek(position).map_err(SpeedError::Seek),
+            None => Ok(()),
+        }
+    }
+
+    /// Set the linear gain of the sound, 1.0 leaving it unchanged. It stays set
+    /// for later loads, as the mute does.
+    pub fn set_volume(&self, volume: f64) -> Result<(), InvalidVolume> {
+        if !(volume.is_finite() && volume >= 0.0) {
+            return Err(InvalidVolume(volume));
+        }
+        self.audio_controls
+            .send_modify(|controls| controls.volume = volume);
+        self.shared.report(PropertyChange::Volume(volume));
+        Ok(())
+    }
+
+    pub fn set_mute(&self, mute: bool) {
+        self.audio_controls
+            .send_modify(|controls| controls.mute = mute);
+        self.shared.report(PropertyChange::Mute(mute));
     }
 
     fn seek_from_position(
@@ -1260,6 +1382,9 @@ impl Player {
                     .map(fps_of),
             ),
             Property::TrackList => PropertyChange::TrackList(self.track_list()),
+            Property::Speed => PropertyChange::Speed(self.shared.speed()),
+            Property::Volume => PropertyChange::Volume(self.audio_controls.borrow().volume),
+            Property::Mute => PropertyChange::Mute(self.audio_controls.borrow().mute),
         }
     }
 
@@ -1358,7 +1483,8 @@ impl Player {
 
     pub fn set_level_meter(&self, window: Option<Duration>) {
         let mut levels = self.shared.audio_levels.lock().expect("audio levels lock");
-        self.level_meter_window.send_replace(window);
+        self.audio_controls
+            .send_modify(|controls| controls.level_window = window);
         if window.is_none() {
             *levels = None;
         }
@@ -1546,8 +1672,9 @@ struct PlaybackRun {
     picture_filters: tokio::sync::watch::Receiver<Vec<PictureFilter>>,
     decoded: tokio::sync::watch::Receiver<Option<DecodedVideo>>,
     source_size: Option<tokio::sync::watch::Receiver<Option<VideoSize>>>,
-    // None when the graph has no audio sink to meter
-    level_meter_window: Option<tokio::sync::watch::Receiver<Option<Duration>>>,
+    // None when the graph has no audio sink
+    audio_controls: Option<tokio::sync::watch::Receiver<AudioControls>>,
+    installed_controls: AudioControls,
     has_video_sink: bool,
 }
 
@@ -1603,12 +1730,12 @@ async fn install_picture_filters(
 fn seek_while_paused(
     state: &StateController,
     controller: &SeekController,
-    position: Duration,
+    seek: Seek,
 ) -> SeekTicket {
     // A flushing seek lets every sink accept a fresh frame while paused.
     state.set_state(PipelineState::Paused);
     state.request_repreroll();
-    controller.seek(Seek::flush_to(nanoseconds(position)))
+    controller.seek(seek)
 }
 
 impl PlaybackRun {
@@ -1625,7 +1752,8 @@ impl PlaybackRun {
             mut picture_filters,
             mut decoded,
             mut source_size,
-            mut level_meter_window,
+            mut audio_controls,
+            mut installed_controls,
             has_video_sink,
         } = self;
         let registry = default_registry();
@@ -1654,16 +1782,16 @@ impl PlaybackRun {
             picture_filters.mark_changed();
             let mut filters_changed = false;
             let mut paused_filter_position = None;
-            let mut pending_level_meter: Option<Pin<Box<dyn Future<Output = ()> + '_>>> = None;
-            let mut level_meter_changed = false;
+            let mut pending_controls: Option<Pin<Box<dyn Future<Output = AudioControls> + '_>>> = None;
+            let mut controls_changed = false;
             loop {
-                if level_meter_changed && pending_level_meter.is_none() {
-                    level_meter_changed = false;
-                    let window = *level_meter_window
+                if controls_changed && pending_controls.is_none() {
+                    controls_changed = false;
+                    let wanted = *audio_controls
                         .as_mut()
-                        .expect("set only with a meter")
+                        .expect("set only with an audio sink")
                         .borrow_and_update();
-                    pending_level_meter = Some(Box::pin(apply_level_meter(&mutator, window)));
+                    pending_controls = Some(Box::pin(apply_audio_controls(&mutator, installed_controls, wanted)));
                 }
                 let paused = shared.paused.load(Ordering::SeqCst);
                 if filters_changed
@@ -1704,25 +1832,26 @@ impl PlaybackRun {
                         let user_seek = shared.seek_target.lock().expect("seek target lock");
                         if user_seek.is_none() {
                             paused_filter_position = None;
-                            pending_seek = Some(seek_while_paused(&state, controller, position));
+                            pending_seek = Some(seek_while_paused(&state, controller, shared.seek_at_speed(position)));
                         }
                     }
                 }
                 tokio::select! {
                     outcome = &mut run => break outcome,
-                    Ok(()) = async { level_meter_window.as_mut().expect("guarded by is_some").changed().await }, if level_meter_window.is_some() => {
-                        level_meter_changed = true;
+                    Ok(()) = async { audio_controls.as_mut().expect("guarded by is_some").changed().await }, if audio_controls.is_some() => {
+                        controls_changed = true;
                     }
-                    () = async { pending_level_meter.as_mut().expect("guarded by is_some").await }, if pending_level_meter.is_some() => {
-                        pending_level_meter = None;
+                    applied = async { pending_controls.as_mut().expect("guarded by is_some").await }, if pending_controls.is_some() => {
+                        installed_controls = applied;
+                        pending_controls = None;
                     }
                     Some(message) = bus.recv() => {
                         if let BusMessage::Level { element, peak_db, rms_db, .. } = message {
                             let mut levels = shared.audio_levels.lock().expect("audio levels lock");
                             // readings posted before the meter was switched off still arrive after it
-                            let metering = level_meter_window
+                            let metering = audio_controls
                                 .as_ref()
-                                .is_some_and(|window| window.borrow().is_some());
+                                .is_some_and(|controls| controls.borrow().level_window.is_some());
                             if element == LEVEL_METER && metering {
                                 *levels = Some(AudioLevels { peak_db, rms_db });
                             }
@@ -1741,7 +1870,7 @@ impl PlaybackRun {
                         let controller = seek.as_ref().expect("seek() refuses media that cannot seek");
                         paused_filter_position = None;
                         awaiting_audio_resume = false;
-                        pending_seek = Some(seek_while_paused(&state, controller, position));
+                        pending_seek = Some(seek_while_paused(&state, controller, shared.seek_at_speed(position)));
                         shared.set_eof_reached(false);
                         shared.events.push(Event::Seek);
                     }
