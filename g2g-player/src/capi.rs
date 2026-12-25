@@ -7,7 +7,7 @@
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{
     EndFile, Event, GlRenderContext, GlTarget, LoadOptions, Media, Player, Property,
@@ -366,39 +366,46 @@ pub unsafe extern "C" fn g2g_player_wait_event(
         return INVALID;
     }
     *player.event_text.lock().expect("event text lock") = None;
-    let Some(event) = player.player.wait_event(Duration::from_nanos(timeout_ns)) else {
-        return 0;
-    };
+    let timeout = Duration::from_nanos(timeout_ns);
+    let waiting = Instant::now();
     let mut result = G2gPlayerEvent {
         kind: 0,
         detail: 0,
         property: G2gPlayerValue::default(),
         text: ptr::null(),
     };
-    result.kind = match event {
-        Event::FileLoaded => 1,
-        Event::EndFile(reason) => {
-            result.detail = match reason {
-                EndFile::Eof => 1,
-                EndFile::Stop => 2,
-                EndFile::Error(message) => {
-                    let mut event_text = player.event_text.lock().expect("event text lock");
-                    result.text = event_text.insert(cstring(&message)).as_ptr();
-                    3
-                }
-            };
-            2
-        }
-        Event::Seek => 3,
-        Event::PlaybackRestart => 4,
-        Event::PropertyChange(change) => {
-            if let Some((kind, value)) = scalar(change) {
-                result.detail = kind;
-                result.property = value;
+    result.kind = loop {
+        let left = timeout.saturating_sub(waiting.elapsed());
+        let Some(event) = player.player.wait_event(left) else {
+            return 0;
+        };
+        break match event {
+            Event::FileLoaded => 1,
+            Event::EndFile(reason) => {
+                result.detail = match reason {
+                    EndFile::Eof => 1,
+                    EndFile::Stop => 2,
+                    EndFile::Error(message) => {
+                        let mut event_text = player.event_text.lock().expect("event text lock");
+                        result.text = event_text.insert(cstring(&message)).as_ptr();
+                        3
+                    }
+                };
+                2
             }
-            5
-        }
-        Event::VideoReconfig => 6,
+            Event::Seek => 3,
+            Event::PlaybackRestart => 4,
+            Event::PropertyChange(change) => {
+                if let Some((kind, value)) = scalar(change) {
+                    result.detail = kind;
+                    result.property = value;
+                }
+                5
+            }
+            Event::VideoReconfig => 6,
+            // version 1 of the ABI has no playlist
+            Event::EntryStarted(_) | Event::EntryEnded { .. } => continue,
+        };
     };
     // SAFETY: the caller supplies writable storage, which can be uninitialized.
     unsafe { out.write(result) };

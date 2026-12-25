@@ -32,6 +32,32 @@ after seeking.
 position, so the media has to be seekable. `set_volume` is a linear gain with 1.0
 as the unchanged sound. The speed, the volume and `set_mute` stay set across loads.
 
+## Playlist
+
+```rust
+player.observe(Property::PlaylistPos);
+let first = player.playlist_append(Media::Uri("file:///music/01.flac"));
+player.playlist_append(Media::Uri("file:///music/02.flac"));
+player.playlist_jump(0)?;
+```
+
+`playlist_append`, `playlist_insert`, `playlist_remove`, `playlist_move` and
+`playlist_clear` edit the list, `playlist_jump`, `playlist_next` and
+`playlist_previous` pick the entry that plays, and `set_loop_playlist` starts
+over after the last one. `load` replaces the list with one entry, `stop` empties
+it. `playlist_clear` keeps the entry that plays, and removing that entry goes on
+with the one after it, as in mpv.
+
+The next entry is opened up to five seconds ahead and starts at the time the
+current one ends. In the host audio callback the first buffer of an entry
+arrives within 1.4 ms of the end of the entry before it, as every other buffer
+does. An entry that takes longer to open than the current one has left to play
+starts late. Position, duration, tracks and seeks are those of the current entry.
+
+`Event::EntryStarted` and `Event::EntryEnded` name the entry. One that does not
+open posts its error and the next one is played. The last entry stays open at
+its end.
+
 ## GPU decode
 
 With the `vulkan-video` feature, `Player::with_gpu_decode()` opens a Vulkan

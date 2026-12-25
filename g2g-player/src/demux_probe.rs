@@ -15,24 +15,24 @@ use g2g_core::{
 
 use crate::caps_probe::CapsReporter;
 use crate::picture_filters::video_size_of;
-use crate::Shared;
+use crate::run_reports::RunReports;
 
 #[derive(Debug)]
 pub(crate) struct DemuxProbe {
-    shared: Arc<Shared>,
+    reports: Arc<RunReports>,
     caps: CapsReporter,
     segment: Option<Segment>,
     furthest_stream_time_ns: Option<u64>,
 }
 
 impl DemuxProbe {
-    pub(crate) fn new(shared: Arc<Shared>) -> Self {
-        let caps_shared = shared.clone();
+    pub(crate) fn new(reports: Arc<RunReports>) -> Self {
+        let caps_reports = reports.clone();
         DemuxProbe {
-            shared,
+            reports,
             caps: CapsReporter::new(move |caps, _| {
                 if let Some(size) = video_size_of(caps) {
-                    caps_shared.set_demux_size(Some(size));
+                    caps_reports.set_demux_size(size);
                 }
             }),
             segment: None,
@@ -49,7 +49,8 @@ impl DemuxProbe {
             .furthest_stream_time_ns
             .map_or(stream_time_ns, |furthest| furthest.max(stream_time_ns));
         self.furthest_stream_time_ns = Some(furthest);
-        self.shared.set_demuxed_position(Some(furthest));
+        self.reports
+            .send(move |shared| shared.set_demuxed_position(Some(furthest)));
     }
 }
 
@@ -89,7 +90,8 @@ impl AsyncElement for DemuxProbe {
                 PipelinePacket::Segment(segment) => self.segment = Some(*segment),
                 PipelinePacket::Flush => {
                     self.furthest_stream_time_ns = None;
-                    self.shared.set_demuxed_position(None);
+                    self.reports
+                        .send(|shared| shared.set_demuxed_position(None));
                 }
                 _ => {}
             }

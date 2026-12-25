@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,6 +22,7 @@ use g2g_plugins::clock::wait_to_present;
 use g2g_plugins::glnv12::{accepted_caps, convert_for_display, DisplayFrame};
 
 use crate::picture_filters::video_size_of;
+use crate::run_reports::RunReports;
 use crate::{Event, Shared};
 
 pub(crate) const PLAYER_VIDEO_SINK: &str = "playervideosink";
@@ -101,14 +102,14 @@ impl FrameSlot {
 
 #[derive(Debug)]
 pub(crate) struct PlayerVideoSink {
-    shared: Arc<Shared>,
+    reports: Arc<RunReports>,
     input_domains: DomainSet,
     caps: Option<Caps>,
     presented: u64,
     pacer: PresentationPacer,
     awaiting_frame_after_flush: bool,
     caps_reported: bool,
-    replaced_unrendered: u64,
+    replaced_unrendered: Arc<AtomicU64>,
     delayed: u64,
     recent_pts_ns: VecDeque<u64>,
 }
@@ -117,16 +118,16 @@ pub(crate) struct PlayerVideoSink {
 const ESTIMATED_FPS_FRAME_DURATIONS: usize = 10;
 
 impl PlayerVideoSink {
-    pub(crate) fn new(shared: Arc<Shared>, input_domains: DomainSet) -> Self {
+    pub(crate) fn new(reports: Arc<RunReports>, input_domains: DomainSet) -> Self {
         Self {
-            shared,
+            reports,
             input_domains,
             caps: None,
             presented: 0,
             pacer: PresentationPacer::for_video_sink(),
             awaiting_frame_after_flush: false,
             caps_reported: false,
-            replaced_unrendered: 0,
+            replaced_unrendered: Arc::default(),
             delayed: 0,
             recent_pts_ns: VecDeque::new(),
         }
@@ -150,14 +151,15 @@ impl PlayerVideoSink {
             return;
         }
         let nanoseconds_per_second = 1e9;
-        self.shared.set_estimated_vf_fps(Some(
-            durations as f64 * nanoseconds_per_second / (last - first) as f64,
-        ));
+        let fps = durations as f64 * nanoseconds_per_second / (last - first) as f64;
+        self.reports
+            .send(move |shared| shared.set_estimated_vf_fps(Some(fps)));
     }
 
     fn report_drops(&self) {
-        self.shared
-            .set_frame_drop_count(self.pacer.late_dropped() + self.replaced_unrendered);
+        let dropped = self.pacer.late_dropped() + self.replaced_unrendered.load(Ordering::SeqCst);
+        self.reports
+            .send(move |shared| shared.set_frame_drop_count(dropped));
     }
 
     fn adopt_caps(&mut self, caps: Caps) {
@@ -262,9 +264,12 @@ impl AsyncElement for PlayerVideoSink {
                             Rate::Fixed(framerate_q16) if framerate_q16 > 0 => Some(framerate_q16),
                             _ => None,
                         };
-                        self.shared.set_framerate_q16(framerate_q16);
-                        self.shared.set_video_out_params(video_size_of(caps));
-                        self.shared.events.push(Event::VideoReconfig);
+                        let size = video_size_of(caps);
+                        self.reports.send(move |shared| {
+                            shared.set_framerate_q16(framerate_q16);
+                            shared.set_video_out_params(size);
+                            shared.events.push(Event::VideoReconfig);
+                        });
                         self.caps_reported = true;
                     }
                     let paced = self.pacer.judge(&frame.timing, self.presented);
@@ -275,7 +280,9 @@ impl AsyncElement for PlayerVideoSink {
                     // the pacer answers Now with a deadline only once that deadline has passed
                     if paced == Pace::Now && self.pacer.last_deadline_ns().is_some() {
                         self.delayed += 1;
-                        self.shared.set_delayed_frame_count(self.delayed);
+                        let delayed = self.delayed;
+                        self.reports
+                            .send(move |shared| shared.set_delayed_frame_count(delayed));
                     }
                     let converting = Instant::now();
                     let caps = match &frame.domain {
@@ -300,13 +307,17 @@ impl AsyncElement for PlayerVideoSink {
                     };
                     wait_to_present(paced).await;
                     self.presented += 1;
-                    if self.shared.frames.put(DueFrame { caps, frame }) {
-                        self.replaced_unrendered += 1;
-                        self.report_drops();
-                    }
+                    let late_dropped = self.pacer.late_dropped();
+                    let replaced_unrendered = self.replaced_unrendered.clone();
+                    self.reports.send(move |shared| {
+                        if shared.frames.put(DueFrame { caps, frame }) {
+                            let replaced = replaced_unrendered.fetch_add(1, Ordering::SeqCst) + 1;
+                            shared.set_frame_drop_count(late_dropped + replaced);
+                        }
+                    });
                     if self.awaiting_frame_after_flush {
                         self.awaiting_frame_after_flush = false;
-                        self.shared.seek_landed();
+                        self.reports.send(Shared::seek_landed);
                     }
                 }
                 PipelinePacket::CapsChanged(caps) => self.adopt_caps(caps),
@@ -314,7 +325,7 @@ impl AsyncElement for PlayerVideoSink {
                 PipelinePacket::Flush => {
                     self.pacer.flush();
                     self.recent_pts_ns.clear();
-                    if self.shared.take_seek_flush() {
+                    if self.reports.active().is_some_and(Shared::take_seek_flush) {
                         self.awaiting_frame_after_flush = true;
                     }
                 }

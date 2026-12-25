@@ -295,6 +295,27 @@ impl StateController {
         }
     }
 
+    // false, with the state unchanged, when the run has elected no clock
+    #[must_use]
+    pub fn play_after(&self, delay_ns: u64) -> bool {
+        match &*self.inner.play_anchor.lock() {
+            Some((clock, anchor)) => anchor.stamp(clock.now_ns().saturating_add(delay_ns)),
+            None => return false,
+        }
+        self.set_state(PipelineState::Playing);
+        true
+    }
+
+    pub fn running_time_ns(&self) -> Option<u64> {
+        if !self.is_playing() {
+            return None;
+        }
+        let armed = self.inner.play_anchor.lock();
+        let (clock, anchor) = armed.as_ref()?;
+        let since_base = clock.now_ns().saturating_sub(anchor.get()?);
+        Some(since_base.saturating_sub(anchor.paused_total_ns()))
+    }
+
     pub fn changed_from(&self, seen: PipelineState) -> StateChange {
         StateChange {
             inner: Arc::clone(&self.inner),
@@ -902,6 +923,36 @@ mod tests {
 
         assert_eq!(anchor.get(), Some(1_000));
         assert_eq!(anchor.paused_total_ns(), 4_000);
+    }
+
+    #[test]
+    fn play_after_puts_running_time_zero_past_the_play_edge() {
+        use crate::clock::PipelineClock;
+        struct Settable(Arc<core::sync::atomic::AtomicU64>);
+        impl PipelineClock for Settable {
+            fn now_ns(&self) -> u64 {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let now = Arc::new(core::sync::atomic::AtomicU64::new(1_000));
+        let sc = StateController::new(PipelineState::Paused);
+        assert!(!sc.play_after(500), "no clock to start on yet");
+        assert_eq!(sc.state(), PipelineState::Paused);
+        let anchor = sc.arm_play_anchor(Arc::new(Settable(now.clone())));
+        assert_eq!(sc.running_time_ns(), None);
+
+        assert!(sc.play_after(500));
+        assert_eq!(sc.state(), PipelineState::Playing);
+        assert_eq!(anchor.get(), Some(1_500));
+        now.store(1_700, Ordering::SeqCst);
+        assert_eq!(sc.running_time_ns(), Some(200));
+
+        sc.set_state(PipelineState::Paused);
+        assert_eq!(sc.running_time_ns(), None);
+        now.store(2_700, Ordering::SeqCst);
+        sc.set_state(PipelineState::Playing);
+        now.store(2_800, Ordering::SeqCst);
+        assert_eq!(sc.running_time_ns(), Some(300));
     }
 
     #[test]

@@ -19,6 +19,7 @@ use g2g_core::{
 };
 
 use crate::audio_controls::audio_params_of;
+use crate::run_reports::RunReports;
 use crate::{AudioParams, PROPERTY_POLL_INTERVAL};
 
 pub(crate) const PLAYER_AUDIO_SINK: &str = "playeraudiosink";
@@ -44,7 +45,8 @@ pub enum AudioOutputEvent<'a> {
     Samples(PcmBuffer<'a>),
     /// Discard any queued PCM from before the seek.
     Flush,
-    /// The current stream reached its end.
+    /// The current stream reached its end. The samples of the next playlist
+    /// entry follow without a gap when the entry was opened ahead.
     EndOfStream,
 }
 
@@ -74,6 +76,7 @@ struct PendingPcm {
 struct HostAudio {
     callback: AudioCallback,
     state: StateController,
+    reports: Arc<RunReports>,
 }
 
 #[derive(Debug, Default)]
@@ -87,9 +90,17 @@ pub(crate) struct PlayerAudioSink {
 }
 
 impl PlayerAudioSink {
-    pub(crate) fn new(callback: AudioCallback, state: StateController) -> Self {
+    pub(crate) fn new(
+        callback: AudioCallback,
+        state: StateController,
+        reports: Arc<RunReports>,
+    ) -> Self {
         Self {
-            host: Some(HostAudio { callback, state }),
+            host: Some(HostAudio {
+                callback,
+                state,
+                reports,
+            }),
             ..Self::default()
         }
     }
@@ -118,6 +129,9 @@ impl PlayerAudioSink {
                     .await;
                 }
             }
+        }
+        if host.reports.activated().await.is_none() {
+            return Ok(());
         }
         let bytes = frame.domain.require_system_bytes(PLAYER_AUDIO_SINK)?;
         (host.callback.0)(AudioOutputEvent::Samples(PcmBuffer {
@@ -222,7 +236,10 @@ impl AsyncElement for PlayerAudioSink {
                     if let Some(position) = &self.position {
                         position.forget();
                     }
-                    (host.callback.0)(AudioOutputEvent::Flush);
+                    // the flush of a next entry's first seek arrives while this entry still sounds
+                    if host.reports.active().is_some() {
+                        (host.callback.0)(AudioOutputEvent::Flush);
+                    }
                 }
                 PipelinePacket::Eos => {
                     if let Some(preroll) = self.preroll.take() {
@@ -231,6 +248,7 @@ impl AsyncElement for PlayerAudioSink {
                     let host = self.host.as_ref().ok_or(G2gError::NotConfigured)?;
                     if host.state.preroll_generation() == generation
                         && host.state.state() != PipelineState::Null
+                        && host.reports.activated().await.is_some()
                     {
                         (host.callback.0)(AudioOutputEvent::EndOfStream);
                     }

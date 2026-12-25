@@ -13,7 +13,8 @@ use g2g_plugins::scaletempo::ScaleTempo;
 use g2g_plugins::volume::Volume;
 
 use crate::caps_probe::CapsProbe;
-use crate::{AudioParams, Shared};
+use crate::run_reports::RunReports;
+use crate::AudioParams;
 
 pub(crate) const LEVEL_METER: &str = "playerlevelmeter";
 const PLAYER_VOLUME: &str = "playervolume";
@@ -79,8 +80,8 @@ pub(crate) fn audio_params_of(caps: &Caps) -> Option<AudioParams> {
     })
 }
 
-fn audio_params_probe(shared: &Arc<Shared>) -> CapsProbe {
-    let shared = shared.clone();
+fn audio_params_probe(reports: &Arc<RunReports>) -> CapsProbe {
+    let reports = reports.clone();
     CapsProbe::new(
         ElementMetadata::new(
             "Player audio params probe",
@@ -90,8 +91,11 @@ fn audio_params_probe(shared: &Arc<Shared>) -> CapsProbe {
         ),
         move |caps, _| {
             if let Some(params) = audio_params_of(caps) {
-                shared.set_audio_params(Some(params));
-                shared.note_playing_caps(caps);
+                let caps = caps.clone();
+                reports.send(move |shared| {
+                    shared.set_audio_params(Some(params));
+                    shared.note_playing_caps(&caps);
+                });
             }
         },
     )
@@ -100,7 +104,7 @@ fn audio_params_probe(shared: &Arc<Shared>) -> CapsProbe {
 pub(crate) fn insert_audio_controls(
     graph: &mut Graph<GraphNode>,
     controls: AudioControls,
-    shared: &Arc<Shared>,
+    reports: &Arc<RunReports>,
 ) -> bool {
     let Some(sink) = (0..graph.node_count() as u32)
         .map(NodeId)
@@ -142,7 +146,7 @@ pub(crate) fn insert_audio_controls(
     let into_meter = edge_into(graph, meter).expect("the meter was inserted on an edge");
     let probe = graph.insert_on_edge(
         into_meter,
-        GraphNodeRef::element(audio_params_probe(shared)),
+        GraphNodeRef::element(audio_params_probe(reports)),
     );
     graph.set_node_name(probe, AUDIO_PARAMS_PROBE.to_string());
     true

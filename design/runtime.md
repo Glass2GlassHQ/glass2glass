@@ -1150,6 +1150,22 @@ clears. `stop` calls `shutdown` on the seek controller, since a run held open en
 only then. A run that ends by itself (a source that cannot seek, or a muxer in the
 graph) also pauses and sets `eof-reached`, then posts `EndFile::Eof`.
 
+A `Player` plays a list of entries, and `load` replaces it with a single one. Each
+entry has its own graph and run, so position, duration, tracks and seeks are per
+entry, which the joined timeline of `uriplaylistbin` cannot give. A `g2g-playlist`
+thread opens the next entry once five seconds are left, or as soon as the current
+one plays when it declares no duration. That run prerolls in `Paused`, and
+`RunReports` queues what it reports (sizes, tracks, its first picture) until its
+turn. A probe in front of each sink records the running time its last frame ends
+at, and the latest of them is the end of the entry. 20 ms before it, the next run
+goes to `Playing` through `StateController::play_after`, which puts its running
+time zero at that end, and at the end the player swaps the two runs and lets the
+old one drain. A pause, a seek, a playlist edit or a changed speed, volume, mute
+or sound output closes the entry opened ahead, and it is opened again. An entry
+whose run fails while the current one still plays gets a second try at its turn,
+since the current one can hold the audio device. A list where every entry fails
+stops after one pass.
+
 `edlsrc uri="edl://..."` plays one stream of an mpv EDL timeline (`g2g_plugins::edl`
 parses the URI). `stream` picks the stream, counting each `!new_stream`, and
 `media` picks what is decoded from its files: `video`, delivered as NV12 in system

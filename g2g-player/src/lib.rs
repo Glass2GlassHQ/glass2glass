@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use g2g_core::caps::{framerate_q16_period_ns, framerate_q16_to_fraction};
 use g2g_core::element::DynAsyncElement;
@@ -42,7 +42,10 @@ pub mod capi;
 mod caps_probe;
 mod demux_probe;
 mod picture_filters;
+mod playlist;
 mod render;
+mod run_reports;
+mod stream_end;
 mod subtitles;
 mod videosink;
 
@@ -55,6 +58,7 @@ pub use g2g_plugins::glnv12::GlTarget;
 pub use g2g_plugins::software_render::SoftwareTarget;
 pub use g2g_plugins::uridecodebin::{PlaybinTrack as Track, PlaybinTrackChoice as TrackChoice};
 pub use picture_filters::VideoFilterError;
+pub use playlist::{EntryId, EntryMedia, PlaylistEntry, PlaylistError};
 #[cfg(feature = "wgpu")]
 pub use render::WgpuRenderContext;
 pub use render::{GlRenderContext, SoftwareRenderContext};
@@ -75,6 +79,9 @@ use g2g_plugins::vulkanvideo::{
 use picture_filters::{
     launch_chain, parse_filters, video_size_of, PictureFilter, VIDEO_PARAMS_PROBE,
 };
+use playlist::{Playlist, PlaylistWorker, RunStatus, Wake};
+use run_reports::RunReports;
+use stream_end::{insert_end_probes, StreamEnds};
 use subtitles::Subtitles;
 #[cfg(feature = "vulkan-video")]
 use videosink::GPU_OR_SYSTEM_FRAMES;
@@ -212,6 +219,10 @@ pub enum Property {
     Speed,
     Volume,
     Mute,
+    Playlist,
+    // the index of the entry that plays, mpv's playlist-pos
+    PlaylistPos,
+    LoopPlaylist,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -234,6 +245,9 @@ pub enum PropertyChange {
     Speed(f64),
     Volume(f64),
     Mute(bool),
+    Playlist(Arc<[PlaylistEntry]>),
+    PlaylistPos(Option<usize>),
+    LoopPlaylist(bool),
 }
 
 impl PropertyChange {
@@ -257,6 +271,9 @@ impl PropertyChange {
             PropertyChange::Speed(_) => Property::Speed,
             PropertyChange::Volume(_) => Property::Volume,
             PropertyChange::Mute(_) => Property::Mute,
+            PropertyChange::Playlist(_) => Property::Playlist,
+            PropertyChange::PlaylistPos(_) => Property::PlaylistPos,
+            PropertyChange::LoopPlaylist(_) => Property::LoopPlaylist,
         }
     }
 }
@@ -276,6 +293,10 @@ pub enum Event {
     PlaybackRestart,
     PropertyChange(PropertyChange),
     VideoReconfig,
+    // posted ahead of FileLoaded
+    EntryStarted(EntryId),
+    // posted ahead of EndFile
+    EntryEnded { entry: EntryId, end: EndFile },
 }
 
 #[derive(Debug)]
@@ -467,7 +488,7 @@ pub(crate) struct Shared {
     speed: Speed,
     eof_reached: AtomicBool,
     framerate_q16: Mutex<Option<u32>>,
-    demux_size: tokio::sync::watch::Sender<Option<VideoSize>>,
+    demux_size: Mutex<Option<VideoSize>>,
     // stream time of the furthest frame that reached the video decoder
     demuxed_position_ns: Mutex<Option<u64>>,
     frame_drop_count: AtomicU64,
@@ -486,6 +507,8 @@ pub(crate) struct Shared {
     seek_flush_pending: AtomicBool,
     overlay: Mutex<Vec<OverlayRectangle>>,
     subtitles: Mutex<Subtitles>,
+    // the playlist goes on once the current entry ends
+    entry_follows: AtomicBool,
     // the last value reported for each observed property
     observed: Mutex<Vec<PropertyChange>>,
 }
@@ -578,14 +601,23 @@ impl Shared {
         self.report(PropertyChange::EofReached(reached));
     }
 
+    fn post_end(&self, status: &RunStatus, end: EndFile) {
+        if status.take_end_report() {
+            self.events.push(Event::EntryEnded {
+                entry: status.entry,
+                end: end.clone(),
+            });
+            self.events.push(Event::EndFile(end));
+        }
+    }
+
     fn reach_end(&self, state: &StateController) {
         self.set_paused(true, Some(state));
         self.set_eof_reached(true);
     }
 
     pub(crate) fn set_demux_size(&self, size: Option<VideoSize>) {
-        self.demux_size
-            .send_if_modified(|last| core::mem::replace(last, size) != size);
+        *self.demux_size.lock().expect("demux size lock") = size;
         self.report(PropertyChange::DemuxSize(size));
     }
 
@@ -668,6 +700,13 @@ impl Shared {
         self.seek_flush_pending.swap(false, Ordering::SeqCst)
     }
 
+    // the time left to play at the current speed, None without a known duration
+    fn remaining(&self, progress: &PipelineProgress) -> Option<Duration> {
+        let duration = Duration::from_nanos(progress.duration()?);
+        let left = duration.saturating_sub(self.time_pos(Some(progress))?);
+        Duration::try_from_secs_f64(left.as_secs_f64() / self.speed()).ok()
+    }
+
     fn report_progress(&self, progress: &PipelineProgress) {
         self.report(PropertyChange::TimePos(self.time_pos(Some(progress))));
         self.report(PropertyChange::DemuxerCacheDuration(
@@ -724,17 +763,70 @@ struct Playback {
     selected_file: Option<SelectedFile>,
     // where the run opened, its position until the first frame
     start: Duration,
+    status: Arc<RunStatus>,
+    reports: Arc<RunReports>,
     thread: JoinHandle<()>,
 }
 
-struct Replacement {
-    previous: Playback,
-    seek: SeekController,
-    ticket: SeekTicket,
+#[derive(Debug)]
+struct PreparedRun {
+    playback: Playback,
+    tracks: Vec<Track>,
+    shows_video: bool,
+    // the thread waits for this before it runs the graph
+    release: std::sync::mpsc::Sender<()>,
+}
+
+#[derive(Debug)]
+struct InstalledRun {
+    reports: Arc<RunReports>,
+    release: std::sync::mpsc::Sender<()>,
+}
+
+impl InstalledRun {
+    fn go(self) {
+        self.reports.activate();
+        // an entry opened ahead runs already
+        let _ = self.release.send(());
+    }
+}
+
+impl Playback {
+    fn end(self, stop: PlaybackStop) {
+        *self.stopping.lock().expect("playback stop lock") = stop;
+        // g2g-core ends a run held open at the end of the stream only on shutdown
+        if let Some(seek) = &self.seek {
+            seek.shutdown();
+        }
+        self.state.set_state(PipelineState::Null);
+        self.thread
+            .join()
+            .expect("the playback thread catches its own errors");
+    }
+}
+
+fn unconnected_reports() -> Arc<RunReports> {
+    RunReports::held(Arc::default())
 }
 
 #[derive(Debug)]
 pub struct Player {
+    core: Arc<PlayerCore>,
+    playlist_worker: Option<PlaylistWorker>,
+}
+
+impl std::ops::Deref for Player {
+    type Target = PlayerCore;
+
+    fn deref(&self) -> &PlayerCore {
+        &self.core
+    }
+}
+
+// what the player shares with the thread that starts the next playlist entry
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct PlayerCore {
     registry: Registry,
     shared: Arc<Shared>,
     playback: Mutex<Option<Playback>>,
@@ -746,6 +838,12 @@ pub struct Player {
     lowres: Mutex<Lowres>,
     #[cfg(feature = "vulkan-video")]
     decode_device: Option<Arc<MultiCodecDecodeDevice>>,
+    playlist: Mutex<Playlist>,
+    // held while the entry that plays is replaced
+    changing: Mutex<()>,
+    // counts the settings an entry opened ahead was built with
+    settings_generation: AtomicU64,
+    wake_playlist: std::sync::mpsc::Sender<Wake>,
 }
 
 impl Default for Player {
@@ -830,7 +928,11 @@ fn image_sequence_graph(
 
 impl Player {
     pub fn new() -> Self {
-        Self::with_video_sink(|| Box::new(PlayerVideoSink::new(Arc::default(), SYSTEM_FRAMES)))
+        Self::with_video_sink(
+            || Box::new(PlayerVideoSink::new(unconnected_reports(), SYSTEM_FRAMES)),
+            #[cfg(feature = "vulkan-video")]
+            None,
+        )
     }
 
     #[cfg(feature = "vulkan-video")]
@@ -838,14 +940,22 @@ impl Player {
         let device = g2g_core::runtime::block_on(MultiCodecDecodeDevice::open())?;
         // wgpu textures bind only to the device that made them, so the host renders with this context
         let context = device.gpu_context();
-        let mut player = Self::with_video_sink(|| {
-            Box::new(PlayerVideoSink::new(Arc::default(), GPU_OR_SYSTEM_FRAMES))
-        });
-        player.decode_device = Some(Arc::new(device));
+        let player = Self::with_video_sink(
+            || {
+                Box::new(PlayerVideoSink::new(
+                    unconnected_reports(),
+                    GPU_OR_SYSTEM_FRAMES,
+                ))
+            },
+            Some(Arc::new(device)),
+        );
         Ok((player, context))
     }
 
-    fn with_video_sink(build: fn() -> Box<dyn DynAsyncElement>) -> Self {
+    fn with_video_sink(
+        build: fn() -> Box<dyn DynAsyncElement>,
+        #[cfg(feature = "vulkan-video")] decode_device: Option<Arc<MultiCodecDecodeDevice>>,
+    ) -> Self {
         let mut registry = default_registry();
         registry.register_launch(LaunchFactory::of::<PlayerVideoSink>(
             PLAYER_VIDEO_SINK,
@@ -855,7 +965,8 @@ impl Player {
             PLAYER_AUDIO_SINK,
             || Box::new(PlayerAudioSink::default()),
         ));
-        Player {
+        let (wake_playlist, wakes) = std::sync::mpsc::channel();
+        let core = Arc::new(PlayerCore {
             registry,
             shared: Arc::default(),
             playback: Mutex::new(None),
@@ -865,12 +976,21 @@ impl Player {
             #[cfg(feature = "ffmpeg")]
             lowres: Mutex::new(Lowres::default()),
             #[cfg(feature = "vulkan-video")]
-            decode_device: None,
+            decode_device,
+            playlist: Mutex::default(),
+            changing: Mutex::new(()),
+            settings_generation: AtomicU64::new(0),
+            wake_playlist,
+        });
+        Player {
+            playlist_worker: Some(PlaylistWorker::spawn(core.clone(), wakes)),
+            core,
         }
     }
+}
 
-    pub fn load(&self, media: Media<'_>, options: LoadOptions) -> Result<(), LoadError> {
-        self.stop();
+impl PlayerCore {
+    fn open_media(&self, media: Media<'_>) -> Result<OpenedMedia, LoadError> {
         let sound_output = self.sound_output.lock().expect("sound output lock").clone();
         #[cfg(feature = "ffmpeg")]
         let lowres = *self.lowres.lock().expect("lowres lock");
@@ -886,19 +1006,15 @@ impl Player {
                 file_track_playbin(&self.registry, &file.sinks(), uri, file.selection)
                     .map_err(LoadError::Parse)?
             {
-                return self.start_playback(
-                    OpenedMedia {
-                        graph,
-                        selected_file: Some(file),
-                        tracks,
-                        sound_output,
-                        needs_player_sink: false,
-                        #[cfg(feature = "ffmpeg")]
-                        lowres,
-                    },
-                    options,
-                    None,
-                );
+                return Ok(OpenedMedia {
+                    graph,
+                    selected_file: Some(file),
+                    tracks,
+                    sound_output,
+                    needs_player_sink: false,
+                    #[cfg(feature = "ffmpeg")]
+                    lowres,
+                });
             }
         }
         let launch = |line: &str| parse_launch(&self.registry, line).map_err(LoadError::Parse);
@@ -916,27 +1032,24 @@ impl Player {
                 image_sequence_graph(&self.registry, sequence, &sound_output)?
             }
         };
-        self.start_playback(
-            OpenedMedia {
-                graph,
-                selected_file: None,
-                tracks: Vec::new(),
-                sound_output,
-                needs_player_sink: matches!(media, Media::LaunchLine(_)),
-                #[cfg(feature = "ffmpeg")]
-                lowres,
-            },
-            options,
-            None,
-        )
+        Ok(OpenedMedia {
+            graph,
+            selected_file: None,
+            tracks: Vec::new(),
+            sound_output,
+            needs_player_sink: matches!(media, Media::LaunchLine(_)),
+            #[cfg(feature = "ffmpeg")]
+            lowres,
+        })
     }
 
-    fn start_playback(
+    fn prepare_run(
         &self,
         opened: OpenedMedia,
-        options: LoadOptions,
-        replacement: Option<Replacement>,
-    ) -> Result<(), LoadError> {
+        entry: EntryId,
+        start: Option<Duration>,
+        replacement_seek: Option<(SeekController, SeekTicket)>,
+    ) -> Result<PreparedRun, LoadError> {
         let mut graph = opened.graph;
         #[cfg(feature = "ffmpeg")]
         let lowres = {
@@ -951,48 +1064,41 @@ impl Player {
         }
         // Audio and video start together only once every sink has prerolled.
         let state = StateController::new(PipelineState::Paused);
+        let reports = RunReports::held(self.shared.clone());
         let (video_sinks, has_host_audio) =
-            connect_player_sinks(&mut graph, &self.shared, &opened.sound_output, &state)?;
+            connect_player_sinks(&mut graph, &reports, &opened.sound_output, &state)?;
         if video_sinks.is_empty() && !has_host_audio && opened.needs_player_sink {
             return Err(LoadError::NoVideoSink);
         }
-        let (decoded_video, decoded) = tokio::sync::watch::channel(None);
-        if let Some(&first_sink) = video_sinks.first() {
-            insert_video_params_probe(&mut graph, first_sink, &self.shared, decoded_video);
-            insert_demux_probe(&mut graph, first_sink, &self.shared);
-        }
         let mut audio_controls = self.audio_controls.subscribe();
         let installed_controls = *audio_controls.borrow_and_update();
-        let has_sound = insert_audio_controls(&mut graph, installed_controls, &self.shared);
-        let (seek, initial_seek, previous) = if let Some(replacement) = replacement {
-            (
-                Some(replacement.seek),
-                Some(replacement.ticket),
-                Some(replacement.previous),
-            )
+        let has_sound = insert_audio_controls(&mut graph, installed_controls, &reports);
+        let stream_ends = insert_end_probes(&mut graph);
+        let (decoded_video, decoded) = tokio::sync::watch::channel(None);
+        if let Some(&first_sink) = video_sinks.first() {
+            insert_video_params_probe(&mut graph, first_sink, &reports, decoded_video);
+            insert_demux_probe(&mut graph, first_sink, &reports);
+        }
+        let (seek, initial_seek) = if let Some((seek, ticket)) = replacement_seek {
+            (Some(seek), Some(ticket))
+        } else if start.is_none() && self.shared.speed() == NORMAL_SPEED {
+            // a source that cannot seek still plays, seek() refuses it
+            (attach_seek_controller(&mut graph).ok(), None)
         } else {
-            let has_normal_speed = self.shared.speed() == NORMAL_SPEED;
-            let seek = if options.start.is_none() && has_normal_speed {
-                // a source that cannot seek still plays, seek() refuses it
-                attach_seek_controller(&mut graph).ok()
-            } else {
-                let first_seek = self.shared.seek_at_speed(options.start.unwrap_or_default());
-                let (seek, _ticket) =
-                    attach_seek(&mut graph, first_seek).map_err(|_| match options.start {
-                        Some(_) => LoadError::StartNotSeekable,
-                        None => LoadError::SpeedNotSeekable,
-                    })?;
-                Some(seek)
-            };
-            (seek, None, None)
+            let first_seek = self.shared.seek_at_speed(start.unwrap_or_default());
+            let (seek, _ticket) = attach_seek(&mut graph, first_seek).map_err(|_| match start {
+                Some(_) => LoadError::StartNotSeekable,
+                None => LoadError::SpeedNotSeekable,
+            })?;
+            (Some(seek), None)
         };
         if let Some(seek) = &seek {
             seek.keep_run_open();
         }
-        let replacing = previous.is_some();
         let progress = PipelineProgress::new();
         let (seeks, seek_requests) = tokio::sync::mpsc::unbounded_channel();
         let stopping = Arc::new(Mutex::new(PlaybackStop::Active));
+        let status = Arc::new(RunStatus::new(entry, self.wake_playlist.clone()));
         let run = PlaybackRun {
             graph,
             state: state.clone(),
@@ -1002,65 +1108,148 @@ impl Player {
             seek_requests,
             stopping: stopping.clone(),
             shared: self.shared.clone(),
+            reports: reports.clone(),
+            status: status.clone(),
+            stream_ends,
             picture_filters: self.picture_filters.subscribe(),
             decoded,
-            source_size: lowres.then(|| self.shared.demux_size.subscribe()),
+            source_size: lowres.then(|| reports.source_size()),
             audio_controls: has_sound.then_some(audio_controls),
             installed_controls,
             has_video_sink: !video_sinks.is_empty(),
         };
-        // A replacement holds its predecessor until its worker exists. The
-        // gate keeps the new worker from publishing anything until installed.
-        let (start, ready) = std::sync::mpsc::channel();
-        let thread = match std::thread::Builder::new()
+        let (release, released) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new()
             .name("g2g-player".into())
             .spawn(move || {
-                if ready.recv().is_ok() {
+                if released.recv().is_ok() {
                     run.run();
                 }
-            }) {
-            Ok(thread) => thread,
-            Err(error) => {
-                if let Some(previous) = previous {
-                    *self.playback.lock().expect("playback lock") = Some(previous);
-                }
-                return Err(LoadError::Spawn(error));
-            }
-        };
-        if let Some(previous) = previous {
-            self.retire_playback(previous, PlaybackStop::Replace);
-        }
+            })
+            .map_err(LoadError::Spawn)?;
+        Ok(PreparedRun {
+            playback: Playback {
+                state,
+                progress,
+                seek,
+                seeks,
+                stopping,
+                selected_file: opened.selected_file,
+                start: start.unwrap_or_default(),
+                status,
+                reports,
+                thread,
+            },
+            tracks: opened.tracks,
+            shows_video: !video_sinks.is_empty(),
+            release,
+        })
+    }
+
+    fn install_run(&self, run: PreparedRun, pause: Option<bool>) -> InstalledRun {
         self.shared.set_eof_reached(false);
         self.shared.set_framerate_q16(None);
-        if let Some(pause) = options.pause {
+        if let Some(pause) = pause {
             self.shared.set_paused(pause, None);
         }
         self.shared.seek_landed();
-        if replacing {
-            if let Some(position) = options.start {
-                self.shared.show_seek_target(position);
-            }
-        }
         self.shared
             .hide_video
-            .store(video_sinks.is_empty(), Ordering::SeqCst);
-        self.shared.set_track_list(opened.tracks);
+            .store(!run.shows_video, Ordering::SeqCst);
+        self.shared.set_track_list(run.tracks);
         self.shared.frames.request_redraw();
-        *self.playback.lock().expect("playback lock") = Some(Playback {
-            state,
-            progress,
-            seek,
-            seeks,
-            stopping,
-            selected_file: opened.selected_file,
-            start: options.start.unwrap_or_default(),
-            thread,
-        });
-        start.send(()).expect("new playback worker waits for start");
-        if !replacing {
-            self.shared.events.push(Event::FileLoaded);
-        }
+        let installed = InstalledRun {
+            reports: run.playback.reports.clone(),
+            release: run.release,
+        };
+        *self.playback.lock().expect("playback lock") = Some(run.playback);
+        installed
+    }
+
+    fn start_entry(
+        &self,
+        opened: OpenedMedia,
+        entry: EntryId,
+        options: LoadOptions,
+    ) -> Result<(), LoadError> {
+        let run = self.prepare_run(opened, entry, options.start, None)?;
+        self.install_entry(run, options.pause);
         Ok(())
+    }
+
+    fn install_entry(&self, run: PreparedRun, pause: Option<bool>) {
+        let entry = run.playback.status.entry;
+        let installed = self.install_run(run, pause);
+        self.shared.events.push(Event::EntryStarted(entry));
+        self.shared.events.push(Event::FileLoaded);
+        installed.go();
+    }
+
+    fn stop_playback(&self) {
+        let Some(playback) = self.playback.lock().expect("playback lock").take() else {
+            return;
+        };
+        self.retire_playback(playback, PlaybackStop::Stop);
+        self.forget_file();
+    }
+
+    fn forget_file(&self) {
+        self.shared.set_track_list(Vec::new());
+        // mpv drops the tracks of sub-add on every load
+        self.shared
+            .subtitles
+            .lock()
+            .expect("subtitles lock")
+            .drop_files();
+        self.shared.frames.request_redraw();
+    }
+
+    fn retire_playback(&self, playback: Playback, stop: PlaybackStop) {
+        playback.end(stop);
+        self.forget_playback_state();
+    }
+
+    fn forget_playback_state(&self) {
+        self.shared.seek_landed();
+        self.shared.set_demux_size(None);
+        self.shared.set_demuxed_position(None);
+        self.shared.set_frame_drop_count(0);
+        self.shared.set_delayed_frame_count(0);
+        self.shared.set_estimated_vf_fps(None);
+        self.shared.set_video_params(None);
+        self.shared.set_video_out_params(None);
+        self.shared.set_framerate_q16(None);
+        self.shared.set_audio_params(None);
+        *self.shared.audio_levels.lock().expect("audio levels lock") = None;
+    }
+
+    fn is_playback_thread(&self) -> bool {
+        let playback = self.playback.lock().expect("playback lock");
+        playback
+            .as_ref()
+            .is_some_and(|playback| playback.thread.thread().id() == std::thread::current().id())
+    }
+
+    // the entry opened ahead was built with the settings before this change
+    fn settings_changed(&self) {
+        self.settings_generation.fetch_add(1, Ordering::SeqCst);
+        self.wake_playlist(Wake::Check);
+    }
+}
+
+impl Player {
+    pub fn load(&self, media: Media<'_>, options: LoadOptions) -> Result<(), LoadError> {
+        let _changing = self.changing.lock().expect("playlist change lock");
+        self.clear_and_stop();
+        let entry = self.hold_single_entry(media);
+        let started = self
+            .open_media(media)
+            .and_then(|opened| self.start_entry(opened, entry, options));
+        if started.is_err() {
+            self.forget_entries();
+        }
+        self.playlist_changed();
+        started
     }
 
     /// Replace the active audio, video or subtitle track of a local file.
@@ -1071,18 +1260,18 @@ impl Player {
         kind: StreamType,
         choice: TrackChoice,
     ) -> Result<(), SelectTrackError> {
-        let (mut file, current) = {
+        if self.is_playback_thread() {
+            return Err(SelectTrackError::Unsupported);
+        }
+        let _changing = self.changing.lock().expect("playlist change lock");
+        let mut file = {
             let playback = self.playback.lock().expect("playback lock");
             let playback = playback.as_ref().ok_or(SelectTrackError::NoMedia)?;
-            if playback.thread.thread().id() == std::thread::current().id() {
-                return Err(SelectTrackError::Unsupported);
-            }
-            let file = playback
+            playback
                 .selected_file
                 .clone()
                 .filter(|_| playback.seek.is_some())
-                .ok_or(SelectTrackError::Unsupported)?;
-            (file, playback.stopping.clone())
+                .ok_or(SelectTrackError::Unsupported)?
         };
         let selected = match kind {
             StreamType::Video => &mut file.selection.video,
@@ -1098,85 +1287,47 @@ impl Player {
             file_track_playbin(&self.registry, &file.sinks(), &file.uri, file.selection)
                 .map_err(|error| SelectTrackError::Load(LoadError::Parse(error)))?
                 .ok_or(SelectTrackError::Unsupported)?;
-        let (position, replacement) = {
-            let mut playback = self.playback.lock().expect("playback lock");
-            let old = playback
-                .as_ref()
-                .filter(|old| Arc::ptr_eq(&old.stopping, &current))
-                .ok_or(SelectTrackError::NoMedia)?;
+        let (position, entry) = {
+            let playback = self.playback.lock().expect("playback lock");
+            let playing = playback.as_ref().ok_or(SelectTrackError::NoMedia)?;
             let position = self
                 .shared
-                .time_pos(Some(&old.progress))
+                .time_pos(Some(&playing.progress))
                 .unwrap_or_default();
-            let (seek, ticket) = attach_seek(&mut graph, self.shared.seek_at_speed(position))
-                .map_err(|_| SelectTrackError::Unsupported)?;
-            (
-                position,
-                Replacement {
-                    previous: playback.take().expect("checked above"),
-                    seek,
-                    ticket,
-                },
-            )
+            (position, playing.status.entry)
         };
+        let replacement_seek = attach_seek(&mut graph, self.shared.seek_at_speed(position))
+            .map_err(|_| SelectTrackError::Unsupported)?;
         #[cfg(feature = "ffmpeg")]
         let lowres = file.lowres;
-        self.start_playback(
-            OpenedMedia {
-                graph,
-                sound_output: file.sound_output.clone(),
-                selected_file: Some(file),
-                tracks,
-                needs_player_sink: false,
-                #[cfg(feature = "ffmpeg")]
-                lowres,
-            },
-            LoadOptions {
-                start: Some(position),
-                pause: None,
-            },
-            Some(replacement),
-        )
-        .map_err(SelectTrackError::Load)
-    }
-
-    pub fn stop(&self) {
-        let Some(playback) = self.playback.lock().expect("playback lock").take() else {
-            return;
+        let opened = OpenedMedia {
+            graph,
+            sound_output: file.sound_output.clone(),
+            selected_file: Some(file),
+            tracks,
+            needs_player_sink: false,
+            #[cfg(feature = "ffmpeg")]
+            lowres,
         };
-        self.retire_playback(playback, PlaybackStop::Stop);
-        self.shared.set_track_list(Vec::new());
-        // mpv drops the tracks of sub-add on every load
-        self.shared
-            .subtitles
-            .lock()
-            .expect("subtitles lock")
-            .drop_files();
-        self.shared.frames.request_redraw();
+        let run = self
+            .prepare_run(opened, entry, Some(position), Some(replacement_seek))
+            .map_err(SelectTrackError::Load)?;
+        let previous = self.playback.lock().expect("playback lock").take();
+        self.retire_playback(
+            previous.expect("held by the playlist change lock"),
+            PlaybackStop::Replace,
+        );
+        let installed = self.install_run(run, None);
+        self.shared.show_seek_target(position);
+        installed.go();
+        Ok(())
     }
 
-    fn retire_playback(&self, playback: Playback, stop: PlaybackStop) {
-        *playback.stopping.lock().expect("playback stop lock") = stop;
-        // g2g-core ends a run held open at the end of the stream only on shutdown
-        if let Some(seek) = &playback.seek {
-            seek.shutdown();
-        }
-        playback.state.set_state(PipelineState::Null);
-        playback
-            .thread
-            .join()
-            .expect("the playback thread catches its own errors");
-        self.shared.seek_landed();
-        self.shared.set_demux_size(None);
-        self.shared.set_demuxed_position(None);
-        self.shared.set_frame_drop_count(0);
-        self.shared.set_delayed_frame_count(0);
-        self.shared.set_estimated_vf_fps(None);
-        self.shared.set_video_params(None);
-        self.shared.set_video_out_params(None);
-        self.shared.set_framerate_q16(None);
-        self.shared.set_audio_params(None);
-        *self.shared.audio_levels.lock().expect("audio levels lock") = None;
+    // mpv's stop, which clears the playlist too
+    pub fn stop(&self) {
+        let _changing = self.changing.lock().expect("playlist change lock");
+        self.clear_and_stop();
+        self.playlist_changed();
     }
 
     pub fn pause(&self) {
@@ -1191,6 +1342,8 @@ impl Player {
         let playback = self.playback.lock().expect("playback lock");
         self.shared
             .set_paused(paused, playback.as_ref().map(|playback| &playback.state));
+        drop(playback);
+        self.wake_playlist(Wake::Check);
     }
 
     pub fn seek(&self, position: Duration) -> Result<(), SeekError> {
@@ -1235,6 +1388,7 @@ impl Player {
             }
         };
         self.shared.set_speed(speed);
+        self.settings_changed();
         match position {
             Some(position) => self.seek(position).map_err(SpeedError::Seek),
             None => Ok(()),
@@ -1249,6 +1403,7 @@ impl Player {
         }
         self.audio_controls
             .send_modify(|controls| controls.volume = volume);
+        self.settings_changed();
         self.shared.report(PropertyChange::Volume(volume));
         Ok(())
     }
@@ -1256,6 +1411,7 @@ impl Player {
     pub fn set_mute(&self, mute: bool) {
         self.audio_controls
             .send_modify(|controls| controls.mute = mute);
+        self.settings_changed();
         self.shared.report(PropertyChange::Mute(mute));
     }
 
@@ -1337,7 +1493,9 @@ impl Player {
             Property::EofReached => {
                 PropertyChange::EofReached(self.shared.eof_reached.load(Ordering::SeqCst))
             }
-            Property::DemuxSize => PropertyChange::DemuxSize(*self.shared.demux_size.borrow()),
+            Property::DemuxSize => {
+                PropertyChange::DemuxSize(*self.shared.demux_size.lock().expect("demux size lock"))
+            }
             Property::FrameDropCount => {
                 PropertyChange::FrameDropCount(self.shared.frame_drop_count.load(Ordering::SeqCst))
             }
@@ -1385,6 +1543,9 @@ impl Player {
             Property::Speed => PropertyChange::Speed(self.shared.speed()),
             Property::Volume => PropertyChange::Volume(self.audio_controls.borrow().volume),
             Property::Mute => PropertyChange::Mute(self.audio_controls.borrow().mute),
+            Property::Playlist => PropertyChange::Playlist(self.playlist()),
+            Property::PlaylistPos => PropertyChange::PlaylistPos(self.playlist_position()),
+            Property::LoopPlaylist => PropertyChange::LoopPlaylist(self.loops_playlist()),
         }
     }
 
@@ -1459,32 +1620,37 @@ impl Player {
     /// Select built-in sound output for the next load.
     pub fn set_sound_output(&self, output: SoundOutput) {
         *self.sound_output.lock().expect("sound output lock") = AudioRoute::BuiltIn(output);
+        self.settings_changed();
     }
 
     /// Route sound from the next URI load to the host, or use `playeraudiosink`
     /// explicitly in a launch line. The playback thread calls `callback` with
     /// borrowed interleaved PCM at its presentation time and signals seek flushes
     /// and end of stream. Copy any samples that must outlive the call.
-    /// Callbacks should return promptly and must not invoke `load`, `stop` or
-    /// `select_track` on this player, since those operations join the thread.
+    /// Callbacks should return promptly and must not invoke `load`, `stop`,
+    /// `select_track` or a playlist method on this player, since those operations
+    /// join the thread.
     pub fn set_audio_callback(
         &self,
         callback: impl Fn(AudioOutputEvent<'_>) + Send + Sync + 'static,
     ) {
         *self.sound_output.lock().expect("sound output lock") =
             AudioRoute::Host(AudioCallback::new(callback));
+        self.settings_changed();
     }
 
     // mpv's vd-lavc-o=lowres, takes effect at the next load
     #[cfg(feature = "ffmpeg")]
     pub fn set_lowres(&self, lowres: Lowres) {
         *self.lowres.lock().expect("lowres lock") = lowres;
+        self.settings_changed();
     }
 
     pub fn set_level_meter(&self, window: Option<Duration>) {
         let mut levels = self.shared.audio_levels.lock().expect("audio levels lock");
         self.audio_controls
             .send_modify(|controls| controls.level_window = window);
+        self.settings_changed();
         if window.is_none() {
             *levels = None;
         }
@@ -1511,12 +1677,15 @@ impl Player {
 impl Drop for Player {
     fn drop(&mut self) {
         self.stop();
+        self.wake_playlist(Wake::Quit);
+        let worker = self.playlist_worker.take().expect("taken only here");
+        worker.join();
     }
 }
 
 fn connect_player_sinks(
     graph: &mut Graph<GraphNode>,
-    shared: &Arc<Shared>,
+    reports: &Arc<RunReports>,
     audio: &AudioRoute,
     state: &StateController,
 ) -> Result<(Vec<NodeId>, bool), LoadError> {
@@ -1529,13 +1698,17 @@ fn connect_player_sinks(
         };
         // Launch factories cannot reach an individual player's callbacks.
         if sink.metadata() == PLAYER_VIDEO_SINK_METADATA {
-            *sink = Box::new(PlayerVideoSink::new(shared.clone(), sink.input_domains()));
+            *sink = Box::new(PlayerVideoSink::new(reports.clone(), sink.input_domains()));
             video.push(node);
         } else if sink.metadata() == PLAYER_AUDIO_SINK_METADATA {
             let AudioRoute::Host(callback) = audio else {
                 return Err(LoadError::NoAudioCallback);
             };
-            *sink = Box::new(PlayerAudioSink::new(callback.clone(), state.clone()));
+            *sink = Box::new(PlayerAudioSink::new(
+                callback.clone(),
+                state.clone(),
+                reports.clone(),
+            ));
             has_host_audio = true;
         }
     }
@@ -1575,7 +1748,7 @@ fn decode_on_player_device(
 fn insert_video_params_probe(
     graph: &mut Graph<GraphNode>,
     sink: NodeId,
-    shared: &Arc<Shared>,
+    reports: &Arc<RunReports>,
     decoded_video: tokio::sync::watch::Sender<Option<DecodedVideo>>,
 ) {
     let into_sink = graph
@@ -1583,7 +1756,7 @@ fn insert_video_params_probe(
         .iter()
         .position(|edge| edge.dst.node == sink)
         .expect("parse_launch links every sink");
-    let shared = shared.clone();
+    let reports = reports.clone();
     let probe = CapsProbe::new(
         g2g_core::ElementMetadata::new(
             "Player video params probe",
@@ -1595,8 +1768,11 @@ fn insert_video_params_probe(
             let Some(size) = video_size_of(caps) else {
                 return;
             };
-            shared.set_video_params(Some(size));
-            shared.note_playing_caps(caps);
+            let caps = caps.clone();
+            reports.send(move |shared| {
+                shared.set_video_params(Some(size));
+                shared.note_playing_caps(&caps);
+            });
             let decoded = DecodedVideo { size, memory };
             decoded_video.send_if_modified(|last| {
                 let changed = *last != Some(decoded);
@@ -1640,7 +1816,7 @@ fn is_video_decoder(graph: &Graph<GraphNode>, node: NodeId) -> bool {
     )
 }
 
-fn insert_demux_probe(graph: &mut Graph<GraphNode>, sink: NodeId, shared: &Arc<Shared>) {
+fn insert_demux_probe(graph: &mut Graph<GraphNode>, sink: NodeId, reports: &Arc<RunReports>) {
     let edge_into = |graph: &Graph<GraphNode>, node: NodeId| {
         graph.edges().iter().position(|edge| edge.dst.node == node)
     };
@@ -1656,7 +1832,7 @@ fn insert_demux_probe(graph: &mut Graph<GraphNode>, sink: NodeId, shared: &Arc<S
     };
     graph.insert_on_edge(
         into_decoder,
-        GraphNodeRef::element(DemuxProbe::new(shared.clone())),
+        GraphNodeRef::element(DemuxProbe::new(reports.clone())),
     );
 }
 
@@ -1669,6 +1845,9 @@ struct PlaybackRun {
     seek_requests: tokio::sync::mpsc::UnboundedReceiver<Duration>,
     stopping: Arc<Mutex<PlaybackStop>>,
     shared: Arc<Shared>,
+    reports: Arc<RunReports>,
+    status: Arc<RunStatus>,
+    stream_ends: tokio::sync::watch::Receiver<StreamEnds>,
     picture_filters: tokio::sync::watch::Receiver<Vec<PictureFilter>>,
     decoded: tokio::sync::watch::Receiver<Option<DecodedVideo>>,
     source_size: Option<tokio::sync::watch::Receiver<Option<VideoSize>>>,
@@ -1727,6 +1906,16 @@ async fn install_picture_filters(
     }
 }
 
+// None until the last frames have passed the decoders
+fn ends_at(state: &StateController, end_ns: Option<u64>, reached: bool) -> Option<Instant> {
+    match end_ns.zip(state.running_time_ns()) {
+        Some((end_ns, now_ns)) => {
+            Some(Instant::now() + Duration::from_nanos(end_ns.saturating_sub(now_ns)))
+        }
+        None => reached.then(Instant::now),
+    }
+}
+
 fn seek_while_paused(
     state: &StateController,
     controller: &SeekController,
@@ -1749,6 +1938,9 @@ impl PlaybackRun {
             mut seek_requests,
             stopping,
             shared,
+            reports,
+            status,
+            mut stream_ends,
             mut picture_filters,
             mut decoded,
             mut source_size,
@@ -1793,7 +1985,15 @@ impl PlaybackRun {
                         .borrow_and_update();
                     pending_controls = Some(Box::pin(apply_audio_controls(&mutator, installed_controls, wanted)));
                 }
-                let paused = shared.paused.load(Ordering::SeqCst);
+                let is_playing_entry = reports.active().is_some();
+                // an entry opened ahead stays prerolled until its turn
+                let paused = !is_playing_entry || shared.paused.load(Ordering::SeqCst);
+                if is_playing_entry {
+                    let end = stream_ends.borrow_and_update().running_time_ns();
+                    let reached = seek.as_ref().is_some_and(SeekController::stream_ended);
+                    let settled = !paused && pending_seek.is_none();
+                    status.expect_end(settled.then(|| ends_at(&state, end, reached)).flatten());
+                }
                 if filters_changed
                     && pending_filters.is_none()
                     && pending_seek.is_none()
@@ -1845,8 +2045,10 @@ impl PlaybackRun {
                         installed_controls = applied;
                         pending_controls = None;
                     }
+                    _ = reports.activated(), if reports.is_held() => {}
+                    Ok(()) = stream_ends.changed() => {}
                     Some(message) = bus.recv() => {
-                        if let BusMessage::Level { element, peak_db, rms_db, .. } = message {
+                        if let (BusMessage::Level { element, peak_db, rms_db, .. }, true) = (message, is_playing_entry) {
                             let mut levels = shared.audio_levels.lock().expect("audio levels lock");
                             // readings posted before the meter was switched off still arrive after it
                             let metering = audio_controls
@@ -1877,34 +2079,40 @@ impl PlaybackRun {
                     outcome = async { pending_seek.as_ref().expect("guarded by is_some").wait().await }, if pending_seek.is_some() => {
                         pending_seek = None;
                         if outcome == SeekOutcome::Served {
-                            shared.events.push(Event::PlaybackRestart);
+                            reports.send(|shared| shared.events.push(Event::PlaybackRestart));
                         }
                         // A replacement audio sink has no position until it prerolls.
                         if outcome != SeekOutcome::Served || (!has_video_sink && !awaiting_audio_resume) {
                             awaiting_audio_resume = false;
-                            shared.seek_landed();
+                            reports.send(Shared::seek_landed);
                         }
                     }
-                    () = state.await_prerolled(), if state.state() == PipelineState::Paused && !shared.paused.load(Ordering::SeqCst) => {
+                    () = state.await_prerolled(), if state.state() == PipelineState::Paused && !paused => {
                         if !shared.paused.load(Ordering::SeqCst) {
                             state.set_state(PipelineState::Playing);
                         }
                     }
-                    _ = poll.tick() => {
+                    _ = poll.tick(), if is_playing_entry => {
                         if awaiting_audio_resume && pending_seek.is_none() && progress.position().is_some() {
                             awaiting_audio_resume = false;
                             shared.seek_landed();
                         }
                         shared.report_progress(&progress);
+                        if seek.is_some() && progress.position().is_some() {
+                            status.expect_remaining(shared.remaining(&progress));
+                        }
                         let parked_at_end = seek.as_ref().is_some_and(SeekController::stream_ended);
-                        if parked_at_end && paused_filter_position.is_none() && !shared.eof_reached.load(Ordering::SeqCst) {
+                        let follows = shared.entry_follows.load(Ordering::SeqCst);
+                        if parked_at_end && !follows && paused_filter_position.is_none() && !shared.eof_reached.load(Ordering::SeqCst) {
                             shared.reach_end(&state);
                         }
                     }
                 }
             }
         });
-        shared.report_progress(&progress);
+        if let Some(shared) = reports.active() {
+            shared.report_progress(&progress);
+        }
         let stopping = *stopping.lock().expect("playback stop lock");
         if stopping == PlaybackStop::Replace {
             return;
@@ -1913,11 +2121,16 @@ impl PlaybackRun {
             Ok(_) if stopping == PlaybackStop::Stop => EndFile::Stop,
             // a run with a muxer or a source that cannot seek ends at the end of the stream
             Ok(_) => {
-                shared.reach_end(&state);
+                if !shared.entry_follows.load(Ordering::SeqCst) {
+                    shared.reach_end(&state);
+                }
                 EndFile::Eof
             }
             Err(error) => EndFile::Error(RunFailure::Error(error).to_string()),
         };
-        shared.events.push(Event::EndFile(end));
+        let posted = end.clone();
+        let reported = status.clone();
+        reports.send(move |shared| shared.post_end(&reported, posted));
+        status.ended(end);
     }
 }
