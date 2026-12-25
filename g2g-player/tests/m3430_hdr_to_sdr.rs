@@ -25,16 +25,19 @@ const RGBA_BYTES_PER_PIXEL: u32 = 4;
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 16;
 // the 8-bit neighbour of PQ reference white, 573 at 10 bits
-const REFERENCE_WHITE: [u16; 3] = [143, 128, 128];
+const GREY: [u16; 3] = [143, 128, 128];
 const GPU_TOLERANCE: i32 = 1;
 const SOFTWARE_TOLERANCE: i32 = 2;
 
-fn pq_codes(ycbcr: [u16; 3], bits: u32) -> [i32; 3] {
-    let transfer = HdrTransfer::Pq {
-        peak_nits: PQ_PEAK_NITS,
-    };
-    sdr_codes(bt2020_rgb(ycbcr, bits), transfer)
-}
+const SIGNALS: [(&str, HdrTransfer); 2] = [
+    (
+        "bt2100-pq",
+        HdrTransfer::Pq {
+            peak_nits: PQ_PEAK_NITS,
+        },
+    ),
+    ("bt2100-hlg", HdrTransfer::Hlg),
+];
 
 fn target(context: &GpuContext, width: u32, height: u32) -> wgpu::Texture {
     context.device.create_texture(&wgpu::TextureDescriptor {
@@ -98,9 +101,9 @@ fn assert_near(pixel: &[u8], expected: [i32; 3], tolerance: i32) {
     }
 }
 
-fn reference_white_nv12(name: &str) -> PathBuf {
+fn grey_nv12(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("m3430-{name}-{}.nv12", std::process::id()));
-    let [y, cb, cr] = REFERENCE_WHITE.map(|code| code as u8);
+    let [y, cb, cr] = GREY.map(|code| code as u8);
     let pixels = (WIDTH * HEIGHT) as usize;
     let mut bytes = vec![y; pixels];
     bytes.extend([cb, cr].repeat(pixels / 4));
@@ -108,12 +111,12 @@ fn reference_white_nv12(name: &str) -> PathBuf {
     path
 }
 
-fn load_reference_white(player: &Player, path: &std::path::Path) {
+fn load_as(player: &Player, path: &std::path::Path, colorimetry: &str) {
     player
         .load(
             Media::LaunchLine(&format!(
                 "filesrc location={} ! rawvideoparse format=nv12 width={WIDTH} height={HEIGHT} \
-                 ! capssetter caps=\"video/x-raw,colorimetry=bt2100-pq\" ! playervideosink",
+                 ! capssetter caps=\"video/x-raw,colorimetry={colorimetry}\" ! playervideosink",
                 path.display()
             )),
             LoadOptions::default(),
@@ -122,38 +125,47 @@ fn load_reference_white(player: &Player, path: &std::path::Path) {
 }
 
 #[test]
-fn a_software_target_shows_pq_reference_white_as_its_tone_mapped_code() {
-    let path = reference_white_nv12("software");
-    let player = Player::new();
-    let mut render = SoftwareRenderContext::new(&player);
-    load_reference_white(&player, &path);
-    let pixels = first_picture(|| {
-        let mut pixels = vec![0; (WIDTH * HEIGHT * RGBA_BYTES_PER_PIXEL) as usize];
-        render
-            .render(SoftwareTarget::new(&mut pixels, WIDTH, HEIGHT))
-            .unwrap();
-        pixels
-    });
-    player.stop();
+fn a_software_target_shows_an_hdr_grey_as_its_tone_mapped_code() {
+    let path = grey_nv12("software");
+    for (colorimetry, transfer) in SIGNALS {
+        let player = Player::new();
+        let mut render = SoftwareRenderContext::new(&player);
+        load_as(&player, &path, colorimetry);
+        let pixels = first_picture(|| {
+            let mut pixels = vec![0; (WIDTH * HEIGHT * RGBA_BYTES_PER_PIXEL) as usize];
+            render
+                .render(SoftwareTarget::new(&mut pixels, WIDTH, HEIGHT))
+                .unwrap();
+            pixels
+        });
+        player.stop();
+        let expected = sdr_codes(bt2020_rgb(GREY, 8), transfer);
+        assert_near(&pixels, expected, SOFTWARE_TOLERANCE);
+    }
     std::fs::remove_file(&path).unwrap();
-    assert_near(&pixels, pq_codes(REFERENCE_WHITE, 8), SOFTWARE_TOLERANCE);
 }
 
 #[test]
-fn a_wgpu_target_shows_pq_reference_white_as_its_tone_mapped_code() {
+fn a_wgpu_target_shows_an_hdr_grey_as_its_tone_mapped_code() {
     let Ok(context) = pollster::block_on(GpuContext::headless()) else {
-        eprintln!("no wgpu adapter; skipping the uploaded PQ frame test");
+        eprintln!("no wgpu adapter; skipping the uploaded HDR frame test");
         return;
     };
-    let path = reference_white_nv12("wgpu");
-    let player = Player::new();
-    let mut render = WgpuRenderContext::new(&player, context.clone());
-    load_reference_white(&player, &path);
+    let path = grey_nv12("wgpu");
     let texture = target(&context, WIDTH, HEIGHT);
-    let pixels = first_picture(|| wgpu_pixels(&mut render, &context, &texture));
-    player.stop();
+    for (colorimetry, transfer) in SIGNALS {
+        let player = Player::new();
+        let mut render = WgpuRenderContext::new(&player, context.clone());
+        load_as(&player, &path, colorimetry);
+        let pixels = first_picture(|| wgpu_pixels(&mut render, &context, &texture));
+        player.stop();
+        assert_near(
+            &pixels,
+            sdr_codes(bt2020_rgb(GREY, 8), transfer),
+            GPU_TOLERANCE,
+        );
+    }
     std::fs::remove_file(&path).unwrap();
-    assert_near(&pixels, pq_codes(REFERENCE_WHITE, 8), GPU_TOLERANCE);
 }
 
 #[cfg(feature = "vulkan-video")]
