@@ -613,7 +613,6 @@ pub mod wipe;
 pub mod videoanalyse;
 // `scenechange`: SAD-based shot-change detector.
 mod display_aspect;
-#[cfg(feature = "software-render")]
 pub use display_aspect::display_size;
 #[cfg(any(
     feature = "wgpu-sink",
