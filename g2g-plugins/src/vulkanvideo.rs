@@ -12992,10 +12992,10 @@ mod tests {
             .filter(|&(obu_type, _)| obu_type != OBU_FRAME_HEADER)
             .flat_map(|(_, bytes)| bytes.iter().copied())
             .collect();
-        assert!(matches!(
-            av1_scan_ops(&stray, &seq),
-            Err(VulkanVideoError::UnsupportedStream)
-        ));
+        assert_eq!(
+            av1_scan_ops(&stray, &seq).err(),
+            Some(crate::av1dpb::STRAY_AV1_TILE_GROUP.into())
+        );
     }
 
     /// The frame / frame-header OBU payloads in the fixture, in decoding order.

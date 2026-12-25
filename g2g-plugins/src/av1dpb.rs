@@ -16,7 +16,7 @@ use crate::streamrefused::StreamRefused;
 
 pub(crate) const MALFORMED_AV1_FRAME_HEADER: StreamRefused =
     StreamRefused("malformed AV1 frame header");
-const STRAY_AV1_TILE_GROUP: StreamRefused =
+pub(crate) const STRAY_AV1_TILE_GROUP: StreamRefused =
     StreamRefused("AV1 tile group without a frame header before it");
 
 // the decoder decodes operating point 0, as dav1d and aomdec do by default
