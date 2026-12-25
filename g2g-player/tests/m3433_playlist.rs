@@ -282,6 +282,33 @@ fn a_looping_list_starts_over_until_the_loop_is_switched_off() {
 }
 
 #[test]
+fn a_single_looping_entry_repeats_without_a_gap() {
+    let uri = write_tone("single_loop", 440, Duration::from_millis(500));
+    let player = Player::new();
+    let heard = listen(&player);
+    player.set_loop_playlist(true);
+    player
+        .load(Media::Uri(&uri), LoadOptions::default())
+        .unwrap();
+    let mut buffers = Vec::new();
+    while buffers
+        .iter()
+        .filter(|buffer: &&Heard| buffer.pts.is_zero())
+        .count()
+        < 4
+    {
+        buffers.push(heard.recv_timeout(TIMEOUT).unwrap());
+    }
+    let errors = arrival_errors(&buffers);
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.unsigned_abs() < LARGEST_ARRIVAL_GAP.as_nanos()),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn edits_keep_the_position_on_the_entry_that_plays() {
     let long = write_tone("edits", 440, Duration::from_secs(8));
     let player = Player::new();

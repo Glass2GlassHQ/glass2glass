@@ -1170,6 +1170,12 @@ stops after one pass.
 `BusMessage::Chapters`, sorted by start, and `chapter` is the last one that starts
 at or before `time-pos`.
 
+`set_loop_file` and `set_ab_loop` jump back through the seek path `seek` uses, a
+flushing seek. The run computes the jump time from the running time since the last
+seek and the speed, so it does not depend on the size of the audio buffers. A seek
+past the end of the a-b range leaves the loop until the file ends. The playlist
+goes on to the next entry only once no loop is set.
+
 `edlsrc uri="edl://..."` plays one stream of an mpv EDL timeline (`g2g_plugins::edl`
 parses the URI). `stream` picks the stream, counting each `!new_stream`, and
 `media` picks what is decoded from its files: `video`, delivered as NV12 in system

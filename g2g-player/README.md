@@ -65,6 +65,15 @@ and `Property::Chapter` the index of the current one. `seek_to_chapter`,
 `next_chapter` and `previous_chapter` seek to them. More than five seconds into a
 chapter, `previous_chapter` goes back to its start.
 
+## Loops
+
+`set_loop_file(true)` repeats every entry until it is switched off, and
+`set_ab_loop(Some((start, end)))` repeats a range of the current one. The range
+is cleared when another entry starts. The jump back is a flushing seek, so it is
+not gapless: `Event::Seek` and `AudioOutputEvent::Flush` arrive as for any other
+seek. A list of one entry with `set_loop_playlist` repeats without a gap. Media
+that cannot seek plays once with `set_loop_file`, and `set_ab_loop` refuses it.
+
 ## GPU decode
 
 With the `vulkan-video` feature, `Player::with_gpu_decode()` opens a Vulkan

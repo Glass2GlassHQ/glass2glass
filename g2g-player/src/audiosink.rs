@@ -20,7 +20,7 @@ use g2g_core::{
 
 use crate::audio_controls::audio_params_of;
 use crate::run_reports::RunReports;
-use crate::{AudioParams, PROPERTY_POLL_INTERVAL};
+use crate::AudioParams;
 
 pub(crate) const PLAYER_AUDIO_SINK: &str = "playeraudiosink";
 pub(crate) const PLAYER_AUDIO_SINK_METADATA: ElementMetadata = ElementMetadata::new(
@@ -121,12 +121,13 @@ impl PlayerAudioSink {
                 Pace::Drop => return Ok(()),
                 Pace::Now if host.state.is_playing() => break,
                 Pace::Now => continue,
-                // A pause or seek can land while the sink waits for a sparse stream.
                 Pace::Wait(ns) => {
-                    tokio::time::sleep(
-                        std::time::Duration::from_nanos(ns).min(PROPERTY_POLL_INTERVAL),
-                    )
-                    .await;
+                    let deadline = tokio::time::sleep(std::time::Duration::from_nanos(ns));
+                    // a pause or a seek leaves Playing
+                    tokio::select! {
+                        () = deadline => {}
+                        _ = host.state.changed_from(PipelineState::Playing) => {}
+                    }
                 }
             }
         }

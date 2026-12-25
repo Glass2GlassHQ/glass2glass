@@ -42,6 +42,7 @@ pub mod capi;
 mod caps_probe;
 mod chapters;
 mod demux_probe;
+mod loops;
 mod picture_filters;
 mod playlist;
 mod render;
@@ -59,6 +60,7 @@ pub use g2g_plugins::ffmpegdec::Lowres;
 pub use g2g_plugins::glnv12::GlTarget;
 pub use g2g_plugins::software_render::SoftwareTarget;
 pub use g2g_plugins::uridecodebin::{PlaybinTrack as Track, PlaybinTrackChoice as TrackChoice};
+pub use loops::AbLoopError;
 pub use picture_filters::VideoFilterError;
 pub use playlist::{EntryId, EntryMedia, PlaylistEntry, PlaylistError};
 #[cfg(feature = "wgpu")]
@@ -78,6 +80,7 @@ use g2g_plugins::gpu::GpuContext;
 use g2g_plugins::vulkanvideo::{
     MultiCodecDecodeDevice, VulkanVideoDec, VulkanVideoError, VULKANVIDEODEC_METADATA,
 };
+use loops::{Loops, PlayedSpan};
 use picture_filters::{
     launch_chain, parse_filters, video_size_of, PictureFilter, VIDEO_PARAMS_PROBE,
 };
@@ -228,6 +231,8 @@ pub enum Property {
     ChapterList,
     // the index of the chapter time-pos is in, None before the first one
     Chapter,
+    LoopFile,
+    AbLoop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -255,6 +260,8 @@ pub enum PropertyChange {
     LoopPlaylist(bool),
     ChapterList(Arc<[Chapter]>),
     Chapter(Option<usize>),
+    LoopFile(bool),
+    AbLoop(Option<(Duration, Duration)>),
 }
 
 impl PropertyChange {
@@ -283,6 +290,8 @@ impl PropertyChange {
             PropertyChange::LoopPlaylist(_) => Property::LoopPlaylist,
             PropertyChange::ChapterList(_) => Property::ChapterList,
             PropertyChange::Chapter(_) => Property::Chapter,
+            PropertyChange::LoopFile(_) => Property::LoopFile,
+            PropertyChange::AbLoop(_) => Property::AbLoop,
         }
     }
 }
@@ -510,6 +519,7 @@ pub(crate) struct Shared {
     audio_levels: Mutex<Option<AudioLevels>>,
     tracks: Mutex<TrackCatalog>,
     chapters: Mutex<Arc<[Chapter]>>,
+    loops: Loops,
     hide_video: AtomicBool,
     // what time-pos shows from a seek request until its first frame is presented, as mpv's does
     seek_target: Mutex<Option<Duration>>,
@@ -709,6 +719,25 @@ impl Shared {
         *self.untaken_seeks.lock().expect("untaken seeks lock") = 0;
     }
 
+    fn request_seek(
+        &self,
+        seeks: &tokio::sync::mpsc::UnboundedSender<Duration>,
+        target: Duration,
+        shown: Duration,
+    ) -> Result<(), SeekError> {
+        *self.untaken_seeks.lock().expect("untaken seeks lock") += 1;
+        self.show_seek_target(shown);
+        // the playback thread is gone once the file ended, nothing is loaded then
+        seeks.send(target).map_err(|_| {
+            self.seek_landed();
+            SeekError::NoMedia
+        })
+    }
+
+    fn has_untaken_seek(&self) -> bool {
+        *self.untaken_seeks.lock().expect("untaken seeks lock") > 0
+    }
+
     fn seek_taken(&self) {
         let mut untaken = self.untaken_seeks.lock().expect("untaken seeks lock");
         // seek_landed can clear the count while a request is still queued
@@ -717,7 +746,7 @@ impl Shared {
 
     // a frame of an earlier seek must not end the display of a later seek's target
     pub(crate) fn latest_seek_landed(&self) -> bool {
-        let is_latest = *self.untaken_seeks.lock().expect("untaken seeks lock") == 0;
+        let is_latest = !self.has_untaken_seek();
         if is_latest {
             self.seek_landed();
         }
@@ -1135,6 +1164,8 @@ impl PlayerCore {
             progress: progress.clone(),
             seek: seek.clone(),
             initial_seek,
+            start: start.unwrap_or_default(),
+            seeks: seeks.clone(),
             seek_requests,
             stopping: stopping.clone(),
             shared: self.shared.clone(),
@@ -1226,6 +1257,7 @@ impl PlayerCore {
     fn forget_file(&self) {
         self.shared.set_track_list(Vec::new());
         self.shared.set_chapters(&[]);
+        self.shared.set_ab_loop(None);
         // mpv drops the tracks of sub-add on every load
         self.shared
             .subtitles
@@ -1387,17 +1419,7 @@ impl Player {
         if playback.seek.is_none() {
             return Err(SeekError::NotSeekable);
         }
-        *self
-            .shared
-            .untaken_seeks
-            .lock()
-            .expect("untaken seeks lock") += 1;
-        self.shared.show_seek_target(shown);
-        // the playback thread is gone once the file ended, nothing is loaded then
-        playback.seeks.send(target).map_err(|_| {
-            self.shared.seek_landed();
-            SeekError::NoMedia
-        })
+        self.shared.request_seek(&playback.seeks, target, shown)
     }
 
     /// Play faster or slower at the same pitch, 1.0 being normal. The change is a
@@ -1583,6 +1605,8 @@ impl Player {
             Property::PlaylistPos => PropertyChange::PlaylistPos(self.playlist_position()),
             Property::LoopPlaylist => PropertyChange::LoopPlaylist(self.loops_playlist()),
             Property::ChapterList => PropertyChange::ChapterList(self.shared.chapters()),
+            Property::LoopFile => PropertyChange::LoopFile(self.shared.loops.file()),
+            Property::AbLoop => PropertyChange::AbLoop(self.shared.loops.ab()),
             Property::Chapter => {
                 PropertyChange::Chapter(self.shared.chapter_at(self.shared.time_pos(progress)))
             }
@@ -1882,6 +1906,9 @@ struct PlaybackRun {
     progress: PipelineProgress,
     seek: Option<SeekController>,
     initial_seek: Option<SeekTicket>,
+    // where the run opens
+    start: Duration,
+    seeks: tokio::sync::mpsc::UnboundedSender<Duration>,
     seek_requests: tokio::sync::mpsc::UnboundedReceiver<Duration>,
     stopping: Arc<Mutex<PlaybackStop>>,
     shared: Arc<Shared>,
@@ -1975,6 +2002,8 @@ impl PlaybackRun {
             progress,
             seek,
             initial_seek,
+            start,
+            seeks,
             mut seek_requests,
             stopping,
             shared,
@@ -2017,6 +2046,7 @@ impl PlaybackRun {
             let mut pending_controls: Option<Pin<Box<dyn Future<Output = AudioControls> + '_>>> = None;
             let mut controls_changed = false;
             let mut declared_chapters: Vec<g2g_core::Chapter> = Vec::new();
+            let mut span_start = start;
             loop {
                 if controls_changed && pending_controls.is_none() {
                     controls_changed = false;
@@ -2029,11 +2059,33 @@ impl PlaybackRun {
                 let is_playing_entry = reports.active().is_some();
                 // an entry opened ahead stays prerolled until its turn
                 let paused = !is_playing_entry || shared.paused.load(Ordering::SeqCst);
+                let end = stream_ends.borrow_and_update().running_time_ns();
+                // a restart that plays nothing starts after the last frame, and would repeat without end
+                let plays_anything = end.is_none_or(|end_ns| end_ns > 0);
+                let restart = shared
+                    .loops
+                    .restart_at_end()
+                    .filter(|_| seek.is_some() && plays_anything);
+                let mut loop_jump = None;
                 if is_playing_entry {
-                    let end = stream_ends.borrow_and_update().running_time_ns();
+                    let settled = !paused && pending_seek.is_none() && !shared.has_untaken_seek();
                     let reached = seek.as_ref().is_some_and(SeekController::stream_ended);
-                    let settled = !paused && pending_seek.is_none();
-                    status.expect_end(settled.then(|| ends_at(&state, end, reached)).flatten());
+                    let end_at = settled.then(|| ends_at(&state, end, reached)).flatten();
+                    status.expect_end(end_at.filter(|_| restart.is_none()));
+                    if settled {
+                        let played = state.running_time_ns().map(|running_time_ns| PlayedSpan {
+                            start: span_start,
+                            running_time: Duration::from_nanos(running_time_ns),
+                            speed: shared.speed(),
+                        });
+                        loop_jump = shared.loops.next_jump(played, end_at.zip(restart));
+                    }
+                }
+                if let Some(jump) = loop_jump.filter(|jump| jump.at <= Instant::now()) {
+                    shared
+                        .request_seek(&seeks, jump.to, jump.to)
+                        .expect("this run has the receiver");
+                    loop_jump = None;
                 }
                 if filters_changed
                     && pending_filters.is_none()
@@ -2073,6 +2125,7 @@ impl PlaybackRun {
                         let user_seek = shared.seek_target.lock().expect("seek target lock");
                         if user_seek.is_none() {
                             paused_filter_position = None;
+                            span_start = position;
                             pending_seek = Some(seek_while_paused(&state, controller, shared.seek_at_speed(position)));
                         }
                     }
@@ -2088,6 +2141,7 @@ impl PlaybackRun {
                     }
                     _ = reports.activated(), if reports.is_held() => {}
                     Ok(()) = stream_ends.changed() => {}
+                    () = async { tokio::time::sleep_until(loop_jump.expect("guarded by is_some").at.into()).await }, if loop_jump.is_some() => {}
                     Some(message) = bus.recv() => match message {
                         BusMessage::Level { element, peak_db, rms_db, .. } if is_playing_entry => {
                             let mut levels = shared.audio_levels.lock().expect("audio levels lock");
@@ -2119,6 +2173,7 @@ impl PlaybackRun {
                     Some(position) = seek_requests.recv(), if paused_filter_position.is_none() || pending_filters.is_none() => {
                         let controller = seek.as_ref().expect("seek() refuses media that cannot seek");
                         paused_filter_position = None;
+                        span_start = position;
                         awaiting_audio_resume = false;
                         pending_seek = Some(seek_while_paused(&state, controller, shared.seek_at_speed(position)));
                         shared.seek_taken();
@@ -2149,12 +2204,12 @@ impl PlaybackRun {
                             shared.latest_seek_landed();
                         }
                         shared.report_progress(&progress);
-                        if seek.is_some() && progress.position().is_some() {
+                        if seek.is_some() && restart.is_none() && progress.position().is_some() {
                             status.expect_remaining(shared.remaining(&progress));
                         }
                         let parked_at_end = seek.as_ref().is_some_and(SeekController::stream_ended);
                         let follows = shared.entry_follows.load(Ordering::SeqCst);
-                        if parked_at_end && !follows && paused_filter_position.is_none() && !shared.eof_reached.load(Ordering::SeqCst) {
+                        if parked_at_end && !follows && restart.is_none() && paused_filter_position.is_none() && !shared.eof_reached.load(Ordering::SeqCst) {
                             shared.reach_end(&state);
                         }
                     }
