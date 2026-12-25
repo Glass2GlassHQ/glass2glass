@@ -6,41 +6,4 @@
 # CI job verifies nothing until the next publish. This list is what still holds
 # a break to a deliberate act during that window, and it is the raw material for
 # the release notes when the bump ships.
-auto_trait_impl_removed: type NamedTensor is no longer RefUnwindSafe
-auto_trait_impl_removed: type NamedTensor is no longer UnwindSafe
-auto_trait_impl_removed: type OwnedDmaBuf is no longer RefUnwindSafe
-auto_trait_impl_removed: type OwnedDmaBuf is no longer UnwindSafe
-auto_trait_impl_removed: type PipelineProgress is no longer RefUnwindSafe
-auto_trait_impl_removed: type PipelineProgress is no longer UnwindSafe
-auto_trait_impl_removed: type TensorMeta is no longer RefUnwindSafe
-auto_trait_impl_removed: type TensorMeta is no longer UnwindSafe
-constructible_struct_adds_field: field CopyPlan.device_fallbacks
-constructible_struct_adds_field: field ElementDesc.derive_output
-constructible_struct_adds_field: field ElementLatency.age_at_process
-constructible_struct_adds_field: field NamedTensor.row_nodes
-constructible_struct_adds_field: field PrimaryStream.encrypted
-constructible_struct_adds_field: field PrimaryStream.has_tile_grid
-constructible_struct_adds_field: field StageVisit.age_ns
-constructible_struct_adds_field: field UriFanout.other_sources
-derive_trait_impl_removed: type NamedTensor no longer derives PartialEq
-derive_trait_impl_removed: type TensorMeta no longer derives PartialEq
-enum_discriminants_undefined_variant_fields: enum RawVideoFormat
-enum_discriminants_undefined_variant_fields: enum WireError
-enum_marked_non_exhaustive: enum Reconfigure
-enum_no_repr_variant_discriminant_changed: variant ByteStreamEncoding::Dtls 19 -> 18
-enum_no_repr_variant_discriminant_changed: variant ByteStreamEncoding::Iv8 20 -> 19
-enum_no_repr_variant_discriminant_changed: variant ByteStreamEncoding::Rtcp 17 -> 16
-enum_no_repr_variant_discriminant_changed: variant ByteStreamEncoding::Srtcp 18 -> 17
-enum_no_repr_variant_discriminant_changed: variant ByteStreamEncoding::Srtp 16 -> 15
-enum_variant_added: variant CopyPolicy:DenyDeviceFallback
-enum_variant_added: variant GraphNodeRef:Duplex
-enum_variant_added: variant NodeConstraint:Duplex
-enum_variant_added: variant NodeKind:Duplex
-enum_variant_added: variant Reconfigure:InvalidateReferences
-enum_variant_missing: variant ByteStreamEncoding::Rtp
-inherent_method_missing: g2g_core::runtime::PipelineProgress::set_position
-inherent_method_missing: g2g_core::runtime::Registry::register_uri_scheme
-inherent_method_missing: g2g_core::runtime::Registry::uri_scheme_element
-method_parameter_count_changed: g2g_core::QosTracker::judge_frame takes 4 parameters
-method_parameter_count_changed: g2g_core::qos::QosTracker::judge_frame takes 4 parameters
-method_parameter_count_changed: g2g_core::runtime::ElementProbe::record_visit takes 4 parameters
+

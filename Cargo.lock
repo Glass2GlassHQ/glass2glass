@@ -4724,7 +4724,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-bridge"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "cc",
  "g2g-core",
@@ -4735,7 +4735,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-capi"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "g2g-core",
  "g2g-plugins",
@@ -4743,7 +4743,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-core"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "arc-swap",
  "loom",
@@ -4756,7 +4756,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-desktop"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aes 0.8.4",
  "dirs",
@@ -4790,7 +4790,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-mcu"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "embedded-hal 1.0.0",
  "g2g-core",
@@ -4800,7 +4800,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-mcugen"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "serde",
  "serde_yaml",
@@ -4808,7 +4808,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-ml"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "burn",
  "executorch",
@@ -4825,7 +4825,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-player"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "g2g-core",
  "g2g-plugins",
@@ -4836,7 +4836,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-plugin"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "async-ffi",
  "g2g-core",
@@ -4844,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-plugins"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "ab_glyph",
  "aes 0.8.4",
@@ -5000,7 +5000,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-pyapi"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "g2g-core",
  "g2g-plugins",
@@ -5010,7 +5010,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-python"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "g2g-core",
  "g2g-ml",
@@ -5022,7 +5022,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-uniffi"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "g2g-core",
  "g2g-plugins",
@@ -5033,7 +5033,7 @@ dependencies = [
 
 [[package]]
 name = "g2g-wayland-display"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "g2g-core",
  "g2g-plugins",
@@ -14932,7 +14932,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.21.0"
+version = "0.22.0"
 
 [[package]]
 name = "xxhash-rust"
