@@ -218,6 +218,7 @@ frames back and encodes them with libx264.
 
 Use wgpu for GPU transforms, compositing, overlays, and presentation.
 `wgpuupload` and `wgpudownload` cross the system/GPU boundary.
+`vulkandownload` does the same for the raw images of `vulkanvideodec`.
 `wgpucolorconvert` and `wgpucompositor` process frames on the GPU. A texture
 belongs to its creating device, so embedded renderers and texture producers
 share a device to hand off frames in place.

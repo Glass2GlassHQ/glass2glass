@@ -36,6 +36,10 @@ windows = { version = "0.62", features = ["Win32_Media"] }
 [dev-dependencies]
 pollster = "0.4"
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+glow = "0.17"
+khronos-egl = { version = "6", features = ["dynamic"] }
+
 [lints]
 workspace = true
 

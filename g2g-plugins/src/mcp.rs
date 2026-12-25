@@ -2116,7 +2116,7 @@ fn snapshot_png(captured: &CapturedFrame, element: &str) -> Result<SnapshotImage
     };
     let Some(pixels) = captured.pixels.as_deref() else {
         return Err(format!(
-            "the frame reaching `{element}` is in {} memory: insert that domain's download element (cudadownload, wgpudownload) ahead of it",
+            "the frame reaching `{element}` is in {} memory: insert that domain's download element (cudadownload, wgpudownload, vulkandownload) ahead of it",
             captured.memory
         ));
     };

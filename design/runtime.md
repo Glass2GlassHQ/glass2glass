@@ -1128,6 +1128,14 @@ draw. The renderer keeps a frame until a GL fence reports its draw calls done, a
 the decoder writes into an image again once no frame uses it. A picture that was
 never drawn leaves its semaphore signalled, so the next write gets a new one.
 
+`Player::with_gl_decode` builds a player on `open_for_gl`. Its `playervideosink`
+accepts `VulkanTexture` as well as System memory. Its registry has one
+`vulkanvideodec` entry, whose sink template is the opened device's codecs and
+sizes, so `decodebin` picks a CPU decoder for any other stream. When the device
+does not open, the player logs the reason and decodes on the CPU. Picture filters
+start with a `vulkandownload`, and the software renderer reads the frame back
+before it draws one.
+
 `g2g_player.h` exposes these controls and events through version 1 of the
 player's C ABI. The player handle owns playback and the current event's error
 text. Any thread can call into it while one thread waits for events, and an

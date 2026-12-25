@@ -56,6 +56,7 @@ cargo check -p g2g-plugins --no-default-features
 | `HipConvertScale` (`hipconvertscale`: format conversion, scaling and `video-direction` rotation on HIP, including planar and float RGB for model input; `hipconvert` and `hipscale` do one of the two) | `hip` | Linux + ROCm (libamdhip64, libhiprtc) or Windows + the HIP SDK (amdhip64, hiprtc), or NVIDIA on either (CUDA driver, nvrtc) |
 | `HipCompositor` (`hipcompositor`: picture-in-picture and grids of Hip inputs in any `hipconvertscale` format, on the GPU) | `hip` | Linux + ROCm (libamdhip64, libhiprtc) or Windows + the HIP SDK (amdhip64, hiprtc), or NVIDIA on either (CUDA driver, nvrtc) |
 | `WgpuDownload` (`wgpudownload`: wgpu texture or buffer to System), `WgpuUpload` (`wgpuupload`: System to wgpu buffer) | `wgpu-sink` | wgpu adapter |
+| `VulkanDownload` (`vulkandownload`: Vulkan image to System) | `vulkan-video` | Linux or Windows + a Vulkan Video decoder |
 | `WgpuBayer2Rgb` (`wgpubayer2rgb`: system-memory Bayer to an RGBA wgpu texture, the same output as `bayer2rgb`) | `wgpu-sink` | wgpu adapter |
 | `CudaGlSink` (CUDA-GL present), `CudaKmsSink` (CUDA-GL on KMS) | `cuda-gl`, `cuda-kms` | Linux + NVIDIA + EGL + GL (+ libdrm for KMS) |
 | `CudaToWgpu` / `WgpuToCuda` (zero-copy bridge) | `cuda-wgpu` | Linux + NVIDIA + Vulkan |

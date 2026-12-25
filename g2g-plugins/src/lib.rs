@@ -2638,6 +2638,11 @@ pub mod sharedplanes;
     any(target_os = "linux", target_os = "windows"),
     feature = "vulkan-video"
 ))]
+pub mod vulkandownload;
+#[cfg(all(
+    any(target_os = "linux", target_os = "windows"),
+    feature = "vulkan-video"
+))]
 pub mod vulkanvideo;
 
 // HDR10 mastering metadata wgpusink sends to a Vulkan surface it configured with an HDR colour space

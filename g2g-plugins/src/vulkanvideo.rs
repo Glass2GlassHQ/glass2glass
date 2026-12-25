@@ -71,6 +71,14 @@ impl VulkanVideoCodec {
         }
     }
 
+    fn video_codec(self) -> VideoCodec {
+        match self {
+            Self::H264 => VideoCodec::H264,
+            Self::H265 => VideoCodec::H265,
+            Self::Av1 => VideoCodec::Av1,
+        }
+    }
+
     fn codec_operation(self) -> vk::VideoCodecOperationFlagsKHR {
         match self {
             Self::H264 => vk::VideoCodecOperationFlagsKHR::DECODE_H264,
@@ -3930,6 +3938,15 @@ impl MultiCodecDecodeDevice {
 
     pub fn gpu_context(&self) -> crate::gpu::GpuContext {
         self.device.gpu_context()
+    }
+
+    pub fn input_caps(&self) -> CapsSet {
+        CapsSet::from_alternatives(
+            self.codec_caps
+                .iter()
+                .map(|(codec, caps)| decodable_caps(codec.video_codec(), caps))
+                .collect(),
+        )
     }
 
     pub fn for_codec(&self, codec: VulkanVideoCodec) -> Option<VulkanVideoDevice> {
@@ -11235,6 +11252,26 @@ fn coded_extent_caps(input: &Caps) -> Caps {
     }
 }
 
+fn decodable_caps(codec: VideoCodec, caps: &VulkanVideoDecodeCaps) -> Caps {
+    let (min_width, min_height) = caps.min_coded_extent;
+    let (max_width, max_height) = caps.max_coded_extent;
+    Caps::CompressedVideo {
+        codec,
+        width: Dim::Range {
+            min: min_width,
+            max: max_width,
+        },
+        height: Dim::Range {
+            min: min_height,
+            max: max_height,
+        },
+        framerate: Rate::Any,
+        colorimetry: g2g_core::Colorimetry::UNKNOWN,
+        pixel_aspect: g2g_core::PixelAspect::Any,
+        alignment: g2g_core::BitstreamAlignment::Unspecified,
+    }
+}
+
 impl VulkanVideoDec {
     fn input_caps_set() -> CapsSet {
         CapsSet::from_alternatives(
@@ -11266,23 +11303,7 @@ impl VulkanVideoDec {
                 continue;
             };
             let (_, caps) = &selected.codec_caps[0];
-            let (min_width, min_height) = caps.min_coded_extent;
-            let (max_width, max_height) = caps.max_coded_extent;
-            alternatives.push(Caps::CompressedVideo {
-                codec,
-                width: Dim::Range {
-                    min: min_width,
-                    max: max_width,
-                },
-                height: Dim::Range {
-                    min: min_height,
-                    max: max_height,
-                },
-                framerate: Rate::Any,
-                colorimetry: g2g_core::Colorimetry::UNKNOWN,
-                pixel_aspect: g2g_core::PixelAspect::Any,
-                alignment: g2g_core::BitstreamAlignment::Unspecified,
-            });
+            alternatives.push(decodable_caps(codec, caps));
         }
         (!alternatives.is_empty()).then(|| CapsSet::from_alternatives(alternatives))
     }
@@ -11933,6 +11954,8 @@ impl VulkanVideoDec {
                     let owner = VulkanImageOwner {
                         texture: tex,
                         device: device.raw_device.clone(),
+                        wgpu_device: device.wgpu_device.clone(),
+                        wgpu_queue: device.wgpu_queue.clone(),
                     };
                     MemoryDomain::VulkanTexture(g2g_core::memory::OwnedVulkanTexture::new(
                         ash::vk::Handle::as_raw(owner.image()),
@@ -11980,6 +12003,8 @@ impl VulkanVideoDec {
 pub struct VulkanImageOwner {
     texture: wgpu::Texture,
     device: ash::Device,
+    wgpu_device: wgpu::Device,
+    wgpu_queue: wgpu::Queue,
 }
 
 impl core::fmt::Debug for VulkanImageOwner {
@@ -12018,6 +12043,18 @@ impl VulkanImageOwner {
     /// The device the image lives on.
     pub fn device(&self) -> &ash::Device {
         &self.device
+    }
+
+    pub(crate) fn read_back(
+        &self,
+        picture_size: (u32, u32),
+    ) -> Result<alloc::vec::Vec<u8>, G2gError> {
+        crate::gpu::read_picture(
+            &self.wgpu_device,
+            &self.wgpu_queue,
+            &self.texture,
+            picture_size,
+        )
     }
 
     /// The wgpu texture wrapping the same image.

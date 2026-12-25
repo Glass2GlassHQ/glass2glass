@@ -5,12 +5,18 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
+#[cfg(feature = "vulkan-video")]
+use g2g_core::memory::SystemSlice;
 use g2g_core::meta::HdrStaticMeta;
+#[cfg(feature = "vulkan-video")]
+use g2g_core::MemoryDomain;
 use g2g_core::{Caps, Frame, G2gError};
 use g2g_plugins::assrender::AssTarget;
 use g2g_plugins::glnv12::{GlTarget, GlVideoRenderer};
 use g2g_plugins::pngenc::png_of_rgba;
 use g2g_plugins::software_render::{SoftwareTarget, SoftwareVideoRenderer};
+#[cfg(feature = "vulkan-video")]
+use g2g_plugins::vulkandownload::read_vulkan_texture;
 use g2g_plugins::{display_size, FilledRectangle, OverlayImage, ViewportRectangle};
 
 use crate::picture_filters::video_size_of;
@@ -116,7 +122,17 @@ impl FrameFeed {
         let frame = &self.current.as_ref().ok_or(G2gError::NotConfigured)?.frame;
         renderer.set_stream_peak_nits(stream_peak_nits(frame));
         renderer.set_scale_method(self.shared.scaling.method());
-        let picture = renderer.draw(&frame.domain, target)?;
+        #[cfg(feature = "vulkan-video")]
+        let read_back = match &frame.domain {
+            MemoryDomain::VulkanTexture(texture) => {
+                let bytes = read_vulkan_texture(texture)?.into_boxed_slice();
+                Some(MemoryDomain::System(SystemSlice::from_boxed(bytes)))
+            }
+            _ => None,
+        };
+        #[cfg(not(feature = "vulkan-video"))]
+        let read_back = None;
+        let picture = renderer.draw(read_back.as_ref().unwrap_or(&frame.domain), target)?;
         SoftwareVideoRenderer::draw_rectangles(&self.overlay_in_target(picture), target);
         if let Some(subtitles) = self.subtitles_in_target(picture) {
             SoftwareVideoRenderer::draw_image(subtitles, target);
@@ -534,6 +550,14 @@ mod wgpu_target {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "openh264",
+    feature = "vulkan-video"
+))]
+mod gl_decode_tests;
 
 #[cfg(test)]
 mod tests {

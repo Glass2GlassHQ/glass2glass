@@ -18,9 +18,7 @@ use g2g_core::{
     MemoryDomain, OutputSink, PipelinePacket,
 };
 
-use crate::gpu::{
-    gpu_err, read_rgba_texture_dq, read_texture_plane, WgpuNv12Texture, WgpuTextureKeepAlive,
-};
+use crate::gpu::{read_picture, WgpuNv12Texture, WgpuTextureKeepAlive};
 use crate::pixel::{tight_frame, RawVideoGeometry};
 
 #[derive(Debug, Default)]
@@ -45,46 +43,16 @@ fn download_texture(owned: &OwnedWgpuTexture) -> Result<Vec<u8>, G2gError> {
     let any = owner.as_any();
     let picture = (owned.width, owned.height);
     if let Some(k) = any.downcast_ref::<WgpuTextureKeepAlive>() {
-        return read_texture_dq(k.device(), k.queue(), k.texture(), picture);
+        return read_picture(k.device(), k.queue(), k.texture(), picture);
     }
     if let Some(k) = any.downcast_ref::<WgpuNv12Texture>() {
-        return read_texture_dq(k.device(), k.queue(), k.texture(), picture);
+        return read_picture(k.device(), k.queue(), k.texture(), picture);
     }
     #[cfg(all(target_os = "android", feature = "mediacodec-wgpu"))]
     if let Some(k) = any.downcast_ref::<crate::mediacodec_wgpu::WgpuRgbaTexture>() {
         return crate::mediacodec_wgpu::readback_rgba_texture(k);
     }
     Err(unreadable(MemoryDomainKind::WgpuTexture, owner))
-}
-
-// a two-plane texture may be even-rounded past an odd picture, so the planes
-// are read at the picture size, which is the tight NV12 / P010 layout
-fn read_texture_dq(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    texture: &wgpu::Texture,
-    (picture_width, picture_height): (u32, u32),
-) -> Result<Vec<u8>, G2gError> {
-    let format = texture.format();
-    let Some(planes) = format.planes() else {
-        return read_rgba_texture_dq(device, queue, texture);
-    };
-    let mut out = Vec::new();
-    for plane in 0..planes {
-        let aspect = wgpu::TextureAspect::from_plane(plane).ok_or_else(|| gpu_err(()))?;
-        let bpp = format
-            .block_copy_size(Some(aspect))
-            .ok_or_else(|| gpu_err(()))?;
-        let (x_factor, y_factor) = format.subsampling_factors(Some(plane));
-        let region = crate::gpu::whole_texture(
-            picture_width.div_ceil(x_factor),
-            picture_height.div_ceil(y_factor),
-        );
-        out.extend(read_texture_plane(
-            device, queue, texture, aspect, region, bpp,
-        )?);
-    }
-    Ok(out)
 }
 
 fn download_buffer(

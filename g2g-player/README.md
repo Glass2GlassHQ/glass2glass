@@ -134,8 +134,21 @@ let (player, context) = Player::with_gpu_decode()?;
 let mut render = WgpuRenderContext::new(&player, context.clone());
 ```
 
+On Linux, `Player::with_gl_decode` does the same for `GlRenderContext`. It decodes
+on the GPU the current OpenGL context draws with, so call it on the render thread.
+
+```rust
+// SAFETY: the OpenGL context is current on this thread.
+let player = unsafe { Player::with_gl_decode(|name| get_proc_address(name)) };
+let mut render = GlRenderContext::new(&player, |name| get_proc_address(name));
+```
+
+The OpenGL driver needs `GL_EXT_memory_object_fd` and `GL_EXT_semaphore_fd`. Without
+them, or without a Vulkan Video decoder on that GPU, the player logs a warning and
+decodes on the CPU.
+
 While picture filters are set, the decoded textures are read back to system
-memory in front of them.
+memory in front of them. `GlRenderContext::screenshot` reads the picture back too.
 
 ## HDR video
 

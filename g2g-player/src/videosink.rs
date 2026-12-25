@@ -31,6 +31,9 @@ pub(crate) const SYSTEM_FRAMES: DomainSet = DomainSet::only(MemoryDomainKind::Sy
 #[cfg(feature = "vulkan-video")]
 pub(crate) const GPU_OR_SYSTEM_FRAMES: DomainSet =
     DomainSet::only(MemoryDomainKind::WgpuTexture).with(MemoryDomainKind::System);
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+pub(crate) const GL_SHARED_OR_SYSTEM_FRAMES: DomainSet =
+    DomainSet::only(MemoryDomainKind::VulkanTexture).with(MemoryDomainKind::System);
 
 pub(crate) const PLAYER_VIDEO_SINK_METADATA: ElementMetadata = ElementMetadata::new(
     "Player video sink",
@@ -286,7 +289,9 @@ impl AsyncElement for PlayerVideoSink {
                     }
                     let converting = Instant::now();
                     let caps = match &frame.domain {
-                        MemoryDomain::WgpuTexture(_) => caps.clone(),
+                        MemoryDomain::WgpuTexture(_) | MemoryDomain::VulkanTexture(_) => {
+                            caps.clone()
+                        }
                         domain => {
                             // the render contexts run on the host's UI thread, so they only upload
                             let bytes = domain.require_system_slice(PLAYER_VIDEO_SINK)?;

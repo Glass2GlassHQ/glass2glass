@@ -1395,7 +1395,7 @@ The same copy backs the `VulkanTexture` output domain: the frame carries the raw
 keep-alive downcasts to `VulkanImageOwner` for the `ash` device and the wgpu
 texture that owns the image, so a Vulkan-native consumer such as an encoder or
 presenter reads the picture where the decoder left it, idle in
-`SHADER_READ_ONLY_OPTIMAL`.
+`SHADER_READ_ONLY_OPTIMAL`. `vulkandownload` reads it back to system memory.
 
 ### Texture layouts
 

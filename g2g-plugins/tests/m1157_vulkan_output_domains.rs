@@ -17,6 +17,7 @@
 use g2g_core::memory::MemoryDomainKind;
 use g2g_core::MemoryDomain;
 use g2g_plugins::gpu::WgpuNv12Texture;
+use g2g_plugins::vulkandownload::read_vulkan_texture;
 use g2g_plugins::vulkanvideo::VulkanImageOwner;
 
 mod vulkan_nv12_common;
@@ -91,6 +92,11 @@ fn vulkan_texture_domain_hands_out_the_raw_image() {
         assert!(
             bytes == reference[i],
             "frame {i}: raw image differs from the system NV12 decode"
+        );
+        let downloaded = read_vulkan_texture(owned).expect("read back");
+        assert!(
+            downloaded == reference[i],
+            "frame {i}: the picture vulkandownload reads back differs"
         );
     }
 }

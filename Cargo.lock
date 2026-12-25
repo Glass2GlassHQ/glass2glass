@@ -4829,6 +4829,8 @@ version = "0.22.0"
 dependencies = [
  "g2g-core",
  "g2g-plugins",
+ "glow",
+ "khronos-egl",
  "pollster",
  "tokio",
  "wgpu",

@@ -2,7 +2,34 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "openh264",
+    feature = "vulkan-video"
+))]
+extern crate alloc;
+
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "openh264",
+    feature = "vulkan-video"
+))]
+#[path = "../../g2g-plugins/src/egl_library.rs"]
+mod egl_library;
+#[cfg(all(
+    test,
+    target_os = "linux",
+    feature = "openh264",
+    feature = "vulkan-video"
+))]
+#[path = "../../g2g-plugins/src/headlessgl.rs"]
+mod headlessgl;
+
 use std::collections::VecDeque;
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+use std::ffi::c_void;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -26,6 +53,11 @@ use g2g_core::runtime::{
 };
 use g2g_core::segment::Seek;
 use g2g_core::state::PipelineState;
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+use g2g_core::{
+    g2g_warn, runtime::ElementFactory, runtime::RankOverride, CapsSet, PadDirection, PadTemplate,
+    PadTemplates,
+};
 use g2g_core::{Bus, BusMessage, Caps, TagList};
 use g2g_plugins::clock::WallClock;
 use g2g_plugins::edl::{parse_edl_uri, EdlError};
@@ -97,6 +129,8 @@ use run_reports::RunReports;
 use scaling::PictureScaling;
 use stream_end::{insert_end_probes, StreamEnds};
 use subtitles::Subtitles;
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+use videosink::GL_SHARED_OR_SYSTEM_FRAMES;
 #[cfg(feature = "vulkan-video")]
 use videosink::GPU_OR_SYSTEM_FRAMES;
 use videosink::{
@@ -1003,9 +1037,28 @@ fn image_sequence_graph(
     Ok(graph)
 }
 
+#[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+fn registry_with_gl_decoder(decodable: CapsSet) -> Registry {
+    const DECODER: &str = "vulkanvideodec";
+    let mut registry = default_registry();
+    // the default entry takes every codec that any GPU of the machine decodes
+    if registry.override_rank(DECODER, RankOverride::Excluded) {
+        let mut templates = VulkanVideoDec::pad_templates();
+        templates.retain(|template| template.direction == PadDirection::Source);
+        templates.push(PadTemplate::sink(decodable));
+        registry.register(
+            ElementFactory::new(DECODER, templates, |_| Box::new(VulkanVideoDec::new()))
+                .produces(MemoryDomainKind::VulkanTexture)
+                .hardware(),
+        );
+    }
+    registry
+}
+
 impl Player {
     pub fn new() -> Self {
         Self::with_video_sink(
+            default_registry(),
             || Box::new(PlayerVideoSink::new(unconnected_reports(), SYSTEM_FRAMES)),
             #[cfg(feature = "vulkan-video")]
             None,
@@ -1018,6 +1071,7 @@ impl Player {
         // wgpu textures bind only to the device that made them, so the host renders with this context
         let context = device.gpu_context();
         let player = Self::with_video_sink(
+            default_registry(),
             || {
                 Box::new(PlayerVideoSink::new(
                     unconnected_reports(),
@@ -1029,11 +1083,42 @@ impl Player {
         Ok((player, context))
     }
 
+    /// The player decodes on the GPU the current OpenGL context draws with, and
+    /// [`GlRenderContext`] draws those pictures without a copy through system
+    /// memory. Without such a decoder it logs a warning and decodes on the CPU.
+    ///
+    /// # Safety
+    /// The GL context `get_proc_address` resolves entry points for must be current.
+    #[cfg(all(target_os = "linux", feature = "vulkan-video"))]
+    pub unsafe fn with_gl_decode(get_proc_address: impl Fn(&str) -> *const c_void) -> Self {
+        // SAFETY: forwarded from the caller.
+        let device = match unsafe { MultiCodecDecodeDevice::open_for_gl(get_proc_address) } {
+            Ok(device) => device,
+            Err(error) => {
+                g2g_warn!(
+                    Target::category("g2g-player"),
+                    "video is decoded on the CPU: {error}"
+                );
+                return Self::new();
+            }
+        };
+        Self::with_video_sink(
+            registry_with_gl_decoder(device.input_caps()),
+            || {
+                Box::new(PlayerVideoSink::new(
+                    unconnected_reports(),
+                    GL_SHARED_OR_SYSTEM_FRAMES,
+                ))
+            },
+            Some(Arc::new(device)),
+        )
+    }
+
     fn with_video_sink(
+        mut registry: Registry,
         build: fn() -> Box<dyn DynAsyncElement>,
         #[cfg(feature = "vulkan-video")] decode_device: Option<Arc<MultiCodecDecodeDevice>>,
     ) -> Self {
-        let mut registry = default_registry();
         registry.register_launch(LaunchFactory::of::<PlayerVideoSink>(
             PLAYER_VIDEO_SINK,
             build,
@@ -2002,6 +2087,7 @@ async fn install_picture_filters(
         // picture filters read system memory
         let chain = match decoded.memory {
             MemoryDomainKind::WgpuTexture => format!("wgpudownload ! {chain}"),
+            MemoryDomainKind::VulkanTexture => format!("vulkandownload ! {chain}"),
             _ => chain,
         };
         parse_chain(registry, &chain)

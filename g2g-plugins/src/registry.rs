@@ -483,6 +483,7 @@ fn container_muxer_provider(container: &Caps) -> Option<&'static [&'static str]>
 #[cfg(any(
     all(any(target_os = "linux", windows), feature = "cuda"),
     all(target_os = "linux", feature = "dmabuf-wgpu"),
+    all(any(target_os = "linux", windows), feature = "vulkan-video"),
     feature = "wgpu-sink"
 ))]
 fn domain_converter(
@@ -542,6 +543,17 @@ fn domain_converter(
     ) {
         return Some(g2g_core::runtime::GraphNode::element(
             crate::wgpudownload::WgpuDownload::new(),
+        ));
+    }
+    #[cfg(all(any(target_os = "linux", windows), feature = "vulkan-video"))]
+    if (from, to)
+        == (
+            g2g_core::MemoryDomainKind::VulkanTexture,
+            g2g_core::MemoryDomainKind::System,
+        )
+    {
+        return Some(g2g_core::runtime::GraphNode::element(
+            crate::vulkandownload::VulkanDownload::new(),
         ));
     }
     #[cfg(feature = "wgpu-sink")]
@@ -612,6 +624,7 @@ pub fn default_registry() -> Registry {
     #[cfg(any(
         all(any(target_os = "linux", windows), feature = "cuda"),
         all(target_os = "linux", feature = "dmabuf-wgpu"),
+        all(any(target_os = "linux", windows), feature = "vulkan-video"),
         feature = "wgpu-sink"
     ))]
     reg.set_domain_converter(domain_converter);
@@ -3779,6 +3792,7 @@ pub static FEATURE_GATED_ELEMENTS: &[FeatureGatedElement] = &{
         "rav1ddec" => "rav1d";
         "dav2ddec" => "dav2d";
         "vulkanvideodec" => "vulkan-video";
+        "vulkandownload" => "vulkan-video";
         "rtspsrc" => "rtsp";
         "rtspsrcn" => "rtsp";
         "onvifsrc" => "onvif";
@@ -5169,6 +5183,10 @@ fn register_feature_gated(reg: &mut Registry) {
     reg.register_launch(LaunchFactory::new("wgpudownload", Vec::new(), || {
         Box::new(crate::wgpudownload::WgpuDownload::new())
     }));
+    #[cfg(all(any(target_os = "linux", windows), feature = "vulkan-video"))]
+    reg.register_launch(LaunchFactory::new("vulkandownload", Vec::new(), || {
+        Box::new(crate::vulkandownload::VulkanDownload::new())
+    }));
     // A system frame into a GPU-resident wgpu buffer.
     #[cfg(feature = "wgpu-sink")]
     reg.register_launch(LaunchFactory::new("wgpuupload", Vec::new(), || {
@@ -5229,7 +5247,7 @@ fn register_feature_gated(reg: &mut Registry) {
             Box::new(crate::glsink::GlSink::new())
         })
         .with_usable(|| {
-            crate::egl_library::installed()?;
+            crate::egl_library::load()?;
             crate::waylanddisplay::compositor_reachable()
         })
         .with_experimental(),

@@ -18,8 +18,3 @@ pub(crate) fn load() -> Result<Egl, String> {
     unsafe { Egl::load_required_from_filename(LIBEGL) }
         .map_err(|error| alloc::format!("{LIBEGL} with EGL 1.5 is not installed: {error}"))
 }
-
-#[cfg(feature = "gl-sink")]
-pub(crate) fn installed() -> Result<(), String> {
-    load().map(|_| ())
-}

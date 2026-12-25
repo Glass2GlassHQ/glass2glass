@@ -496,6 +496,36 @@ pub(crate) fn read_rgba_texture_dq(
     )
 }
 
+#[cfg(any(feature = "wgpu-sink", feature = "vulkan-video"))]
+pub(crate) fn read_picture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    (picture_width, picture_height): (u32, u32),
+) -> Result<alloc::vec::Vec<u8>, G2gError> {
+    let format = texture.format();
+    let Some(planes) = format.planes() else {
+        return read_rgba_texture_dq(device, queue, texture);
+    };
+    let mut out = alloc::vec::Vec::new();
+    for plane in 0..planes {
+        let aspect = wgpu::TextureAspect::from_plane(plane).ok_or_else(|| gpu_err(()))?;
+        let bpp = format
+            .block_copy_size(Some(aspect))
+            .ok_or_else(|| gpu_err(()))?;
+        let (x_factor, y_factor) = format.subsampling_factors(Some(plane));
+        // two-plane textures can be one texel larger than an odd-sized picture
+        let region = whole_texture(
+            picture_width.div_ceil(x_factor),
+            picture_height.div_ceil(y_factor),
+        );
+        out.extend(read_texture_plane(
+            device, queue, texture, aspect, region, bpp,
+        )?);
+    }
+    Ok(out)
+}
+
 pub fn whole_texture(width: u32, height: u32) -> CropRectangle {
     CropRectangle {
         left: 0,
