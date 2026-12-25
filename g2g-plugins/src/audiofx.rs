@@ -242,14 +242,18 @@ macro_rules! sample_filter_hooks {
 }
 pub(crate) use sample_filter_hooks;
 
-// rounds half away from zero (core has no f64::round), then clamps into the i16 range
-pub(crate) fn saturate_i16(value: f64) -> i16 {
-    let rounded = if value >= 0.0 {
+pub(crate) fn round_half_away(value: f64) -> f64 {
+    // core has no f64::round
+    let past_half = if value >= 0.0 {
         value + 0.5
     } else {
         value - 0.5
     };
-    rounded.clamp(i16::MIN as f64, i16::MAX as f64) as i16
+    past_half as i64 as f64
+}
+
+pub(crate) fn saturate_i16(value: f64) -> i16 {
+    round_half_away(value).clamp(i16::MIN as f64, i16::MAX as f64) as i16
 }
 
 /// Hold a mixed sample inside full scale. gst's `audiochannelmix` and `stereo`

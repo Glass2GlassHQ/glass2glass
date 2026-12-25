@@ -6,6 +6,8 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3428: `volume` and `scaletempo` take every PCM format.
+
 ## 0.21.0
 
 - M3427: `wgpusink` shows its first frame in about 0.7 s on Windows instead of 2 s.

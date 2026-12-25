@@ -25,11 +25,9 @@
 //! is buffered. Reverse playback (a negative rate) is out of scope and is
 //! forwarded the same untouched way.
 //!
-//! Interleaved `PcmS16Le` / `PcmF32Le` only, matching gst's format set minus
-//! F64LE. Anything else is refused in negotiation so `audioconvert` is placed
-//! ahead. The stretch itself runs on an f32 copy of the queue, so the s16 path
-//! is not bit-identical to gst's fixed-point arithmetic. CPU-only, `no_std`
-//! baseline.
+//! Every interleaved PCM format is taken, where gst takes S16, F32 and F64. The
+//! stretch itself runs on an f32 copy of the queue, so the s16 path is not
+//! bit-identical to gst's fixed-point arithmetic. CPU-only, `no_std` baseline.
 
 use core::future::Future;
 use core::pin::Pin;
@@ -48,7 +46,9 @@ use g2g_core::{
     ANY_CHANNELS, ANY_SAMPLE_RATE,
 };
 
-use crate::audioconvert::{drop_incomplete_frame, read_sample, samples_to_ns, write_sample};
+use crate::audioconvert::{
+    drop_incomplete_frame, read_sample, samples_to_ns, write_sample, RAW_AUDIO_FORMATS,
+};
 use crate::pcm_passthrough;
 
 /// gst `scaletempo`'s default `stride`, the length of one output stride.
@@ -71,10 +71,6 @@ const DEFAULT_SEARCH_TEXT: &str = "14";
 const RATE_PASSTHROUGH_EPSILON: f64 = 1e-6;
 
 const MILLISECONDS_PER_SECOND: f64 = 1000.0;
-
-/// The PCM formats the stretcher runs on, gst `scaletempo`'s set minus F64LE
-/// (g2g has no 64-bit PCM).
-const STRETCH_FORMATS: [AudioFormat; 2] = [AudioFormat::PcmS16Le, AudioFormat::PcmF32Le];
 
 /// # Example
 ///
@@ -191,7 +187,7 @@ impl ScaleTempo {
         else {
             return Err(G2gError::CapsMismatch);
         };
-        if !STRETCH_FORMATS.contains(format)
+        if !RAW_AUDIO_FORMATS.contains(format)
             || *channels == ANY_CHANNELS
             || *sample_rate == ANY_SAMPLE_RATE
         {
@@ -454,7 +450,7 @@ impl AsyncElement for ScaleTempo {
     /// Retiming only: the output caps equal the input.
     fn caps_constraint_as_transform(&self) -> CapsConstraint<'_> {
         CapsConstraint::Identity(pcm_caps_any_rate_and_channels(|format| {
-            STRETCH_FORMATS.contains(&format)
+            RAW_AUDIO_FORMATS.contains(&format)
         }))
     }
 
@@ -632,7 +628,7 @@ static SCALETEMPO_PROPS: &[PropertySpec] = &[
 impl PadTemplates for ScaleTempo {
     fn pad_templates() -> Vec<PadTemplate> {
         pcm_passthrough::pad_templates(pcm_caps_any_rate_and_channels(|format| {
-            STRETCH_FORMATS.contains(&format)
+            RAW_AUDIO_FORMATS.contains(&format)
         }))
     }
 }
@@ -705,9 +701,9 @@ mod tests {
     }
 
     #[test]
-    fn configure_rejects_the_formats_audioconvert_has_to_handle() {
+    fn configure_takes_every_pcm_format_and_rejects_compressed_audio() {
         let mut element = ScaleTempo::new();
-        for format in [AudioFormat::PcmU8, AudioFormat::PcmS24Le, AudioFormat::Opus] {
+        for format in [AudioFormat::Opus, AudioFormat::Aac] {
             let caps = Caps::Audio {
                 format,
                 channels: 2,
@@ -720,7 +716,7 @@ mod tests {
                 "{format:?}"
             );
         }
-        for format in STRETCH_FORMATS {
+        for format in RAW_AUDIO_FORMATS {
             let caps = Caps::Audio {
                 format,
                 channels: 2,
