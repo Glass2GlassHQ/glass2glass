@@ -175,14 +175,17 @@ fn a_clip_renders_pauses_seeks_and_stays_open_at_the_end() {
         )
         .unwrap();
     events.wait_for(&Event::FileLoaded);
-    frames.recv_timeout(EVENT_TIMEOUT).expect("a decoded frame");
 
     let target = rgba_target(&context, (CLIP_WIDTH, CLIP_HEIGHT));
-    let pixels = rendered_pixels(&mut render, &context, &target);
-    assert!(
-        pixels.chunks(4).any(|pixel| pixel[..3] != [0, 0, 0]),
-        "the rendered target is still black"
-    );
+    // load requests a redraw too, before a frame is decoded
+    wait_until(|| {
+        frames
+            .recv_timeout(EVENT_TIMEOUT)
+            .expect("a redraw request with a picture");
+        rendered_pixels(&mut render, &context, &target)
+            .chunks(4)
+            .any(|pixel| pixel[..3] != [0, 0, 0])
+    });
 
     wait_until(|| time_pos(&player) >= PLAYED_BEFORE_PAUSE);
     player.pause();
