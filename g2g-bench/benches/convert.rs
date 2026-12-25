@@ -59,31 +59,63 @@ fn bench_convert(c: &mut Criterion) {
     group.finish();
 }
 
-// 720p decoded video scaled to the STM32MP257 EV1 panel's 1024x576
-const SCALE_IN: (usize, usize) = (1280, 720);
-const SCALE_OUT: (usize, usize) = (1024, 576);
+struct ScaleCase {
+    name: &'static str,
+    format: RawVideoFormat,
+    input: (usize, usize),
+    output: (usize, usize),
+}
+
+const SCALE_CASES: [ScaleCase; 3] = [
+    // decoded video scaled to the STM32MP257 EV1 panel
+    ScaleCase {
+        name: "videoscale_720p_to_576p",
+        format: RawVideoFormat::Nv12,
+        input: (1280, 720),
+        output: (1024, 576),
+    },
+    // what g2g-player's software renderer scales
+    ScaleCase {
+        name: "videoscale_rgba_1080p_to_4k",
+        format: RawVideoFormat::Rgba8,
+        input: (W, H),
+        output: (3840, 2160),
+    },
+    ScaleCase {
+        name: "videoscale_rgba_1080p_to_540p",
+        format: RawVideoFormat::Rgba8,
+        input: (W, H),
+        output: (960, 540),
+    },
+];
 
 fn bench_scale(c: &mut Criterion) {
     let src = src_buf();
-    let mut group = c.benchmark_group("videoscale_720p_to_576p");
-    group.throughput(Throughput::Elements((SCALE_OUT.0 * SCALE_OUT.1) as u64));
-    let methods = [("bilinear", ScaleMethod::Bilinear), ("lanczos", ScaleMethod::Lanczos)];
-    for (name, method) in methods {
-        group.bench_function(name, |b| {
-            b.iter(|| {
-                scale(
-                    black_box(&src),
-                    RawVideoFormat::Nv12,
-                    method,
-                    SCALE_IN.0,
-                    SCALE_IN.1,
-                    SCALE_OUT.0,
-                    SCALE_OUT.1,
-                )
-            })
-        });
+    let methods = [
+        ("bilinear", ScaleMethod::Bilinear),
+        ("lanczos", ScaleMethod::Lanczos),
+    ];
+    for case in &SCALE_CASES {
+        let mut group = c.benchmark_group(case.name);
+        group.sample_size(10);
+        group.throughput(Throughput::Elements((case.output.0 * case.output.1) as u64));
+        for (name, method) in methods {
+            group.bench_function(name, |b| {
+                b.iter(|| {
+                    scale(
+                        black_box(&src),
+                        case.format,
+                        method,
+                        case.input.0,
+                        case.input.1,
+                        case.output.0,
+                        case.output.1,
+                    )
+                })
+            });
+        }
+        group.finish();
     }
-    group.finish();
 }
 
 criterion_group!(benches, bench_convert, bench_scale);

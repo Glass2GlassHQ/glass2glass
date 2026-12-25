@@ -1104,6 +1104,16 @@ comes from the frame's `HdrStaticMeta`, else it is 1000 cd/m2, and a new peak
 rebuilds the shader. `wgpusink` draws through the same `VideoRenderer` with
 `set_tone_map_to_sdr` off, so PQ values reach an HDR surface unchanged.
 
+`scale-method` picks `videoscale`'s `ScaleMethod` for all three render contexts,
+Lanczos by default. The software renderer passes it to `videoscale::scale`. The GL
+and wgpu renderers convert the frame at its size into an `RGBA16F` texture, tone
+map included, scale that across into a second one, then scale it down into the
+target and dither. `videoscale::LanczosTable` has the weights of one axis as an
+`R32F` texture, so the CPU and the shaders use the same kernel. A picture shown at
+its size, and every bilinear one, is drawn in the single pass that converts it.
+The filter runs on BT.709 codes, not in linear light. `wgpusink`, `glsink` and the
+CUDA display sinks stay bilinear.
+
 `g2g_player.h` exposes these controls and events through version 1 of the
 player's C ABI. The player handle owns playback and the current event's error
 text. Any thread can call into it while one thread waits for events, and an

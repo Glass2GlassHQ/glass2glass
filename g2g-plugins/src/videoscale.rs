@@ -510,7 +510,6 @@ pub fn scale(
     if in_w == out_w && in_h == out_h {
         return src[..frame_byte_size(format, in_w as u32, in_h as u32)].into();
     }
-    let max_sample = (1u32 << format.bit_depth()) - 1;
     let plane =
         |data: &[u8], src_w: usize, (shift_x, shift_y): (u32, u32), channels: usize| match method {
             ScaleMethod::Bilinear => {
@@ -523,12 +522,10 @@ pub fn scale(
             }
             ScaleMethod::Lanczos => lanczos_plane(
                 data,
-                src_w,
                 &lanczos_axis(in_w, out_w, shift_x),
                 &lanczos_axis(in_h, out_h, shift_y),
                 channels,
-                format.bytes_per_sample(),
-                max_sample,
+                format,
             ),
         };
     match format {
@@ -581,11 +578,58 @@ struct LanczosAxis {
     src_n: usize,
 }
 
+impl LanczosAxis {
+    fn taps_of_each_output(&self) -> impl Iterator<Item = (&isize, &[i32])> {
+        self.first.iter().zip(self.weights.chunks_exact(self.taps))
+    }
+
+    // the most samples a kernel reads outside the plane on one side
+    fn samples_past_an_edge(&self) -> usize {
+        self.first
+            .iter()
+            .map(|&first| (-first).max(first + self.taps as isize - self.src_n as isize))
+            .max()
+            .map_or(0, |samples| samples.max(0) as usize)
+    }
+}
+
 fn lanczos(x: f64) -> f64 {
     if x.abs() >= LANCZOS_LOBES {
         return 0.0;
     }
     crate::mathf::sinc(x) * crate::mathf::sinc(x / LANCZOS_LOBES)
+}
+
+// a lanczos axis as the shaders in `gllanczos` and `wgpulanczos` read it, one float a texel
+#[cfg(any(feature = "gl-render", feature = "wgpu-sink"))]
+#[derive(Debug)]
+pub(crate) struct LanczosTable {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    // the output length and the tap count, then for each output sample its first source index and its weights
+    pub(crate) texels: Vec<f32>,
+}
+
+#[cfg(any(feature = "gl-render", feature = "wgpu-sink"))]
+impl LanczosTable {
+    pub(crate) fn new(source_length: u32, output_length: u32) -> Self {
+        // wrapped into rows, since one row of a large downscale is wider than a texture can be
+        const WIDTH: usize = 1024;
+        let axis = lanczos_axis(source_length as usize, output_length as usize, 0);
+        let unity = (1i32 << LANCZOS_WEIGHT_BITS) as f32;
+        let mut texels = vec![output_length as f32, axis.taps as f32];
+        for (&first, weights) in axis.taps_of_each_output() {
+            texels.push(first as f32);
+            texels.extend(weights.iter().map(|&weight| weight as f32 / unity));
+        }
+        let height = texels.len().div_ceil(WIDTH);
+        texels.resize(WIDTH * height, 0.0);
+        Self {
+            width: WIDTH as u32,
+            height: height as u32,
+            texels,
+        }
+    }
 }
 
 // a downscale widens the kernel by the scale factor so it low-passes to the output's Nyquist
@@ -595,7 +639,7 @@ fn lanczos_axis(in_luma: usize, out_luma: usize, shift: u32) -> LanczosAxis {
     let ratio = in_luma as f64 / out_luma as f64;
     let stretch = ratio.max(1.0);
     let radius = LANCZOS_LOBES * stretch;
-    let taps = 2 * crate::mathf::round_to_i64(radius + 0.5) as usize;
+    let taps = crate::mathf::ceil(2.0 * radius) as usize;
     let unity = 1i32 << LANCZOS_WEIGHT_BITS;
     let mut first = Vec::with_capacity(dst_n);
     let mut weights = Vec::with_capacity(dst_n * taps);
@@ -623,61 +667,91 @@ fn lanczos_axis(in_luma: usize, out_luma: usize, shift: u32) -> LanczosAxis {
     }
 }
 
-// separable: rows first into a full-precision buffer, then columns, clamped since the lobes overshoot
 fn lanczos_plane(
     src: &[u8],
-    src_w: usize,
     cols: &LanczosAxis,
     rows: &LanczosAxis,
     channels: usize,
-    bytes_per_sample: usize,
-    max_sample: u32,
+    format: RawVideoFormat,
 ) -> Vec<u8> {
-    let read = |index: usize| -> i64 {
+    match channels {
+        1 => lanczos_interleaved::<1>(src, cols, rows, format),
+        2 => lanczos_interleaved::<2>(src, cols, rows, format),
+        3 => lanczos_interleaved::<3>(src, cols, rows, format),
+        4 => lanczos_interleaved::<4>(src, cols, rows, format),
+        _ => unreachable!("videoscale planes interleave one to four channels"),
+    }
+}
+
+// separable: rows first into a full-precision buffer, then columns, clamped since the lobes overshoot
+fn lanczos_interleaved<const CHANNELS: usize>(
+    src: &[u8],
+    cols: &LanczosAxis,
+    rows: &LanczosAxis,
+    format: RawVideoFormat,
+) -> Vec<u8> {
+    let bytes_per_sample = format.bytes_per_sample();
+    let max_sample = (1i64 << format.bit_depth()) - 1;
+    let read = |index: usize| -> i32 {
         match bytes_per_sample {
-            2 => i64::from(u16::from_le_bytes([src[index * 2], src[index * 2 + 1]])),
-            _ => i64::from(src[index]),
+            2 => i32::from(u16::from_le_bytes([src[index * 2], src[index * 2 + 1]])),
+            _ => i32::from(src[index]),
         }
     };
-    let clamp_index = |index: isize, n: usize| index.clamp(0, n as isize - 1) as usize;
     let dst_w = cols.first.len();
-    let dst_h = rows.first.len();
-    let mut horizontal = vec![0i64; rows.src_n * dst_w * channels];
-    for y in 0..rows.src_n {
-        for (ox, &start) in cols.first.iter().enumerate() {
-            let weights = &cols.weights[ox * cols.taps..(ox + 1) * cols.taps];
-            for ch in 0..channels {
-                let sum: i64 = weights
-                    .iter()
-                    .enumerate()
-                    .map(|(tap, &weight)| {
-                        let x = clamp_index(start + tap as isize, cols.src_n);
-                        i64::from(weight) * read((y * src_w + x) * channels + ch)
-                    })
-                    .sum();
-                horizontal[(y * dst_w + ox) * channels + ch] = sum;
+    let dst_row_len = dst_w * CHANNELS;
+    let edge = cols.samples_past_an_edge();
+    let mut padded = vec![[0i32; CHANNELS]; edge + cols.src_n + edge];
+    let mut horizontal = vec![0i32; rows.src_n * dst_row_len];
+    for (y, scaled) in horizontal.chunks_exact_mut(dst_row_len).enumerate() {
+        for (x, pixel) in padded[edge..edge + cols.src_n].iter_mut().enumerate() {
+            let first_channel = (y * cols.src_n + x) * CHANNELS;
+            *pixel = core::array::from_fn(|channel| read(first_channel + channel));
+        }
+        let (left, right) = (padded[edge], padded[edge + cols.src_n - 1]);
+        padded[..edge].fill(left);
+        padded[edge + cols.src_n..].fill(right);
+        let (scaled, _) = scaled.as_chunks_mut::<CHANNELS>();
+        for (out, (&start, weights)) in scaled.iter_mut().zip(cols.taps_of_each_output()) {
+            let first = (start + edge as isize) as usize;
+            let mut sum = [0i32; CHANNELS];
+            for (pixel, &weight) in padded[first..first + cols.taps].iter().zip(weights) {
+                for channel in 0..CHANNELS {
+                    sum[channel] += pixel[channel] * weight;
+                }
             }
+            *out = sum;
         }
     }
     let round = 1i64 << (2 * LANCZOS_WEIGHT_BITS - 1);
-    let mut dst = vec![0u8; dst_w * dst_h * channels * bytes_per_sample];
-    for (oy, &start) in rows.first.iter().enumerate() {
-        let weights = &rows.weights[oy * rows.taps..(oy + 1) * rows.taps];
-        for ox in 0..dst_w * channels {
-            let sum: i64 = weights
-                .iter()
-                .enumerate()
-                .map(|(tap, &weight)| {
-                    let y = clamp_index(start + tap as isize, rows.src_n);
-                    i64::from(weight) * horizontal[y * dst_w * channels + ox]
-                })
-                .sum();
-            let value =
-                ((sum + round) >> (2 * LANCZOS_WEIGHT_BITS)).clamp(0, i64::from(max_sample));
-            let at = oy * dst_w * channels + ox;
-            match bytes_per_sample {
-                2 => dst[at * 2..at * 2 + 2].copy_from_slice(&(value as u16).to_le_bytes()),
-                _ => dst[at] = value as u8,
+    let dst_row_bytes = dst_row_len * bytes_per_sample;
+    let mut dst = vec![0u8; dst_row_bytes * rows.first.len()];
+    let mut sums = vec![0i64; dst_row_len];
+    for (dst_row, (&start, weights)) in dst
+        .chunks_exact_mut(dst_row_bytes)
+        .zip(rows.taps_of_each_output())
+    {
+        sums.fill(round);
+        for (tap, &weight) in weights.iter().enumerate() {
+            let y = (start + tap as isize).clamp(0, rows.src_n as isize - 1) as usize;
+            let row = &horizontal[y * dst_row_len..][..dst_row_len];
+            for (sum, &sample) in sums.iter_mut().zip(row) {
+                *sum += i64::from(sample) * i64::from(weight);
+            }
+        }
+        let values = sums
+            .iter()
+            .map(|sum| (sum >> (2 * LANCZOS_WEIGHT_BITS)).clamp(0, max_sample));
+        match bytes_per_sample {
+            2 => {
+                for (sample, value) in dst_row.as_chunks_mut::<2>().0.iter_mut().zip(values) {
+                    *sample = (value as u16).to_le_bytes();
+                }
+            }
+            _ => {
+                for (sample, value) in dst_row.iter_mut().zip(values) {
+                    *sample = value as u8;
+                }
             }
         }
     }

@@ -146,6 +146,15 @@ player draws SDR into every wgpu texture format, `Rgba16Float` and
 `Rgb10a2Unorm` included, since a format does not name a colour space.
 `SoftwareRenderContext` converts at 8 bits, so 10-bit gradients can show bands.
 
+## Scaling
+
+The picture is resized to the target with three-lobe Lanczos, mpv's default for
+`scale`. A smaller target widens the filter by the scale factor, so fine detail
+does not alias. `set_scale_method(ScaleMethod::Bilinear)` costs less. It takes
+effect at once, on a paused picture too, and stays set across loads. A picture
+shown at its size is not filtered by either. A GLES 2 driver, or a GLES 3 one
+without float render targets, scales every picture bilinear and logs a warning.
+
 ## C and C++
 
 Build `g2g-player` as a shared library with the codecs the application needs.

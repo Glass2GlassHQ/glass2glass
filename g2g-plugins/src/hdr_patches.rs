@@ -13,7 +13,7 @@ use crate::colorspace::{LightTransform, DEFAULT_HDR_PEAK_NITS};
 use crate::yuvmatrix::YuvRgbMatrix;
 
 #[path = "../tests/common/hdr_colour.rs"]
-mod hdr_colour;
+pub(crate) mod hdr_colour;
 #[path = "../tests/common/hdr_curves.rs"]
 mod hdr_curves;
 

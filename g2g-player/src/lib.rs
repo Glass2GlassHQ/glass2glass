@@ -48,6 +48,7 @@ mod picture_filters;
 mod playlist;
 mod render;
 mod run_reports;
+mod scaling;
 mod stream_end;
 mod subtitles;
 mod videosink;
@@ -61,6 +62,7 @@ pub use g2g_plugins::ffmpegdec::Lowres;
 pub use g2g_plugins::glnv12::GlTarget;
 pub use g2g_plugins::software_render::SoftwareTarget;
 pub use g2g_plugins::uridecodebin::{PlaybinTrack as Track, PlaybinTrackChoice as TrackChoice};
+pub use g2g_plugins::videoscale::ScaleMethod;
 pub use loops::AbLoopError;
 pub use picture_filters::VideoFilterError;
 pub use playlist::{EntryId, EntryMedia, PlaylistEntry, PlaylistError};
@@ -90,6 +92,7 @@ use picture_filters::{
 };
 use playlist::{Playlist, PlaylistWorker, RunStatus, Wake};
 use run_reports::RunReports;
+use scaling::PictureScaling;
 use stream_end::{insert_end_probes, StreamEnds};
 use subtitles::Subtitles;
 #[cfg(feature = "vulkan-video")]
@@ -238,6 +241,8 @@ pub enum Property {
     LoopFile,
     AbLoop,
     AudioDelayNs,
+    // the filter a picture is resized to the target with, mpv's scale
+    ScaleMethod,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -268,6 +273,7 @@ pub enum PropertyChange {
     LoopFile(bool),
     AbLoop(Option<(Duration, Duration)>),
     AudioDelayNs(i64),
+    ScaleMethod(ScaleMethod),
 }
 
 impl PropertyChange {
@@ -299,6 +305,7 @@ impl PropertyChange {
             PropertyChange::LoopFile(_) => Property::LoopFile,
             PropertyChange::AbLoop(_) => Property::AbLoop,
             PropertyChange::AudioDelayNs(_) => Property::AudioDelayNs,
+            PropertyChange::ScaleMethod(_) => Property::ScaleMethod,
         }
     }
 }
@@ -536,6 +543,7 @@ pub(crate) struct Shared {
     // seek requests the run has not taken yet, frames of an earlier seek still arrive meanwhile
     untaken_seeks: Mutex<u64>,
     overlay: Mutex<Vec<OverlayRectangle>>,
+    scaling: PictureScaling,
     subtitles: Mutex<Subtitles>,
     // the playlist goes on once the current entry ends
     entry_follows: AtomicBool,
@@ -1636,6 +1644,7 @@ impl Player {
             Property::AudioDelayNs => {
                 PropertyChange::AudioDelayNs(self.shared.audio_delay_ns.load(Ordering::SeqCst))
             }
+            Property::ScaleMethod => PropertyChange::ScaleMethod(self.shared.scaling.method()),
             Property::Chapter => {
                 PropertyChange::Chapter(self.shared.chapter_at(self.shared.time_pos(progress)))
             }

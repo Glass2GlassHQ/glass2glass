@@ -32,10 +32,12 @@ use g2g_core::{Colorimetry, G2gError, MemoryDomain, RawVideoFormat};
 
 use crate::display_aspect::{letterbox, ViewportRectangle};
 use crate::filled_rectangles::{rectangle_vertices, FilledRectangle};
+use crate::gllanczos::{can_draw_lanczos, LanczosPasses};
 use crate::hdr_to_sdr::HdrSource;
 use crate::hdr_to_sdr_shader::{ShaderColour, ShaderLanguage};
 use crate::overlay_image::OverlayImage;
 use crate::videoconvert::display::{display_sink_caps, DisplayInput};
+use crate::videoscale::ScaleMethod;
 use crate::yuvmatrix::{dither_step, YuvToRgbWeights, DITHER_NOISE_SCALE, DITHER_NOISE_WEIGHTS};
 
 #[cfg(any(feature = "cuda-gl", feature = "cuda-kms"))]
@@ -57,11 +59,11 @@ void main() {
 ";
 
 // desktop GL 3.2 core has no GLSL ES 1.00, these map its keywords onto GLSL 1.50
-const DESKTOP_VERTEX_PRELUDE: &str = "#version 150
+pub(crate) const DESKTOP_VERTEX_PRELUDE: &str = "#version 150
 #define attribute in
 #define varying out
 ";
-const DESKTOP_FRAGMENT_PRELUDE: &str = "#version 150
+pub(crate) const DESKTOP_FRAGMENT_PRELUDE: &str = "#version 150
 #define varying in
 #define texture2D texture
 out vec4 g2g_frag_color;
@@ -132,7 +134,7 @@ uniform float u_dither_step;
     )
 }
 
-fn dither_noise() -> String {
+pub(crate) fn dither_noise() -> String {
     let [x, y] = DITHER_NOISE_WEIGHTS;
     format!(
         "    highp float noise = fract({DITHER_NOISE_SCALE:?} * fract(dot(gl_FragCoord.xy, vec2({x:?}, {y:?}))));\n"
@@ -285,6 +287,8 @@ pub(crate) struct GlState {
     vertex_array: glow::VertexArray,
     overlay: OverlayProgram,
     image: ImageLayer,
+    // built for the first frame that is scaled with lanczos
+    lanczos: Option<LanczosPasses>,
     width: u32,
     height: u32,
     /// Registered on the first frame, when `OwnedCudaBuffer::context` is known.
@@ -296,10 +300,10 @@ pub(crate) struct GlState {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct QuadProgram<'a> {
-    pos_loc: u32,
-    uv_loc: u32,
-    flip_y_loc: Option<&'a glow::UniformLocation>,
+pub(crate) struct QuadProgram<'a> {
+    pub(crate) pos_loc: u32,
+    pub(crate) uv_loc: u32,
+    pub(crate) flip_y_loc: Option<&'a glow::UniformLocation>,
 }
 
 #[derive(Debug)]
@@ -485,6 +489,7 @@ impl GlState {
                 vertex_array,
                 overlay,
                 image,
+                lanczos: None,
                 width,
                 height,
                 #[cfg(any(feature = "cuda-gl", feature = "cuda-kms"))]
@@ -623,7 +628,64 @@ impl GlState {
         Ok(())
     }
 
-    fn draw(&mut self, viewport: ViewportRectangle, flip_y: bool, dither_step: f32) {
+    /// Draw the uploaded frame at its size, scale it across, then scale it down
+    /// into `target`'s viewport.
+    fn draw_lanczos(
+        &mut self,
+        viewport: ViewportRectangle,
+        target: GlTarget,
+    ) -> Result<(), G2gError> {
+        let source_size = (self.width, self.height);
+        let scaled_size = (viewport.width, viewport.height);
+        let failed = |_| G2gError::Hardware(g2g_core::HardwareError::Other);
+        // SAFETY: the GL context is current on this thread for the worker's life.
+        unsafe {
+            match &mut self.lanczos {
+                Some(passes) => passes.resize(&self.gl, source_size, scaled_size),
+                None => LanczosPasses::build(&self.gl, source_size, scaled_size)
+                    .map(|built| self.lanczos = Some(built)),
+            }
+            .map_err(failed)?;
+            let gl = &self.gl;
+            let LanczosPasses {
+                columns,
+                rows,
+                sized,
+            } = self.lanczos.as_ref().expect("built above");
+
+            // a host's scissor box is in its framebuffer's coordinates, not in these textures'
+            let scissored = gl.is_enabled(glow::SCISSOR_TEST);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(sized.unscaled.framebuffer));
+            let whole_source = ViewportRectangle::whole(self.width, self.height);
+            self.draw(whole_source, false, dither_step(None));
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(sized.scaled_columns.framebuffer));
+            let quad = columns.bind(
+                gl,
+                sized.unscaled.texture,
+                sized.across_table,
+                dither_step(None),
+            );
+            let whole_columns = ViewportRectangle::whole(viewport.width, self.height);
+            self.draw_quad(quad, whole_columns, false);
+            if scissored {
+                gl.enable(glow::SCISSOR_TEST);
+            }
+
+            target.bind(gl);
+            clear_to_black(gl);
+            let quad = rows.bind(
+                gl,
+                sized.scaled_columns.texture,
+                sized.down_table,
+                dither_step(Some(target.bits_per_channel)),
+            );
+            self.draw_quad(quad, viewport, target.flip_y);
+        }
+        Ok(())
+    }
+
+    fn draw(&self, viewport: ViewportRectangle, flip_y: bool, dither_step: f32) {
         // SAFETY: the GL context is current on this thread for the worker's life.
         unsafe {
             let gl = &self.gl;
@@ -832,6 +894,9 @@ impl GlState {
             if let Some(uploaded) = self.image.uploaded {
                 gl.delete_texture(uploaded.texture);
             }
+            if let Some(passes) = self.lanczos {
+                passes.destroy(gl);
+            }
             gl.delete_vertex_array(self.vertex_array);
             match self.textures {
                 Textures::SemiPlanar { y_tex, uv_tex, .. } => {
@@ -918,10 +983,25 @@ pub struct GlTarget {
     pub bits_per_channel: u32,
 }
 
+impl GlTarget {
+    /// # Safety
+    /// The GL context the framebuffer belongs to must be current.
+    unsafe fn bind(&self, gl: &glow::Context) {
+        // SAFETY: forwarded from the caller.
+        unsafe {
+            gl.bind_framebuffer(
+                glow::FRAMEBUFFER,
+                core::num::NonZeroU32::new(self.framebuffer).map(glow::NativeFramebuffer),
+            );
+        }
+    }
+}
+
 pub struct GlVideoRenderer {
     loader: GlLoader,
     input: Option<DisplayInput>,
     stream_peak_nits: Option<f32>,
+    scale_method: ScaleMethod,
     state: Option<BuiltState>,
 }
 
@@ -929,6 +1009,7 @@ struct BuiltState {
     configured: DisplayInput,
     tone_mapped: Option<HdrSource>,
     drawn: DisplayInput,
+    can_draw_lanczos: bool,
     gl: GlState,
 }
 
@@ -953,6 +1034,7 @@ impl GlVideoRenderer {
             loader: alloc::boxed::Box::new(loader),
             input: None,
             stream_peak_nits: None,
+            scale_method: ScaleMethod::Bilinear,
             state: None,
         }
     }
@@ -960,6 +1042,10 @@ impl GlVideoRenderer {
     // the peak PQ video is graded to, `None` when the stream does not carry it
     pub fn set_stream_peak_nits(&mut self, stream_peak_nits: Option<f32>) {
         self.stream_peak_nits = stream_peak_nits;
+    }
+
+    pub fn set_scale_method(&mut self, scale_method: ScaleMethod) {
+        self.scale_method = scale_method;
     }
 
     pub fn configure(&mut self, absolute_caps: &g2g_core::Caps) -> Result<(), G2gError> {
@@ -997,6 +1083,13 @@ impl GlVideoRenderer {
                 RawVideoFormat::Rgba8 => GlMode::Rgba,
                 planar => GlMode::Planar16(planar),
             };
+            let can_draw_lanczos = can_draw_lanczos(&gl);
+            if !can_draw_lanczos {
+                g2g_core::g2g_warn!(
+                    g2g_core::log::Target::category("GlVideoRenderer"),
+                    "lanczos needs GLES 3 with float render targets, so every picture is scaled bilinear"
+                );
+            }
             // SAFETY: the caller guarantees the context `loader` resolves for is current.
             let state = unsafe {
                 GlState::build(
@@ -1013,6 +1106,7 @@ impl GlVideoRenderer {
                 configured: input,
                 tone_mapped,
                 drawn,
+                can_draw_lanczos,
                 gl: state,
             });
         }
@@ -1028,13 +1122,15 @@ impl GlVideoRenderer {
             target.width,
             target.height,
         );
-        // SAFETY: the caller guarantees the framebuffer belongs to the current context.
-        unsafe {
-            state.gl.bind_framebuffer(
-                glow::FRAMEBUFFER,
-                core::num::NonZeroU32::new(target.framebuffer).map(glow::NativeFramebuffer),
-            );
+        if self.scale_method == ScaleMethod::Lanczos
+            && built.can_draw_lanczos
+            && viewport.resizes(input.width, input.height)
+        {
+            state.draw_lanczos(viewport, target)?;
+            return Ok(viewport);
         }
+        // SAFETY: the caller guarantees the framebuffer belongs to the current context.
+        unsafe { target.bind(&state.gl) };
         state.draw(
             viewport,
             target.flip_y,
@@ -1058,10 +1154,7 @@ impl GlVideoRenderer {
         };
         // SAFETY: the caller guarantees the framebuffer belongs to the current context.
         unsafe {
-            gl.bind_framebuffer(
-                glow::FRAMEBUFFER,
-                core::num::NonZeroU32::new(target.framebuffer).map(glow::NativeFramebuffer),
-            );
+            target.bind(gl);
             clear_to_black(gl);
         }
     }
@@ -1078,10 +1171,7 @@ impl GlVideoRenderer {
         let vertices = rectangle_vertices(rectangles, (target.width, target.height));
         // SAFETY: the caller guarantees the framebuffer belongs to the current context.
         unsafe {
-            state.gl.bind_framebuffer(
-                glow::FRAMEBUFFER,
-                core::num::NonZeroU32::new(target.framebuffer).map(glow::NativeFramebuffer),
-            );
+            target.bind(&state.gl);
         }
         state.draw_rectangles(&vertices, (target.width, target.height), target.flip_y);
         Ok(())
@@ -1098,10 +1188,7 @@ impl GlVideoRenderer {
         let state = &mut self.state.as_mut().ok_or(G2gError::NotConfigured)?.gl;
         // SAFETY: the caller guarantees the framebuffer belongs to the current context.
         unsafe {
-            state.gl.bind_framebuffer(
-                glow::FRAMEBUFFER,
-                core::num::NonZeroU32::new(target.framebuffer).map(glow::NativeFramebuffer),
-            );
+            target.bind(&state.gl);
         }
         state.draw_image(image, target.flip_y)
     }
@@ -1140,7 +1227,7 @@ unsafe fn turn_off_client_storage(gl: &glow::Context) {
 /// # Safety
 /// A GL context must be current, `tex` must be a live `GL_TEXTURE_2D` allocated
 /// at `w` x `h` in `format`, and `pixels` must hold the whole extent.
-unsafe fn sub_image(
+pub(crate) unsafe fn sub_image(
     gl: &glow::Context,
     tex: glow::Texture,
     format: u32,
@@ -1173,7 +1260,7 @@ unsafe fn sub_image(
 ///
 /// # Safety
 /// A GL context must be current.
-unsafe fn make_texture(
+pub(crate) unsafe fn make_texture(
     gl: &glow::Context,
     internal_format: u32,
     format: u32,
@@ -1228,7 +1315,7 @@ unsafe fn make_texture(
 ///
 /// # Safety
 /// A GL context must be current.
-unsafe fn link_program(
+pub(crate) unsafe fn link_program(
     gl: &glow::Context,
     vertex_src: &str,
     fragment_src: &str,
@@ -1266,7 +1353,7 @@ unsafe fn link_program(
 /// Reinterpret an `f32` slice as the `&[u8]` GL wants, without pulling in the
 /// `bytemuck` crate for one call. The vertex array is `'static`-lifetime local
 /// and tightly packed, so the cast is sound.
-fn bytemuck_cast(verts: &[f32]) -> &[u8] {
+pub(crate) fn bytemuck_cast(verts: &[f32]) -> &[u8] {
     // SAFETY: `f32` has no padding and any bit pattern is a valid `u8`; the
     // resulting slice covers exactly the same bytes.
     unsafe { core::slice::from_raw_parts(verts.as_ptr() as *const u8, size_of_val(verts)) }
@@ -1494,10 +1581,62 @@ mod host_target_tests {
         stream_peak_nits: Option<f32>,
         texture: TextureTarget,
     ) -> Option<alloc::vec::Vec<u8>> {
+        let Caps::RawVideo {
+            width: Dim::Fixed(width),
+            height: Dim::Fixed(height),
+            ..
+        } = *caps
+        else {
+            panic!("the drawn caps have a fixed size");
+        };
+        let drawing = Drawing {
+            caps,
+            frame,
+            stream_peak_nits,
+            scale_method: ScaleMethod::Bilinear,
+            target_size: (width, height),
+            flip_y: true,
+        };
+        with_context(api, |gl| draw_sized(gl, drawing, texture).pixels)
+    }
+
+    struct Drawing<'a> {
+        caps: &'a Caps,
+        frame: &'a MemoryDomain,
+        stream_peak_nits: Option<f32>,
+        scale_method: ScaleMethod,
+        target_size: (u32, u32),
+        flip_y: bool,
+    }
+
+    struct Drawn {
+        // bottom row first, as glReadPixels returns them
+        pixels: alloc::vec::Vec<u8>,
+        built_lanczos: bool,
+    }
+
+    // `None` without a context of `api`
+    fn with_context<Output>(
+        api: HeadlessApi,
+        draw: impl FnOnce(&glow::Context) -> Output,
+    ) -> Option<Output> {
         let _egl = crate::EGL_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (_headless, gl) = headless_context(api).ok()?;
+        Some(draw(&gl))
+    }
+
+    // `gl` is current on this thread
+    fn draw_sized(gl: &glow::Context, drawing: Drawing<'_>, texture: TextureTarget) -> Drawn {
+        let Drawing {
+            caps,
+            frame,
+            stream_peak_nits,
+            scale_method,
+            target_size: (width, rows),
+            flip_y,
+        } = drawing;
         let egl = crate::egl_library::load().expect("loaded once already");
         let mut renderer = GlVideoRenderer::new(move |name| match egl.get_proc_address(name) {
             Some(entry) => entry as *const core::ffi::c_void,
@@ -1505,16 +1644,9 @@ mod host_target_tests {
         });
         renderer.configure(caps).unwrap();
         renderer.set_stream_peak_nits(stream_peak_nits);
-        let Caps::RawVideo {
-            width: Dim::Fixed(width),
-            height: Dim::Fixed(rows),
-            ..
-        } = *caps
-        else {
-            panic!("the drawn caps have a fixed size");
-        };
+        renderer.set_scale_method(scale_method);
         // SAFETY: headless_context made its context current on this thread, and the
-        // framebuffer and its texture are created in it at the frame's size.
+        // framebuffer and its texture are created in it at the target's size.
         unsafe {
             let color = gl.create_texture().unwrap();
             gl.bind_texture(glow::TEXTURE_2D, Some(color));
@@ -1542,10 +1674,14 @@ mod host_target_tests {
                 framebuffer: framebuffer.0.get(),
                 width,
                 height: rows,
-                flip_y: true,
+                flip_y,
                 bits_per_channel: texture.bits_per_channel,
             };
+            // toolkits hand over their context with the widget's scissor box set
+            gl.enable(glow::SCISSOR_TEST);
+            gl.scissor(0, 0, width as i32, rows as i32);
             renderer.draw(frame, target).unwrap();
+            assert!(gl.is_enabled(glow::SCISSOR_TEST));
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
             let mut pixels = alloc::vec![0u8; (width * rows * texture.bytes_per_pixel) as usize];
             gl.read_pixels(
@@ -1557,9 +1693,91 @@ mod host_target_tests {
                 texture.sample_type,
                 glow::PixelPackData::Slice(Some(&mut pixels)),
             );
+            let built = renderer.state.as_ref().expect("a frame was drawn");
+            let built_lanczos = built.gl.lanczos.is_some();
             renderer.destroy();
             assert_eq!(gl.get_error(), glow::NO_ERROR);
-            Some(pixels)
+            Drawn {
+                pixels,
+                built_lanczos,
+            }
+        }
+    }
+
+    // half a code of dither, half a code of rounding, and the steps of two half float textures
+    const SCALED_TOLERANCE: f64 = 1.3;
+    // the tone mapped reference is rounded to codes ahead of its scaling
+    const SCALED_HDR_TOLERANCE: f64 = 2.0;
+
+    #[test]
+    fn lanczos_scales_the_shown_picture_as_its_formula() {
+        use crate::lanczos_cases::{assert_scaled, DrawnVideo};
+        for api in [HeadlessApi::GlEs3, HeadlessApi::DesktopCore32] {
+            let ran = with_context(api, |gl| {
+                for flip_y in [false, true] {
+                    assert_scaled(
+                        &alloc::format!("{api:?} flip_y {flip_y}"),
+                        |video| match video {
+                            DrawnVideo::PqRgba => SCALED_HDR_TOLERANCE,
+                            _ => SCALED_TOLERANCE,
+                        },
+                        |frame, case| {
+                            let drawing = Drawing {
+                                caps: &frame.caps,
+                                frame: &frame.domain(),
+                                stream_peak_nits: frame.stream_peak_nits,
+                                scale_method: ScaleMethod::Lanczos,
+                                target_size: case.target,
+                                flip_y,
+                            };
+                            let drawn = draw_sized(gl, drawing, EIGHT_BIT_TARGET);
+                            assert!(drawn.built_lanczos);
+                            let rows = drawn.pixels.chunks((case.target.0 * 4) as usize);
+                            if flip_y {
+                                rows.rev().flatten().copied().collect()
+                            } else {
+                                rows.flatten().copied().collect()
+                            }
+                        },
+                    );
+                }
+            });
+            if ran.is_none() {
+                std::eprintln!("no {api:?} context; skipping the lanczos test");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_at_its_size_is_drawn_in_one_pass() {
+        use crate::lanczos_cases::{DetailedFrame, DrawnVideo};
+        let size = (24, 16);
+        for api in [HeadlessApi::GlEs3, HeadlessApi::DesktopCore32] {
+            let ran = with_context(api, |gl| {
+                for video in [DrawnVideo::Rgba, DrawnVideo::Nv12, DrawnVideo::PqRgba] {
+                    let frame = DetailedFrame::new(video, size);
+                    let domain = frame.domain();
+                    let draw = |scale_method, target_size| {
+                        let drawing = Drawing {
+                            caps: &frame.caps,
+                            frame: &domain,
+                            stream_peak_nits: frame.stream_peak_nits,
+                            scale_method,
+                            target_size,
+                            flip_y: true,
+                        };
+                        draw_sized(gl, drawing, EIGHT_BIT_TARGET)
+                    };
+                    let lanczos = draw(ScaleMethod::Lanczos, size);
+                    let bilinear = draw(ScaleMethod::Bilinear, size);
+                    assert_eq!(lanczos.pixels, bilinear.pixels);
+                    assert!(!lanczos.built_lanczos);
+                    assert!(!draw(ScaleMethod::Bilinear, (60, 40)).built_lanczos);
+                }
+            });
+            if ran.is_none() {
+                std::eprintln!("no {api:?} context; skipping the unscaled picture test");
+            }
         }
     }
 

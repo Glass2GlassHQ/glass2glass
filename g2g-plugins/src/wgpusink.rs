@@ -65,8 +65,10 @@ use crate::overlay_image::OverlayImage;
 #[cfg(feature = "metadata")]
 use crate::overlaycomposition::{RENDER_OVERLAYS_NAME, RENDER_OVERLAYS_PROPERTY};
 use crate::videoconvert::display::{display_sink_caps, DisplayInput};
+use crate::videoscale::ScaleMethod;
 #[cfg(feature = "hdr-present")]
 use crate::vulkanhdrmetadata::{set_surface_hdr_metadata, HdrMasteringDisplay};
+use crate::wgpulanczos::{LanczosPasses, UNSCALED_FORMAT};
 use crate::yuvmatrix::{dither_step, YuvToRgbWeights, DITHER_NOISE_SCALE, DITHER_NOISE_WEIGHTS};
 
 /// Fullscreen-triangle vertex stage, shared by both fragment stages below. The
@@ -271,7 +273,7 @@ fn ycbcr_to_rgb(pixel: vec2<f32>, luma_value: f32, cb_value: f32, cr_value: f32)
 }
 
 // a statement for a scope where `pixel` is the fragment position
-fn dither_noise() -> alloc::string::String {
+pub(crate) fn dither_noise() -> alloc::string::String {
     let [x, y] = DITHER_NOISE_WEIGHTS;
     alloc::format!(
         "    let noise = fract({DITHER_NOISE_SCALE:?} * fract(dot(pixel, vec2<f32>({x:?}, {y:?}))));\n"
@@ -403,7 +405,7 @@ impl BlitCompositing {
         }
     }
 
-    fn load(self) -> wgpu::LoadOp<wgpu::Color> {
+    pub(crate) fn load(self) -> wgpu::LoadOp<wgpu::Color> {
         match self {
             BlitCompositing::ReplaceTarget => wgpu::LoadOp::Clear(wgpu::Color::BLACK),
             BlitCompositing::OverTarget => wgpu::LoadOp::Load,
@@ -430,11 +432,6 @@ impl BlitPipeline {
         fragment_stage: &str,
         compositing: BlitCompositing,
     ) -> Self {
-        let source = alloc::string::String::from(VERTEX_STAGE) + fragment_stage;
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("wgpu-sink-blit"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
         let bindings = blit_bindings(layout);
         let mut entries = Vec::new();
         for binding in 0..bindings.planes {
@@ -490,31 +487,16 @@ impl BlitPipeline {
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("wgpu-sink-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
+        let pipeline = fullscreen_pipeline(
+            device,
+            Some(&pipeline_layout),
+            fragment_stage,
+            wgpu::ColorTargetState {
+                format: target_format,
+                blend: compositing.blend(),
+                write_mask: wgpu::ColorWrites::ALL,
             },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: compositing.blend(),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        );
         Self {
             pipeline,
             bind_group_layout,
@@ -594,13 +576,69 @@ impl BlitPipeline {
             layout: &self.bind_group_layout,
             entries: &entries,
         });
+        FullscreenPass {
+            pipeline: &self.pipeline,
+            bind_group: &bind_group,
+            view,
+            viewport,
+            load: self.compositing.load(),
+        }
+        .encode(encoder);
+    }
+}
+
+pub(crate) fn fullscreen_pipeline(
+    device: &wgpu::Device,
+    layout: Option<&wgpu::PipelineLayout>,
+    fragment_stage: &str,
+    target: wgpu::ColorTargetState,
+) -> wgpu::RenderPipeline {
+    let source = alloc::string::String::from(VERTEX_STAGE) + fragment_stage;
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("wgpu-sink-blit"),
+        source: wgpu::ShaderSource::Wgsl(source.into()),
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("wgpu-sink-pipeline"),
+        layout,
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(target)],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) struct FullscreenPass<'a> {
+    pub pipeline: &'a wgpu::RenderPipeline,
+    pub bind_group: &'a wgpu::BindGroup,
+    pub view: &'a wgpu::TextureView,
+    pub viewport: ViewportRectangle,
+    pub load: wgpu::LoadOp<wgpu::Color>,
+}
+
+impl FullscreenPass<'_> {
+    pub(crate) fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("wgpu-sink-blit"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
+                view: self.view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: self.compositing.load(),
+                    load: self.load,
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,
@@ -611,15 +649,15 @@ impl BlitPipeline {
             multiview_mask: None,
         });
         pass.set_viewport(
-            viewport.x as f32,
-            viewport.y as f32,
-            viewport.width as f32,
-            viewport.height as f32,
+            self.viewport.x as f32,
+            self.viewport.y as f32,
+            self.viewport.width as f32,
+            self.viewport.height as f32,
             0.0,
             1.0,
         );
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &bind_group, &[]);
+        pass.set_pipeline(self.pipeline);
+        pass.set_bind_group(0, self.bind_group, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -868,18 +906,38 @@ impl core::fmt::Debug for WgpuSink {
     }
 }
 
+/// One blit pipeline per source layout; which one runs is decided per frame
+/// from the texture, so a sink fed RGBA and NV12 in turn needs no rebuild.
+// directx 12 compiles a pipeline in about 0.3 s, so each is built for the first frame it draws
+#[derive(Debug, Default)]
+struct VideoBlits {
+    rgba: OnceLock<BlitPipeline>,
+    nv12: OnceLock<BlitPipeline>,
+    /// The two-plane NV12 blit, for a decoder-emitted `TextureFormat::NV12`
+    /// frame. Same caps as `nv12`, different bindings, so which one runs is
+    /// decided per frame from the texture.
+    nv12_planes: OnceLock<BlitPipeline>,
+    packed_yuv16: OnceLock<BlitPipeline>,
+}
+
+impl VideoBlits {
+    fn of(&self, layout: BlitLayout) -> &OnceLock<BlitPipeline> {
+        match layout {
+            BlitLayout::Gpu(WgpuTextureLayout::Rgba) => &self.rgba,
+            BlitLayout::Gpu(WgpuTextureLayout::PackedNv12) => &self.nv12,
+            BlitLayout::Gpu(WgpuTextureLayout::MultiplanarNv12) => &self.nv12_planes,
+            BlitLayout::PackedYuv16 => &self.packed_yuv16,
+        }
+    }
+}
+
 pub struct VideoRenderer {
     ctx: GpuContext,
-    /// One blit pipeline per source layout; which one runs is decided per frame
-    /// from the texture, so a sink fed RGBA and NV12 in turn needs no rebuild.
-    // directx 12 compiles a pipeline in about 0.3 s, so each is built for the first frame it draws
-    rgba_blit: OnceLock<BlitPipeline>,
-    nv12_blit: OnceLock<BlitPipeline>,
-    /// The two-plane NV12 blit, for a decoder-emitted `TextureFormat::NV12`
-    /// frame. Same caps as `nv12_blit`, different bindings, so which one runs is
-    /// decided per frame from the texture.
-    nv12_planes_blit: OnceLock<BlitPipeline>,
-    packed_yuv16_blit: OnceLock<BlitPipeline>,
+    blits: VideoBlits,
+    // the same conversions into the float texture the lanczos passes scale
+    unscaled_blits: VideoBlits,
+    scale_method: ScaleMethod,
+    lanczos: Option<LanczosPasses>,
     shaded: ShadedVideo,
     tone_map_to_sdr: bool,
     stream_peak_nits: Option<f32>,
@@ -905,7 +963,7 @@ pub struct VideoRenderer {
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ShadedVideo {
     colorimetry: Colorimetry,
-    // `nv12_planes_blit` samples P010 textures instead of NV12 ones
+    // `VideoBlits::nv12_planes` samples P010 textures instead of NV12 ones
     planes_are_p010: bool,
     presented: RawVideoFormat,
     tone_mapped: Option<HdrSource>,
@@ -998,10 +1056,10 @@ impl VideoRenderer {
         let dither_step = dither_step(dither_bits);
         let resources = BlitResources::new(&ctx.device);
         Self {
-            rgba_blit: OnceLock::new(),
-            nv12_blit: OnceLock::new(),
-            nv12_planes_blit: OnceLock::new(),
-            packed_yuv16_blit: OnceLock::new(),
+            blits: VideoBlits::default(),
+            unscaled_blits: VideoBlits::default(),
+            scale_method: ScaleMethod::Bilinear,
+            lanczos: None,
             shaded: ShadedVideo {
                 colorimetry: Colorimetry::UNKNOWN,
                 planes_are_p010: false,
@@ -1026,6 +1084,10 @@ impl VideoRenderer {
 
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
+    }
+
+    pub fn set_scale_method(&mut self, scale_method: ScaleMethod) {
+        self.scale_method = scale_method;
     }
 
     // HDR surfaces take PQ and HLG values unchanged, so this is off for them
@@ -1053,28 +1115,31 @@ impl VideoRenderer {
         if shaded == self.shaded {
             return;
         }
-        if shaded.tone_mapped != self.shaded.tone_mapped {
-            self.rgba_blit = OnceLock::new();
+        for blits in [&mut self.blits, &mut self.unscaled_blits] {
+            let rgba = core::mem::take(&mut blits.rgba);
+            *blits = VideoBlits::default();
+            if shaded.tone_mapped == self.shaded.tone_mapped {
+                blits.rgba = rgba;
+            }
         }
-        self.nv12_blit = OnceLock::new();
-        self.nv12_planes_blit = OnceLock::new();
-        self.packed_yuv16_blit = OnceLock::new();
         self.shaded = shaded;
     }
 
-    fn build_blit(&self, layout: BlitLayout) -> BlitPipeline {
+    fn build_blit(
+        &self,
+        layout: BlitLayout,
+        target_format: wgpu::TextureFormat,
+        dither_step: f32,
+    ) -> BlitPipeline {
         let ShadedVideo {
             colorimetry,
             planes_are_p010,
             presented,
             tone_mapped,
         } = self.shaded;
-        let yuv =
-            |plane_fetch| fragment_nv12(colorimetry, plane_fetch, self.dither_step, tone_mapped);
+        let yuv = |plane_fetch| fragment_nv12(colorimetry, plane_fetch, dither_step, tone_mapped);
         let fragment_stage = match layout {
-            BlitLayout::Gpu(WgpuTextureLayout::Rgba) => {
-                fragment_rgba(tone_mapped, self.dither_step)
-            }
+            BlitLayout::Gpu(WgpuTextureLayout::Rgba) => fragment_rgba(tone_mapped, dither_step),
             BlitLayout::Gpu(WgpuTextureLayout::PackedNv12) => yuv(FRAGMENT_PACKED_NV12),
             BlitLayout::Gpu(WgpuTextureLayout::MultiplanarNv12) if planes_are_p010 => {
                 yuv(FRAGMENT_MULTIPLANAR_P010)
@@ -1087,7 +1152,7 @@ impl VideoRenderer {
         };
         BlitPipeline::build(
             &self.ctx.device,
-            self.target_format,
+            target_format,
             layout,
             &fragment_stage,
             BlitCompositing::ReplaceTarget,
@@ -1095,13 +1160,22 @@ impl VideoRenderer {
     }
 
     fn blit(&self, layout: BlitLayout) -> &BlitPipeline {
-        let built = match layout {
-            BlitLayout::Gpu(WgpuTextureLayout::Rgba) => &self.rgba_blit,
-            BlitLayout::Gpu(WgpuTextureLayout::PackedNv12) => &self.nv12_blit,
-            BlitLayout::Gpu(WgpuTextureLayout::MultiplanarNv12) => &self.nv12_planes_blit,
-            BlitLayout::PackedYuv16 => &self.packed_yuv16_blit,
-        };
-        built.get_or_init(|| self.build_blit(layout))
+        self.blits
+            .of(layout)
+            .get_or_init(|| self.build_blit(layout, self.target_format, self.dither_step))
+    }
+
+    fn unscaled_blit(&self, layout: BlitLayout) -> &BlitPipeline {
+        self.unscaled_blits
+            .of(layout)
+            .get_or_init(|| self.build_blit(layout, UNSCALED_FORMAT, dither_step(None)))
+    }
+
+    // the size lanczos scales from, `None` for a picture the blit draws in one pass
+    fn lanczos_source_size(&self, viewport: ViewportRectangle) -> Option<(u32, u32)> {
+        let source = self.source?;
+        (self.scale_method == ScaleMethod::Lanczos && viewport.resizes(source.width, source.height))
+            .then_some((source.width, source.height))
     }
 
     /// Stretch the picture to fill the target (`false`) instead of letterboxing
@@ -1224,26 +1298,52 @@ impl VideoRenderer {
                 self.upload_system(slice)?
             }
         };
-        let blit = self.blit(layout);
+        let viewport = self.viewport(target_size);
+        let unscaled = self.lanczos_source_size(viewport).map(|source_size| {
+            let passes = self.lanczos.get_or_insert_with(|| {
+                LanczosPasses::new(&self.ctx.device, self.target_format, self.dither_step)
+            });
+            passes.resize(&self.ctx, source_size, (viewport.width, viewport.height))
+        });
         let mut encoder = self
             .ctx
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("wgpu-sink"),
             });
-        let viewport = self.viewport(target_size);
+        let (blit, blit_target) = match &unscaled {
+            Some(unscaled) => (
+                self.unscaled_blit(layout),
+                BlitTarget {
+                    view: unscaled,
+                    viewport: ViewportRectangle::whole(
+                        unscaled.texture().width(),
+                        unscaled.texture().height(),
+                    ),
+                    image_uv: None,
+                },
+            ),
+            None => (
+                self.blit(layout),
+                BlitTarget {
+                    view,
+                    viewport,
+                    image_uv: None,
+                },
+            ),
+        };
         blit.encode(
             &self.ctx.device,
             &mut encoder,
             &texture,
             layout,
             &self.resources,
-            BlitTarget {
-                view,
-                viewport,
-                image_uv: None,
-            },
+            blit_target,
         );
+        if unscaled.is_some() {
+            let passes = self.lanczos.as_ref().expect("built above");
+            passes.encode(&mut encoder, view, viewport);
+        }
         self.ctx.queue.submit([encoder.finish()]);
         Ok(viewport)
     }
@@ -2866,6 +2966,94 @@ mod tests {
                 drawn(RawVideoFormat::Rgba8, colorimetry, tone_map_to_sdr),
                 rgba
             );
+        }
+    }
+
+    fn draw_scaled(
+        renderer: &mut VideoRenderer,
+        frame: &crate::lanczos_cases::DetailedFrame,
+        domain: &MemoryDomain,
+        (width, height): (u32, u32),
+    ) -> Vec<u8> {
+        let ctx = renderer.ctx.clone();
+        renderer.set_tone_map_to_sdr(true);
+        renderer.configure(&frame.caps).unwrap();
+        renderer.set_stream_peak_nits(frame.stream_peak_nits);
+        let texture = offscreen_texture(&ctx, width, height);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        renderer.draw(domain, &view, (width, height)).unwrap();
+        read_texture_plane(
+            &ctx.device,
+            &ctx.queue,
+            &texture,
+            wgpu::TextureAspect::All,
+            crate::gpu::whole_texture(width, height),
+            RGBA_BYTES_PER_PIXEL,
+        )
+        .unwrap()
+    }
+
+    fn eight_bit_renderer(ctx: &GpuContext, scale_method: ScaleMethod) -> VideoRenderer {
+        let mut renderer =
+            VideoRenderer::new(ctx.clone(), WgpuSink::OFFSCREEN_FORMAT, Some(EIGHT_BITS));
+        renderer.set_scale_method(scale_method);
+        renderer
+    }
+
+    // half a code of dither, half a code of rounding, and the steps of two half float textures
+    const SCALED_TOLERANCE: f64 = 1.3;
+    // the tone mapped reference is rounded to codes ahead of its scaling
+    const SCALED_HDR_TOLERANCE: f64 = 2.0;
+
+    #[tokio::test]
+    async fn lanczos_scales_the_shown_picture_as_its_formula() {
+        use crate::lanczos_cases::{assert_scaled, DetailedFrame, DrawnVideo, SCALE_CASES};
+        let _gpu = crate::GPU_TEST_LOCK.lock().await;
+        let Some(ctx) = shared_ctx().await else {
+            std::eprintln!("no wgpu adapter; skipping the lanczos test");
+            return;
+        };
+        // one renderer for all, so the passes are resized and the shaders rebuilt between cases
+        let mut renderer = eight_bit_renderer(&ctx, ScaleMethod::Lanczos);
+        assert_scaled(
+            "wgpu",
+            |video| match video {
+                DrawnVideo::PqRgba => SCALED_HDR_TOLERANCE,
+                _ => SCALED_TOLERANCE,
+            },
+            |frame, case| draw_scaled(&mut renderer, frame, &frame.domain(), case.target),
+        );
+        for case in SCALE_CASES {
+            let frame = DetailedFrame::new(DrawnVideo::PqRgba, case.source);
+            let (width, height) = case.source;
+            let texture = source_texture(&ctx, width, height, &frame.bytes);
+            let on_gpu = wgpu_frame(&ctx, width, height, texture, 0).domain;
+            assert_eq!(
+                draw_scaled(&mut renderer, &frame, &on_gpu, case.target),
+                draw_scaled(&mut renderer, &frame, &frame.domain(), case.target),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_picture_at_its_size_is_drawn_in_one_pass() {
+        use crate::lanczos_cases::{DetailedFrame, DrawnVideo};
+        let _gpu = crate::GPU_TEST_LOCK.lock().await;
+        let Some(ctx) = shared_ctx().await else {
+            std::eprintln!("no wgpu adapter; skipping the unscaled picture test");
+            return;
+        };
+        let size = (24, 16);
+        for video in [DrawnVideo::Rgba, DrawnVideo::Nv12, DrawnVideo::PqRgba] {
+            let frame = DetailedFrame::new(video, size);
+            let mut lanczos = eight_bit_renderer(&ctx, ScaleMethod::Lanczos);
+            let mut bilinear = eight_bit_renderer(&ctx, ScaleMethod::Bilinear);
+            assert_eq!(
+                draw_scaled(&mut lanczos, &frame, &frame.domain(), size),
+                draw_scaled(&mut bilinear, &frame, &frame.domain(), size)
+            );
+            draw_scaled(&mut bilinear, &frame, &frame.domain(), (60, 40));
+            assert!(lanczos.lanczos.is_none() && bilinear.lanczos.is_none());
         }
     }
 

@@ -58,6 +58,7 @@ pub struct SoftwareVideoRenderer {
     input: Option<DisplayInput>,
     stream_peak_nits: Option<f32>,
     tone_map: Option<SourceToneMap>,
+    scale_method: ScaleMethod,
 }
 
 #[derive(Debug)]
@@ -82,6 +83,10 @@ impl SoftwareVideoRenderer {
     // the peak PQ video is graded to, `None` when the stream does not carry it
     pub fn set_stream_peak_nits(&mut self, stream_peak_nits: Option<f32>) {
         self.stream_peak_nits = stream_peak_nits;
+    }
+
+    pub fn set_scale_method(&mut self, scale_method: ScaleMethod) {
+        self.scale_method = scale_method;
     }
 
     fn adopt_hdr_source(&mut self, colorimetry: Colorimetry) -> Result<(), G2gError> {
@@ -127,7 +132,7 @@ impl SoftwareVideoRenderer {
         let scaled = scale(
             rgba,
             RawVideoFormat::Rgba8,
-            ScaleMethod::Bilinear,
+            self.scale_method,
             input.width as usize,
             input.height as usize,
             viewport.width as usize,
@@ -403,6 +408,51 @@ mod tests {
                     [r as u8, g as u8, b as u8, 255]
                 );
             }
+        }
+    }
+
+    // two roundings to 8 bits, the conversion's and the scaler's
+    const SCALED_TOLERANCE: f64 = 1.5;
+
+    fn draw_scaled(
+        frame: &crate::lanczos_cases::DetailedFrame,
+        target_size: (u32, u32),
+        scale_method: ScaleMethod,
+    ) -> alloc::vec::Vec<u8> {
+        let mut renderer = SoftwareVideoRenderer::new();
+        renderer.configure(&frame.caps).unwrap();
+        renderer.set_stream_peak_nits(frame.stream_peak_nits);
+        renderer.set_scale_method(scale_method);
+        let (width, height) = target_size;
+        let mut pixels = vec![7; (width * height) as usize * BYTES_PER_PIXEL];
+        let mut target = SoftwareTarget::new(&mut pixels, width, height);
+        renderer.draw(&frame.domain(), &mut target).unwrap();
+        pixels
+    }
+
+    #[test]
+    fn lanczos_scales_the_shown_picture_as_its_formula() {
+        use crate::lanczos_cases::{assert_scaled, DrawnVideo};
+        assert_scaled(
+            "software",
+            |video| match video {
+                DrawnVideo::PqRgba => STANDARD_TOLERANCE.into(),
+                _ => SCALED_TOLERANCE,
+            },
+            |frame, case| draw_scaled(frame, case.target, ScaleMethod::Lanczos),
+        );
+    }
+
+    #[test]
+    fn a_picture_at_its_size_is_the_same_with_either_method() {
+        use crate::lanczos_cases::{DetailedFrame, DrawnVideo};
+        let size = (24, 16);
+        for video in [DrawnVideo::Rgba, DrawnVideo::Nv12, DrawnVideo::PqRgba] {
+            let frame = DetailedFrame::new(video, size);
+            assert_eq!(
+                draw_scaled(&frame, size, ScaleMethod::Lanczos),
+                draw_scaled(&frame, size, ScaleMethod::Bilinear)
+            );
         }
     }
 }

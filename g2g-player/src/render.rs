@@ -115,6 +115,7 @@ impl FrameFeed {
     ) -> Result<ViewportRectangle, G2gError> {
         let frame = &self.current.as_ref().ok_or(G2gError::NotConfigured)?.frame;
         renderer.set_stream_peak_nits(stream_peak_nits(frame));
+        renderer.set_scale_method(self.shared.scaling.method());
         let picture = renderer.draw(&frame.domain, target)?;
         SoftwareVideoRenderer::draw_rectangles(&self.overlay_in_target(picture), target);
         if let Some(subtitles) = self.subtitles_in_target(picture) {
@@ -243,6 +244,8 @@ impl GlRenderContext {
     /// The GL context `get_proc_address` resolves entry points for must be
     /// current, with `target.framebuffer` a framebuffer of it.
     pub unsafe fn render(&mut self, target: GlTarget) -> Result<(), G2gError> {
+        self.renderer
+            .set_scale_method(self.feed.shared.scaling.method());
         let Some((frame, new_caps)) = self.feed.latest() else {
             // SAFETY: forwarded from the caller.
             unsafe { self.renderer.clear(target) };
@@ -361,6 +364,7 @@ mod wgpu_target {
         let target_size = (target.width(), target.height());
         let frame = &feed.current.as_ref().ok_or(G2gError::NotConfigured)?.frame;
         renderer.set_stream_peak_nits(stream_peak_nits(frame));
+        renderer.set_scale_method(feed.shared.scaling.method());
         let picture = renderer.draw(&frame.domain, &view, target_size)?;
         renderer.draw_rectangles(&feed.overlay_in_target(picture), &view, target_size);
         if let Some(subtitles) = feed.subtitles_in_target(picture) {

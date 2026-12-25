@@ -684,6 +684,8 @@ pub mod wgpucolorconvert;
 #[cfg(feature = "wgpu-sink")]
 pub mod wgpucompositor;
 #[cfg(feature = "wgpu-sink")]
+mod wgpulanczos;
+#[cfg(feature = "wgpu-sink")]
 pub mod wgpusink;
 // Reads a wgpu texture or buffer frame back to system memory (`wgpudownload`).
 #[cfg(feature = "wgpu-sink")]
@@ -2861,6 +2863,8 @@ pub mod svtjpegxs;
 // context (program + textures + per-frame upload + draw); the present stays with
 // the caller.
 #[cfg(feature = "gl-render")]
+mod gllanczos;
+#[cfg(feature = "gl-render")]
 pub mod glnv12;
 #[cfg(all(
     test,
@@ -2879,6 +2883,15 @@ mod hdr_patches;
 mod hdr_to_sdr;
 #[cfg(any(feature = "gl-render", feature = "wgpu-sink"))]
 mod hdr_to_sdr_shader;
+#[cfg(all(
+    test,
+    any(
+        feature = "software-render",
+        feature = "wgpu-sink",
+        all(target_os = "linux", feature = "gl-sink")
+    )
+))]
+mod lanczos_cases;
 #[cfg(feature = "software-render")]
 pub mod software_render;
 

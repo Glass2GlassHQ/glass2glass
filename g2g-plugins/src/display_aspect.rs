@@ -224,6 +224,12 @@ impl ViewportRectangle {
             height,
         }
     }
+
+    // false for an empty viewport too, where nothing is drawn
+    #[cfg(any(feature = "wgpu-sink", feature = "gl-render"))]
+    pub(crate) fn resizes(&self, width: u32, height: u32) -> bool {
+        self.width > 0 && self.height > 0 && (self.width, self.height) != (width, height)
+    }
 }
 
 // the picture pixel drawn at a point of the target, or none in the bars around the picture
