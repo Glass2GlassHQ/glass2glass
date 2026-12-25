@@ -1075,7 +1075,10 @@ loads a URI or a launch line and runs it on a `g2g-player` thread under a
 `StateController`. It reports through one event queue (`wait_event`, a wakeup
 callback) and the `pause`, `time-pos`, `duration` and `eof-reached` properties,
 read from `PipelineProgress` every 50 ms and posted to observers on change.
-On Windows the thread requests a 1 ms timer period while it runs. At the default
+Each element has its own thread (`RunThreads`, on `TokioThreadSpawner`). On a
+shared thread, the sinks are late for every frame due while a decoder waits on the
+GPU. `select_track` is refused on all threads of a run, since it joins them.
+On Windows the player thread requests a 1 ms timer period while it runs. At the default
 period a sleep ends up to 15.6 ms late.
 
 `Player::with_gpu_decode` (feature `vulkan-video`) opens one Vulkan Video device

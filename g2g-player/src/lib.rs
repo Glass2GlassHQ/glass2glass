@@ -82,6 +82,7 @@ mod picture_filters;
 mod playlist;
 mod render;
 mod run_reports;
+mod run_threads;
 mod scaling;
 mod stream_end;
 mod subtitles;
@@ -126,6 +127,7 @@ use picture_filters::{
 };
 use playlist::{Playlist, PlaylistWorker, RunStatus, Wake};
 use run_reports::RunReports;
+use run_threads::RunThreads;
 use scaling::PictureScaling;
 use stream_end::{insert_end_probes, StreamEnds};
 use subtitles::Subtitles;
@@ -1398,13 +1400,6 @@ impl PlayerCore {
         *self.shared.audio_levels.lock().expect("audio levels lock") = None;
     }
 
-    fn is_playback_thread(&self) -> bool {
-        let playback = self.playback.lock().expect("playback lock");
-        playback
-            .as_ref()
-            .is_some_and(|playback| playback.thread.thread().id() == std::thread::current().id())
-    }
-
     // the entry opened ahead was built with the settings before this change
     fn settings_changed(&self) {
         self.settings_generation.fetch_add(1, Ordering::SeqCst);
@@ -1435,7 +1430,7 @@ impl Player {
         kind: StreamType,
         choice: TrackChoice,
     ) -> Result<(), SelectTrackError> {
-        if self.is_playback_thread() {
+        if run_threads::current_plays_for(&self.shared) {
             return Err(SelectTrackError::Unsupported);
         }
         let _changing = self.changing.lock().expect("playlist change lock");
@@ -2167,6 +2162,7 @@ impl PlaybackRun {
         let outcome = runtime.block_on(async {
             let clock = WallClock::new();
             let (bus, bus_handle) = Bus::new(PLAYER_BUS_CAPACITY);
+            let threads = RunThreads::started_by_current(&shared);
             let mut builder = RunBuilder::new(graph, &clock, LINK_CAPACITY)
                 .with_state(&state)
                 .with_progress(&progress)
@@ -2174,7 +2170,7 @@ impl PlaybackRun {
             if let Some(seek) = &seek {
                 builder = builder.with_seek_controller(seek);
             }
-            let (mutator, run) = builder.run_mutable();
+            let (mutator, run) = builder.run_threaded_mutable(&threads);
             let mutator = mutator.with_converters(g2g_plugins::registry::converters());
             tokio::pin!(run);
             let mut poll = tokio::time::interval(PROPERTY_POLL_INTERVAL);

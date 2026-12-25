@@ -4,12 +4,13 @@
 
 #![cfg(all(feature = "openh264", feature = "wgpu"))]
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use g2g_player::{
     AudioParams, ChannelLayout, EndFile, Event, LoadOptions, Media, OsdDimensions,
-    OverlayRectangle, Player, Property, PropertyChange, SubtitleSlot, VideoSize, WgpuRenderContext,
+    OverlayRectangle, Player, Property, PropertyChange, SelectTrackError, StreamType, SubtitleSlot,
+    TrackChoice, VideoSize, WgpuRenderContext,
 };
 use g2g_plugins::gpu::{read_texture_plane, whole_texture, GpuContext};
 use g2g_plugins::launched::LaunchedPipeline;
@@ -234,6 +235,37 @@ fn a_clip_renders_pauses_seeks_and_stays_open_at_the_end() {
 
     player.stop();
     events.wait_for(&Event::EndFile(EndFile::Stop));
+}
+
+#[test]
+fn a_track_change_from_the_update_callback_is_refused() {
+    let player = Arc::new(Player::new());
+    let (refusals, refused) = mpsc::channel();
+    let first_call = Mutex::new(Some(player.clone()));
+    let loading_thread = std::thread::current().id();
+    player.set_update_callback(move || {
+        // load calls back too, on the thread that called it
+        if std::thread::current().id() == loading_thread {
+            return;
+        }
+        let Some(player) = first_call.lock().unwrap().take() else {
+            return;
+        };
+        let result = player.select_track(StreamType::Video, TrackChoice::Auto);
+        // the last reference must not end on a playback thread, which it joins
+        drop(player);
+        let _ = refusals.send(result);
+    });
+    player
+        .load(
+            Media::Uri(&format!("file://{CLIP}")),
+            LoadOptions::default(),
+        )
+        .unwrap();
+    assert!(matches!(
+        refused.recv_timeout(EVENT_TIMEOUT).unwrap(),
+        Err(SelectTrackError::Unsupported)
+    ));
 }
 
 #[test]
