@@ -269,12 +269,10 @@ impl H265References {
             self.slots.fill(None);
         } else {
             let mut keep: alloc::vec::Vec<i32> = alloc::vec::Vec::new();
-            for i in 0..hdr.st_rps.num_negative_pics as usize {
-                keep.push(poc.saturating_add(hdr.st_rps.delta_poc_s0[i]));
-            }
-            for i in 0..hdr.st_rps.num_positive_pics as usize {
-                keep.push(poc.saturating_add(hdr.st_rps.delta_poc_s1[i]));
-            }
+            let delta_poc_s0 = &hdr.st_rps.delta_poc_s0[..hdr.st_rps.num_negative_pics as usize];
+            keep.extend(delta_poc_s0.iter().map(|&delta| poc.saturating_add(delta)));
+            let delta_poc_s1 = &hdr.st_rps.delta_poc_s1[..hdr.st_rps.num_positive_pics as usize];
+            keep.extend(delta_poc_s1.iter().map(|&delta| poc.saturating_add(delta)));
             // Long-term-listed pictures are kept too (used-by-current or not).
             for s in lt_resolved.iter().filter_map(|(slot, _)| *slot) {
                 if let Some(rp) = self.slots[s] {
