@@ -27,10 +27,10 @@ use crate::{
 static EGL_LOCK: Mutex<()> = Mutex::new(());
 
 const H264: Clip = Clip {
-    file: "h264_64x48_25fps_gop10.mp4",
+    file: "h264_128x96_bframes.mp4",
     size: VideoSize {
-        width: 64,
-        height: 48,
+        width: 128,
+        height: 96,
     },
     format: RawVideoFormat::Nv12,
 };
@@ -274,7 +274,7 @@ fn picture_filters_read_the_decoded_pictures_back() {
             ..H264.drawn_from(MemoryDomainKind::System)
         };
         let mut screen = Screen::new(egl, &player, H264.size);
-        H264.load(&player, false);
+        H264.load(&player, true);
         screen.draw_until(&on_gpu);
         player.set_video_filters(&[CROP]).unwrap();
         screen.draw_until(&cropped);
