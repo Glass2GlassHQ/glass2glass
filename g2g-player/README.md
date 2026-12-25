@@ -32,6 +32,15 @@ after seeking.
 position, so the media has to be seekable. `set_volume` is a linear gain with 1.0
 as the unchanged sound. The speed, the volume and `set_mute` stay set across loads.
 
+## Audio and subtitle delay
+
+`set_audio_delay_ns` plays the sound later than the picture, or earlier for a
+negative delay. A change while a file plays is a seek to the current position, so
+the media has to be seekable. `set_subtitle_delay_ns` does the same for the
+subtitles of one slot, without a seek. The `Subtitle` slot's delay also applies to
+an embedded track, from the next decoded frame on, so a paused picture keeps its
+subtitles. Both delays stay set across loads.
+
 ## Playlist
 
 ```rust
@@ -95,6 +104,22 @@ Not drawn, and left out of the text:
 - `BorderStyle` 4, drawn as an outline
 - fonts attached to a Matroska file. A font that is not installed is replaced by
   the system's sans-serif one.
+
+## Screenshots
+
+`screenshot` on any render context returns the shown picture as RGBA at its
+display size, with the overlay and the subtitles, or `None` before the first
+picture. `Screenshot::to_png` encodes it.
+
+```rust
+if let Some(screenshot) = render.screenshot()? {
+    std::fs::write("shot.png", screenshot.to_png())?;
+}
+```
+
+`GlRenderContext` and `SoftwareRenderContext` draw it on the CPU, so the OpenGL
+context does not have to be current. `WgpuRenderContext` draws it on its device and
+waits for the copy back to system memory.
 
 ## GPU decode
 

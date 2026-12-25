@@ -1160,8 +1160,8 @@ turn. A probe in front of each sink records the running time its last frame ends
 at, and the latest of them is the end of the entry. 20 ms before it, the next run
 goes to `Playing` through `StateController::play_after`, which puts its running
 time zero at that end, and at the end the player swaps the two runs and lets the
-old one drain. A pause, a seek, a playlist edit or a changed speed, volume, mute
-or sound output closes the entry opened ahead, and it is opened again. An entry
+old one drain. A pause, a seek, a playlist edit or a changed speed, volume,
+mute, delay or sound output closes the entry opened ahead, and it is opened again. An entry
 whose run fails while the current one still plays gets a second try at its turn,
 since the current one can hold the audio device. A list where every entry fails
 stops after one pass.
@@ -1256,6 +1256,19 @@ seeks to the current position with the speed as the segment rate, which
 `scaletempo` turns into sound at the same pitch and `playervideosink`'s pacer
 into earlier or later deadlines. Every later seek and load has the same rate.
 Media that cannot seek refuse a speed other than 1.
+An `AudioDelay` element follows the volume. For a positive delay it adds the delay
+to the `base` of each segment. For a negative one it moves `start` and `time`
+forward and cuts the sound before the new start. The timestamps are unchanged, so
+`time-pos` stays the position in the file. `set_audio_delay_ns` seeks to the
+current position, which sends the new segment.
+`set_subtitle_delay_ns` shifts the time a render context looks up its cues at. For
+an embedded track it sets `subtitle-ts-offset` on `textoverlay` or
+`subpictureoverlay`, which draw the subtitles onto the decoded frames.
+`screenshot` draws the shown frame a second time at its display size. The GL and
+software contexts use the software renderer, since the GL renderer draws system
+memory frames only. The wgpu context draws into a texture and reads it back. A
+redraw is requested after it, since the screenshot can take a new frame from the
+slot before the host has drawn it.
 `set_sound_output(SoundOutput::Discard)`, mpv's `ao=null`, ends the sound branch
 in `fakeaudiosink` instead of `autoaudiosink` from the next load on.
 `set_audio_callback` selects `playeraudiosink` for the next URI load. It holds

@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: MPL-2.0
 
+use std::sync::atomic::AtomicI64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,12 +13,15 @@ use g2g_plugins::level::Level;
 use g2g_plugins::scaletempo::ScaleTempo;
 use g2g_plugins::volume::Volume;
 
+use crate::audio_delay::AudioDelay;
 use crate::caps_probe::CapsProbe;
 use crate::run_reports::RunReports;
 use crate::AudioParams;
 
 pub(crate) const LEVEL_METER: &str = "playerlevelmeter";
 const PLAYER_VOLUME: &str = "playervolume";
+const PLAYER_SUBTITLES: &str = "playersubtitles";
+const SUBTITLE_DELAY_PROPERTY: &str = "subtitle-ts-offset";
 const AUDIO_PARAMS_PROBE: &str = "playeraudioparams";
 const AUDIO_SINK_CLASSIFICATION: &str = "Sink/Audio";
 const AUDIO_CONVERTER_CLASSIFICATION: &str = "Filter/Converter/Audio";
@@ -29,19 +33,21 @@ pub struct AudioLevels {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct AudioControls {
+pub(crate) struct Controls {
     pub(crate) level_window: Option<Duration>,
     // linear gain, 1.0 leaves the samples unchanged
     pub(crate) volume: f64,
     pub(crate) mute: bool,
+    pub(crate) subtitle_delay_ns: i64,
 }
 
-impl Default for AudioControls {
+impl Default for Controls {
     fn default() -> Self {
         Self {
             level_window: None,
             volume: 1.0,
             mute: false,
+            subtitle_delay_ns: 0,
         }
     }
 }
@@ -103,7 +109,8 @@ fn audio_params_probe(reports: &Arc<RunReports>) -> CapsProbe {
 
 pub(crate) fn insert_audio_controls(
     graph: &mut Graph<GraphNode>,
-    controls: AudioControls,
+    controls: Controls,
+    delay_ns: Arc<AtomicI64>,
     reports: &Arc<RunReports>,
 ) -> bool {
     let Some(sink) = (0..graph.node_count() as u32)
@@ -125,6 +132,7 @@ pub(crate) fn insert_audio_controls(
         }
     }
     // insert_on_edge puts each new element in front of the one inserted before it
+    graph.insert_on_edge(into, GraphNodeRef::element(AudioDelay::new(delay_ns)));
     let volume = Volume::new()
         .with_volume(controls.volume)
         .with_mute(controls.mute);
@@ -152,14 +160,45 @@ pub(crate) fn insert_audio_controls(
     true
 }
 
-pub(crate) async fn apply_audio_controls(
+pub(crate) fn delay_embedded_subtitles(graph: &mut Graph<GraphNode>, controls: Controls) -> bool {
+    let overlay = (0..graph.node_count() as u32).map(NodeId).find(|&node| {
+        let Some(GraphNodeRef::Muxer(muxer)) = graph.element(node) else {
+            return false;
+        };
+        let mut properties = muxer.properties().iter();
+        properties.any(|property| property.name == SUBTITLE_DELAY_PROPERTY)
+    });
+    let Some(node) = overlay else {
+        return false;
+    };
+    let Some(GraphNodeRef::Muxer(overlay)) = graph.element_mut(node) else {
+        unreachable!("found as a muxer above");
+    };
+    overlay
+        .set_property(
+            SUBTITLE_DELAY_PROPERTY,
+            PropValue::Int(controls.subtitle_delay_ns),
+        )
+        .expect("the property is an Int");
+    graph.set_node_name(node, PLAYER_SUBTITLES.to_string());
+    true
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControlledNodes {
+    pub(crate) sound: bool,
+    pub(crate) subtitles: bool,
+}
+
+pub(crate) async fn apply_controls(
     mutator: &GraphMutator<'_>,
-    applied: AudioControls,
-    wanted: AudioControls,
-) -> AudioControls {
+    nodes: ControlledNodes,
+    applied: Controls,
+    wanted: Controls,
+) -> Controls {
     let target = g2g_core::log::Target::category("g2g-player");
     let mut settings = Vec::new();
-    if wanted.level_window != applied.level_window {
+    if nodes.sound && wanted.level_window != applied.level_window {
         let window = wanted.level_window;
         settings.push((
             LEVEL_METER,
@@ -174,11 +213,18 @@ pub(crate) async fn apply_audio_controls(
             )
         }));
     }
-    if wanted.volume != applied.volume {
+    if nodes.sound && wanted.volume != applied.volume {
         settings.push((PLAYER_VOLUME, "volume", PropValue::Double(wanted.volume)));
     }
-    if wanted.mute != applied.mute {
+    if nodes.sound && wanted.mute != applied.mute {
         settings.push((PLAYER_VOLUME, "mute", PropValue::Bool(wanted.mute)));
+    }
+    if nodes.subtitles && wanted.subtitle_delay_ns != applied.subtitle_delay_ns {
+        settings.push((
+            PLAYER_SUBTITLES,
+            SUBTITLE_DELAY_PROPERTY,
+            PropValue::Int(wanted.subtitle_delay_ns),
+        ));
     }
     for (element, name, value) in settings {
         if let Err(error) = mutator.set_property(element, name, value).await {

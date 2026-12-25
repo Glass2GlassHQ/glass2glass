@@ -613,6 +613,8 @@ pub mod wipe;
 pub mod videoanalyse;
 // `scenechange`: SAD-based shot-change detector.
 mod display_aspect;
+#[cfg(feature = "software-render")]
+pub use display_aspect::display_size;
 #[cfg(any(
     feature = "wgpu-sink",
     feature = "gl-render",
@@ -1124,7 +1126,7 @@ mod frame_clock;
 mod compressed_audio_passthrough;
 // The caps the PCM filters that keep their input caps share.
 mod pcm_passthrough;
-mod pcmclip;
+pub mod pcmclip;
 // Decoded PCM output shared by the audio decoders.
 #[cfg(any(
     all(

@@ -663,6 +663,7 @@ pub struct TextOverlay {
     bg_color: [u8; 4],
     /// Text height in pixels, or 0 to derive it from the frame height.
     font_px: u32,
+    ts_offset_ns: i64,
     /// The `location=` path, retained for `get_property` round-trips.
     location: Option<String>,
     /// TrueType / OpenType face fallback chain (the `truetype-overlay` feature).
@@ -717,6 +718,7 @@ impl TextOverlay {
             text_color: [0xFF, 0xFF, 0xFF, 0xFF],
             bg_color: [0x00, 0x00, 0x00, 0xA0],
             font_px: 0,
+            ts_offset_ns: 0,
             location: None,
             #[cfg(feature = "truetype-overlay")]
             fonts: Vec::new(),
@@ -921,6 +923,41 @@ impl TextOverlay {
     /// each at its own position rather than only the first.
     fn active(&self, t_ns: u64) -> Vec<&Cue> {
         self.cues.iter().filter(|c| c.covers(t_ns)).collect()
+    }
+
+    fn draw_subtitles(&mut self, frame: &mut g2g_core::Frame, t_ns: u64) -> Result<(), G2gError> {
+        #[cfg(feature = "text-shaping")]
+        let has_ass_cue = !self.ass.poses_at(t_ns).is_empty();
+        #[cfg(not(feature = "text-shaping"))]
+        let has_ass_cue = false;
+        if !self.has_cue_at(t_ns) && !has_ass_cue {
+            return Ok(());
+        }
+        let MemoryDomain::System(slice) = &mut frame.domain else {
+            return Err(G2gError::UnsupportedDomain);
+        };
+        let need = self.width as usize * self.height as usize * 4;
+        let buf = slice.as_mut_slice();
+        if buf.len() < need {
+            return Err(G2gError::CapsMismatch);
+        }
+        if self.has_cue_at(t_ns) {
+            self.render_cues(&mut buf[..need], t_ns);
+        }
+        #[cfg(feature = "text-shaping")]
+        if has_ass_cue {
+            let target = AssTarget {
+                width: self.width,
+                height: self.height,
+                video_height: self.height,
+            };
+            self.ass.draw(&mut buf[..need], target, t_ns);
+        }
+        Ok(())
+    }
+
+    fn subtitle_time(&self, pts_ns: u64) -> Option<u64> {
+        pts_ns.checked_add_signed(self.ts_offset_ns.saturating_neg())
     }
 
     pub fn showing_at(&self, t_ns: u64) -> Vec<usize> {
@@ -2269,34 +2306,8 @@ impl AsyncElement for TextOverlay {
             }
             match packet {
                 PipelinePacket::DataFrame(mut frame) => {
-                    let t_ns = frame.timing.pts_ns;
-                    // Draw only when a cue is showing; overlapping cues each get
-                    // their own placement (see `render_active`).
-                    #[cfg(feature = "text-shaping")]
-                    let has_ass_cue = !self.ass.poses_at(t_ns).is_empty();
-                    #[cfg(not(feature = "text-shaping"))]
-                    let has_ass_cue = false;
-                    if self.has_cue_at(t_ns) || has_ass_cue {
-                        let MemoryDomain::System(slice) = &mut frame.domain else {
-                            return Err(G2gError::UnsupportedDomain);
-                        };
-                        let need = self.width as usize * self.height as usize * 4;
-                        let buf = slice.as_mut_slice();
-                        if buf.len() < need {
-                            return Err(G2gError::CapsMismatch);
-                        }
-                        if self.has_cue_at(t_ns) {
-                            self.render_cues(&mut buf[..need], t_ns);
-                        }
-                        #[cfg(feature = "text-shaping")]
-                        if has_ass_cue {
-                            let target = AssTarget {
-                                width: self.width,
-                                height: self.height,
-                                video_height: self.height,
-                            };
-                            self.ass.draw(&mut buf[..need], target, t_ns);
-                        }
+                    if let Some(t_ns) = self.subtitle_time(frame.timing.pts_ns) {
+                        self.draw_subtitles(&mut frame, t_ns)?;
                     }
                     self.drawn += 1;
                     out.push(PipelinePacket::DataFrame(frame)).await?;
@@ -2478,6 +2489,25 @@ impl MultiInputElement for TextOverlayN {
         g2g_core::memory::DomainSet::only(g2g_core::memory::MemoryDomainKind::System)
     }
 
+    fn properties(&self) -> &'static [PropertySpec] {
+        const PROPERTIES: &[PropertySpec] = &[SUBTITLE_TS_OFFSET_PROPERTY];
+        PROPERTIES
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        match name {
+            SUBTITLE_TS_OFFSET_NAME => {
+                self.inner.ts_offset_ns = value.as_int().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            _ => Err(PropError::Unknown),
+        }
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        (name == SUBTITLE_TS_OFFSET_NAME).then_some(PropValue::Int(self.inner.ts_offset_ns))
+    }
+
     fn input_count(&self) -> usize {
         2
     }
@@ -2609,7 +2639,7 @@ impl MultiInputElement for TextOverlayN {
                     };
                     self.inner.process(packet, out).await?;
                     // a subtitle file beside the video is read once, so its cues stay for a seek back
-                    if let Some(drawn_ns) = drawn_ns {
+                    if let Some(drawn_ns) = drawn_ns.and_then(|ns| self.inner.subtitle_time(ns)) {
                         self.retain_cues(|end_ns| end_ns > drawn_ns);
                     }
                     Ok(())
@@ -2647,6 +2677,14 @@ impl MultiInputElement for TextOverlayN {
         })
     }
 }
+
+pub(crate) const SUBTITLE_TS_OFFSET_NAME: &str = "subtitle-ts-offset";
+pub(crate) const SUBTITLE_TS_OFFSET_PROPERTY: PropertySpec = PropertySpec::new(
+    SUBTITLE_TS_OFFSET_NAME,
+    PropKind::Int,
+    "ns the subtitles show after their own time, negative for before",
+)
+.with_default("0");
 
 /// `TextOverlay`'s settable properties.
 pub(crate) static TEXTOVERLAY_PROPS: &[PropertySpec] = &[
@@ -3728,6 +3766,37 @@ mod tests {
             )
             .is_ok());
         assert!(ov.intercept_caps(1, &rgba_caps(16, 16)).is_err());
+    }
+
+    #[tokio::test]
+    async fn overlayn_shows_a_cue_later_or_earlier_by_its_offset() {
+        const SECOND: u64 = 1_000_000_000;
+        let shown_at = |offset_ns: i64, video_ns: u64| async move {
+            let mut ov = TextOverlayN::new();
+            ov.set_property(SUBTITLE_TS_OFFSET_NAME, PropValue::Int(offset_ns))
+                .unwrap();
+            assert_eq!(
+                ov.get_property(SUBTITLE_TS_OFFSET_NAME),
+                Some(PropValue::Int(offset_ns))
+            );
+            ov.configure_pipeline(0, &rgba_caps(160, 64)).unwrap();
+            let mut sink = PixelSink::default();
+            let cue = text_cue_frame(0, 2 * SECOND, "HELLO");
+            ov.process(1, PipelinePacket::DataFrame(cue), &mut sink)
+                .await
+                .unwrap();
+            let video = frame_at(160, 64, video_ns);
+            ov.process(0, PipelinePacket::DataFrame(video), &mut sink)
+                .await
+                .unwrap();
+            any_nonblack(&sink.last.take().unwrap(), 160, 64)
+        };
+        let later = 3 * SECOND as i64;
+        assert!(shown_at(0, 0).await && !shown_at(0, 3 * SECOND).await);
+        assert!(!shown_at(later, 0).await && !shown_at(later, 2 * SECOND).await);
+        assert!(shown_at(later, 3 * SECOND).await && !shown_at(later, 5 * SECOND).await);
+        let earlier = -(SECOND as i64);
+        assert!(shown_at(earlier, 0).await && !shown_at(earlier, SECOND).await);
     }
 
     #[tokio::test]

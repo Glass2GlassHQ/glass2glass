@@ -18,7 +18,7 @@ use g2g_core::{
     Pace, PadTemplate, PadTemplates, PipelinePacket, PresentationPacer,
 };
 
-use crate::audio_controls::audio_params_of;
+use crate::controls::audio_params_of;
 use crate::run_reports::RunReports;
 use crate::AudioParams;
 

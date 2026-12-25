@@ -6,6 +6,7 @@ semver-covered surface, the plugin/binding crates are provisional or experimenta
 
 ## Unreleased
 
+- M3436: `g2g-player` delays the sound or the subtitles and takes screenshots.
 - M3435: `g2g-player` repeats a file or a range of it.
 - M3434: `g2g-player` lists the chapters of a file and seeks to them.
 - M3433: `g2g-player` plays a list of entries without a gap between them.

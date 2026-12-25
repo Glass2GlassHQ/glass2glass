@@ -33,12 +33,13 @@ use alloc::vec::Vec;
 
 use g2g_core::{
     Caps, CapsConstraint, CapsSet, ConfigureOutcome, Dim, ElementMetadata, G2gError, MemoryDomain,
-    MultiInputElement, OutputSink, PipelinePacket, Rate, RawVideoFormat,
+    MultiInputElement, OutputSink, PipelinePacket, PropError, PropValue, PropertySpec, Rate,
+    RawVideoFormat,
 };
 
 use crate::compositor::blend_over_scaled;
 use crate::paint::blend_px;
-use crate::textoverlay::TextOverlay;
+use crate::textoverlay::{TextOverlay, SUBTITLE_TS_OFFSET_NAME, SUBTITLE_TS_OFFSET_PROPERTY};
 
 /// One decoded subpicture cue: the canvas pixels and the geometry to read them
 /// at. `pixels` is exactly `width * height * 4` bytes.
@@ -121,6 +122,7 @@ pub struct SubPictureOverlay {
     pending: Vec<(u64, Option<Canvas>)>,
     /// The cue on screen, `None` between cues.
     shown: Option<Canvas>,
+    ts_offset_ns: i64,
     drawn: u64,
 }
 
@@ -198,6 +200,25 @@ impl MultiInputElement for SubPictureOverlay {
             "Blends decoded bitmap-subtitle canvases onto video by PTS",
             crate::AARON_BOXER,
         )
+    }
+
+    fn properties(&self) -> &'static [PropertySpec] {
+        const PROPERTIES: &[PropertySpec] = &[SUBTITLE_TS_OFFSET_PROPERTY];
+        PROPERTIES
+    }
+
+    fn set_property(&mut self, name: &str, value: PropValue) -> Result<(), PropError> {
+        match name {
+            SUBTITLE_TS_OFFSET_NAME => {
+                self.ts_offset_ns = value.as_int().ok_or(PropError::Type)?;
+                Ok(())
+            }
+            _ => Err(PropError::Unknown),
+        }
+    }
+
+    fn get_property(&self, name: &str) -> Option<PropValue> {
+        (name == SUBTITLE_TS_OFFSET_NAME).then_some(PropValue::Int(self.ts_offset_ns))
     }
 
     fn input_count(&self) -> usize {
@@ -288,7 +309,11 @@ impl MultiInputElement for SubPictureOverlay {
             match input {
                 Self::VIDEO => match packet {
                     PipelinePacket::DataFrame(mut frame) => {
-                        self.show_due(frame.timing.pts_ns);
+                        let pts_ns = frame.timing.pts_ns;
+                        let offset_back = self.ts_offset_ns.saturating_neg();
+                        if let Some(due_ns) = pts_ns.checked_add_signed(offset_back) {
+                            self.show_due(due_ns);
+                        }
                         if let Some(canvas) = &self.shown {
                             let MemoryDomain::System(slice) = &mut frame.domain else {
                                 return Err(G2gError::UnsupportedDomain);
@@ -433,6 +458,35 @@ mod tests {
         assert_eq!(&frames[0][4..8], [0, 0, 0, 255], "before the cue's PTS");
         assert_eq!(&frames[1][4..8], [255, 0, 0, 255], "the cue is painted");
         assert_eq!(&frames[1][0..4], [0, 0, 0, 255], "and only where it draws");
+    }
+
+    #[tokio::test]
+    async fn a_canvas_shows_later_by_its_offset() {
+        let mut overlay = configured();
+        overlay
+            .set_property(SUBTITLE_TS_OFFSET_NAME, PropValue::Int(2_000))
+            .unwrap();
+        let mut sink = CollectSink::default();
+        let black = || alloc::vec![0u8, 0, 0, 255].repeat((W * H) as usize);
+        overlay
+            .process(
+                SubPictureOverlay::SUBPICTURE,
+                frame(one_dot(W, H), 0),
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        for pts_ns in [0, 1_999, 2_000] {
+            overlay
+                .process(SubPictureOverlay::VIDEO, frame(black(), pts_ns), &mut sink)
+                .await
+                .unwrap();
+        }
+        let shown: Vec<bool> = out_pixels(&sink)
+            .iter()
+            .map(|pixels| pixels[4..8] == [255, 0, 0, 255])
+            .collect();
+        assert_eq!(shown, [false, false, true]);
     }
 
     #[tokio::test]

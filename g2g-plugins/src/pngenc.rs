@@ -124,18 +124,35 @@ impl PngEnc {
             return Err(G2gError::CapsMismatch);
         }
 
-        let mut out = Vec::new();
-        let mut encoder = Encoder::new(&mut out, self.width, self.height);
-        encoder.set_color(color);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_deflate_compression(deflate_compression(self.compression_level));
-        let mut writer = encoder.write_header().map_err(|_| G2gError::CapsMismatch)?;
-        writer
-            .write_image_data(&pixels[..needed])
-            .map_err(|_| G2gError::CapsMismatch)?;
-        writer.finish().map_err(|_| G2gError::CapsMismatch)?;
-        Ok(out)
+        write_png(
+            &pixels[..needed],
+            (self.width, self.height),
+            color,
+            self.compression_level,
+        )
+        .map_err(|_| G2gError::CapsMismatch)
     }
+}
+
+fn write_png(
+    pixels: &[u8],
+    (width, height): (u32, u32),
+    color: ColorType,
+    compression_level: u8,
+) -> Result<Vec<u8>, png::EncodingError> {
+    let mut out = Vec::new();
+    let mut encoder = Encoder::new(&mut out, width, height);
+    encoder.set_color(color);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_deflate_compression(deflate_compression(compression_level));
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(pixels)?;
+    writer.finish()?;
+    Ok(out)
+}
+
+pub fn png_of_rgba(rgba: &[u8], size: (u32, u32)) -> Result<Vec<u8>, png::EncodingError> {
+    write_png(rgba, size, ColorType::Rgba, DEFAULT_COMPRESSION_LEVEL)
 }
 
 /// GStreamer's zlib `compression-level` onto the `png` crate's deflate setting.

@@ -94,13 +94,14 @@ fn saturate(value: u128) -> u32 {
 // gst's video sinks keep the stored height when the display aspect divides it, else the stored width
 #[cfg(any(
     feature = "wgpu-present",
+    feature = "software-render",
     feature = "wayland-sink",
     feature = "kms-sink",
     all(windows, feature = "d3d11-sink"),
     all(target_os = "macos", feature = "metal-sink"),
     all(target_os = "linux", any(feature = "gl-sink", feature = "cuda-gl"))
 ))]
-pub(crate) fn display_size(width: u32, height: u32, pixel_aspect: PixelAspect) -> (u32, u32) {
+pub fn display_size(width: u32, height: u32, pixel_aspect: PixelAspect) -> (u32, u32) {
     let Some((numerator, denominator)) = display_aspect(width, height, pixel_aspect) else {
         return (width, height);
     };

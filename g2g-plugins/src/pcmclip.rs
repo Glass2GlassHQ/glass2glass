@@ -15,7 +15,7 @@ use g2g_core::{FrameTiming, G2gError, Segment};
 const LOG_CATEGORY: &str = "audiodecoder";
 
 #[cfg(feature = "std")]
-pub(crate) fn clip_pcm_frame(
+pub fn clip_pcm_frame(
     frame: &Frame,
     edges: &Segment,
     bytes_per_sample_frame: usize,

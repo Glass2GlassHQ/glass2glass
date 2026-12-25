@@ -7,7 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -36,11 +36,12 @@ use g2g_plugins::uridecodebin::{
     file_track_playbin, FileTrackPlaybin, PlaybinTrackSelection, PLAYBIN_MAX_DEPTH,
 };
 
-mod audio_controls;
+mod audio_delay;
 mod audiosink;
 pub mod capi;
 mod caps_probe;
 mod chapters;
+mod controls;
 mod demux_probe;
 mod loops;
 mod picture_filters;
@@ -51,9 +52,9 @@ mod stream_end;
 mod subtitles;
 mod videosink;
 
-pub use audio_controls::AudioLevels;
 pub use audiosink::{AudioOutputEvent, PcmBuffer};
 pub use chapters::{Chapter, ChapterError};
+pub use controls::AudioLevels;
 pub use g2g_core::{AudioFormat, ChannelLayout, ChannelPosition, FrameTiming, StreamType};
 #[cfg(feature = "ffmpeg")]
 pub use g2g_plugins::ffmpegdec::Lowres;
@@ -65,14 +66,17 @@ pub use picture_filters::VideoFilterError;
 pub use playlist::{EntryId, EntryMedia, PlaylistEntry, PlaylistError};
 #[cfg(feature = "wgpu")]
 pub use render::WgpuRenderContext;
-pub use render::{GlRenderContext, SoftwareRenderContext};
+pub use render::{GlRenderContext, Screenshot, SoftwareRenderContext};
 pub use subtitles::SubtitleSlot;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-use audio_controls::{apply_audio_controls, insert_audio_controls, AudioControls, LEVEL_METER};
 use audiosink::{AudioCallback, PlayerAudioSink, PLAYER_AUDIO_SINK, PLAYER_AUDIO_SINK_METADATA};
 use caps_probe::CapsProbe;
+use controls::{
+    apply_controls, delay_embedded_subtitles, insert_audio_controls, ControlledNodes, Controls,
+    LEVEL_METER,
+};
 use demux_probe::DemuxProbe;
 #[cfg(feature = "vulkan-video")]
 use g2g_plugins::gpu::GpuContext;
@@ -233,6 +237,7 @@ pub enum Property {
     Chapter,
     LoopFile,
     AbLoop,
+    AudioDelayNs,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -262,6 +267,7 @@ pub enum PropertyChange {
     Chapter(Option<usize>),
     LoopFile(bool),
     AbLoop(Option<(Duration, Duration)>),
+    AudioDelayNs(i64),
 }
 
 impl PropertyChange {
@@ -292,6 +298,7 @@ impl PropertyChange {
             PropertyChange::Chapter(_) => Property::Chapter,
             PropertyChange::LoopFile(_) => Property::LoopFile,
             PropertyChange::AbLoop(_) => Property::AbLoop,
+            PropertyChange::AudioDelayNs(_) => Property::AudioDelayNs,
         }
     }
 }
@@ -504,6 +511,7 @@ pub(crate) struct Shared {
     frames: FrameSlot,
     paused: AtomicBool,
     speed: Speed,
+    audio_delay_ns: Arc<AtomicI64>,
     eof_reached: AtomicBool,
     framerate_q16: Mutex<Option<u32>>,
     demux_size: Mutex<Option<VideoSize>>,
@@ -891,7 +899,7 @@ pub struct PlayerCore {
     playback: Mutex<Option<Playback>>,
     // mpv keeps its vf chain across loads
     picture_filters: tokio::sync::watch::Sender<Vec<PictureFilter>>,
-    audio_controls: tokio::sync::watch::Sender<AudioControls>,
+    controls: tokio::sync::watch::Sender<Controls>,
     sound_output: Mutex<AudioRoute>,
     #[cfg(feature = "ffmpeg")]
     lowres: Mutex<Lowres>,
@@ -1030,7 +1038,7 @@ impl Player {
             shared: Arc::default(),
             playback: Mutex::new(None),
             picture_filters: tokio::sync::watch::Sender::new(Vec::new()),
-            audio_controls: tokio::sync::watch::Sender::new(AudioControls::default()),
+            controls: tokio::sync::watch::Sender::new(Controls::default()),
             sound_output: Mutex::new(AudioRoute::BuiltIn(SoundOutput::default())),
             #[cfg(feature = "ffmpeg")]
             lowres: Mutex::new(Lowres::default()),
@@ -1129,9 +1137,17 @@ impl PlayerCore {
         if video_sinks.is_empty() && !has_host_audio && opened.needs_player_sink {
             return Err(LoadError::NoVideoSink);
         }
-        let mut audio_controls = self.audio_controls.subscribe();
-        let installed_controls = *audio_controls.borrow_and_update();
-        let has_sound = insert_audio_controls(&mut graph, installed_controls, &reports);
+        let mut controls = self.controls.subscribe();
+        let installed_controls = *controls.borrow_and_update();
+        let controlled_nodes = ControlledNodes {
+            sound: insert_audio_controls(
+                &mut graph,
+                installed_controls,
+                self.shared.audio_delay_ns.clone(),
+                &reports,
+            ),
+            subtitles: delay_embedded_subtitles(&mut graph, installed_controls),
+        };
         let stream_ends = insert_end_probes(&mut graph);
         let (decoded_video, decoded) = tokio::sync::watch::channel(None);
         if let Some(&first_sink) = video_sinks.first() {
@@ -1175,7 +1191,8 @@ impl PlayerCore {
             picture_filters: self.picture_filters.subscribe(),
             decoded,
             source_size: lowres.then(|| reports.source_size()),
-            audio_controls: has_sound.then_some(audio_controls),
+            controls: (controlled_nodes.sound || controlled_nodes.subtitles).then_some(controls),
+            controlled_nodes,
             installed_controls,
             has_video_sink: !video_sinks.is_empty(),
         };
@@ -1422,6 +1439,29 @@ impl Player {
         self.shared.request_seek(&playback.seeks, target, shown)
     }
 
+    fn restart_position(&self) -> Result<Option<Duration>, SeekError> {
+        let playback = self.playback.lock().expect("playback lock");
+        let Some(playback) = playback.as_ref() else {
+            return Ok(None);
+        };
+        if playback.seek.is_none() {
+            return Err(SeekError::NotSeekable);
+        }
+        let position = self.shared.time_pos(Some(&playback.progress));
+        Ok(Some(position.unwrap_or(playback.start)))
+    }
+
+    pub fn set_audio_delay_ns(&self, delay_ns: i64) -> Result<(), SeekError> {
+        if delay_ns == self.shared.audio_delay_ns.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let position = self.restart_position()?;
+        self.shared.audio_delay_ns.store(delay_ns, Ordering::SeqCst);
+        self.settings_changed();
+        self.shared.report(PropertyChange::AudioDelayNs(delay_ns));
+        position.map_or(Ok(()), |position| self.seek(position))
+    }
+
     /// Play faster or slower at the same pitch, 1.0 being normal. The change is a
     /// seek to the current position, and it stays set for later loads.
     pub fn set_speed(&self, speed: f64) -> Result<(), SpeedError> {
@@ -1431,20 +1471,7 @@ impl Player {
         if speed == self.shared.speed() {
             return Ok(());
         }
-        let position = {
-            let playback = self.playback.lock().expect("playback lock");
-            match playback.as_ref() {
-                None => None,
-                Some(playback) if playback.seek.is_none() => {
-                    return Err(SpeedError::Seek(SeekError::NotSeekable));
-                }
-                Some(playback) => Some(
-                    self.shared
-                        .time_pos(Some(&playback.progress))
-                        .unwrap_or(playback.start),
-                ),
-            }
-        };
+        let position = self.restart_position().map_err(SpeedError::Seek)?;
         self.shared.set_speed(speed);
         self.settings_changed();
         match position {
@@ -1459,7 +1486,7 @@ impl Player {
         if !(volume.is_finite() && volume >= 0.0) {
             return Err(InvalidVolume(volume));
         }
-        self.audio_controls
+        self.controls
             .send_modify(|controls| controls.volume = volume);
         self.settings_changed();
         self.shared.report(PropertyChange::Volume(volume));
@@ -1467,8 +1494,7 @@ impl Player {
     }
 
     pub fn set_mute(&self, mute: bool) {
-        self.audio_controls
-            .send_modify(|controls| controls.mute = mute);
+        self.controls.send_modify(|controls| controls.mute = mute);
         self.settings_changed();
         self.shared.report(PropertyChange::Mute(mute));
     }
@@ -1599,14 +1625,17 @@ impl Player {
             ),
             Property::TrackList => PropertyChange::TrackList(self.track_list()),
             Property::Speed => PropertyChange::Speed(self.shared.speed()),
-            Property::Volume => PropertyChange::Volume(self.audio_controls.borrow().volume),
-            Property::Mute => PropertyChange::Mute(self.audio_controls.borrow().mute),
+            Property::Volume => PropertyChange::Volume(self.controls.borrow().volume),
+            Property::Mute => PropertyChange::Mute(self.controls.borrow().mute),
             Property::Playlist => PropertyChange::Playlist(self.playlist()),
             Property::PlaylistPos => PropertyChange::PlaylistPos(self.playlist_position()),
             Property::LoopPlaylist => PropertyChange::LoopPlaylist(self.loops_playlist()),
             Property::ChapterList => PropertyChange::ChapterList(self.shared.chapters()),
             Property::LoopFile => PropertyChange::LoopFile(self.shared.loops.file()),
             Property::AbLoop => PropertyChange::AbLoop(self.shared.loops.ab()),
+            Property::AudioDelayNs => {
+                PropertyChange::AudioDelayNs(self.shared.audio_delay_ns.load(Ordering::SeqCst))
+            }
             Property::Chapter => {
                 PropertyChange::Chapter(self.shared.chapter_at(self.shared.time_pos(progress)))
             }
@@ -1676,6 +1705,18 @@ impl Player {
         self.shared.frames.request_redraw();
     }
 
+    pub fn set_subtitle_delay_ns(&self, slot: SubtitleSlot, delay_ns: i64) {
+        let mut subtitles = self.shared.subtitles.lock().expect("subtitles lock");
+        subtitles.set_delay_ns(slot, delay_ns);
+        drop(subtitles);
+        if slot == SubtitleSlot::Subtitle {
+            self.controls
+                .send_modify(|controls| controls.subtitle_delay_ns = delay_ns);
+            self.settings_changed();
+        }
+        self.shared.frames.request_redraw();
+    }
+
     pub fn set_video_filters(&self, filters: &[&str]) -> Result<(), VideoFilterError> {
         self.picture_filters.send_replace(parse_filters(filters)?);
         Ok(())
@@ -1712,7 +1753,7 @@ impl Player {
 
     pub fn set_level_meter(&self, window: Option<Duration>) {
         let mut levels = self.shared.audio_levels.lock().expect("audio levels lock");
-        self.audio_controls
+        self.controls
             .send_modify(|controls| controls.level_window = window);
         self.settings_changed();
         if window.is_none() {
@@ -1918,9 +1959,10 @@ struct PlaybackRun {
     picture_filters: tokio::sync::watch::Receiver<Vec<PictureFilter>>,
     decoded: tokio::sync::watch::Receiver<Option<DecodedVideo>>,
     source_size: Option<tokio::sync::watch::Receiver<Option<VideoSize>>>,
-    // None when the graph has no audio sink
-    audio_controls: Option<tokio::sync::watch::Receiver<AudioControls>>,
-    installed_controls: AudioControls,
+    // None when the graph has no audio sink and draws no subtitles
+    controls: Option<tokio::sync::watch::Receiver<Controls>>,
+    controlled_nodes: ControlledNodes,
+    installed_controls: Controls,
     has_video_sink: bool,
 }
 
@@ -2013,7 +2055,8 @@ impl PlaybackRun {
             mut picture_filters,
             mut decoded,
             mut source_size,
-            mut audio_controls,
+            mut controls,
+            controlled_nodes,
             mut installed_controls,
             has_video_sink,
         } = self;
@@ -2043,18 +2086,18 @@ impl PlaybackRun {
             picture_filters.mark_changed();
             let mut filters_changed = false;
             let mut paused_filter_position = None;
-            let mut pending_controls: Option<Pin<Box<dyn Future<Output = AudioControls> + '_>>> = None;
+            let mut pending_controls: Option<Pin<Box<dyn Future<Output = Controls> + '_>>> = None;
             let mut controls_changed = false;
             let mut declared_chapters: Vec<g2g_core::Chapter> = Vec::new();
             let mut span_start = start;
             loop {
                 if controls_changed && pending_controls.is_none() {
                     controls_changed = false;
-                    let wanted = *audio_controls
+                    let wanted = *controls
                         .as_mut()
-                        .expect("set only with an audio sink")
+                        .expect("set only with controlled nodes")
                         .borrow_and_update();
-                    pending_controls = Some(Box::pin(apply_audio_controls(&mutator, installed_controls, wanted)));
+                    pending_controls = Some(Box::pin(apply_controls(&mutator, controlled_nodes, installed_controls, wanted)));
                 }
                 let is_playing_entry = reports.active().is_some();
                 // an entry opened ahead stays prerolled until its turn
@@ -2132,7 +2175,7 @@ impl PlaybackRun {
                 }
                 tokio::select! {
                     outcome = &mut run => break outcome,
-                    Ok(()) = async { audio_controls.as_mut().expect("guarded by is_some").changed().await }, if audio_controls.is_some() => {
+                    Ok(()) = async { controls.as_mut().expect("guarded by is_some").changed().await }, if controls.is_some() => {
                         controls_changed = true;
                     }
                     applied = async { pending_controls.as_mut().expect("guarded by is_some").await }, if pending_controls.is_some() => {
@@ -2146,7 +2189,7 @@ impl PlaybackRun {
                         BusMessage::Level { element, peak_db, rms_db, .. } if is_playing_entry => {
                             let mut levels = shared.audio_levels.lock().expect("audio levels lock");
                             // readings posted before the meter was switched off still arrive after it
-                            let metering = audio_controls
+                            let metering = controls
                                 .as_ref()
                                 .is_some_and(|controls| controls.borrow().level_window.is_some());
                             if element == LEVEL_METER && metering {

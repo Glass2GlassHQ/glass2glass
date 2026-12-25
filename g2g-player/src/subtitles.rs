@@ -48,6 +48,7 @@ enum Track {
 pub(crate) struct Subtitles {
     tracks: [Option<Track>; 2],
     hidden: [bool; 2],
+    delays_ns: [i64; 2],
     // changes with every file or visibility change, so render contexts draw the cues again
     generation: u64,
 }
@@ -113,6 +114,15 @@ impl Subtitles {
         self.generation += 1;
     }
 
+    pub(crate) fn set_delay_ns(&mut self, slot: SubtitleSlot, delay_ns: i64) {
+        self.delays_ns[slot.index()] = delay_ns;
+        self.generation += 1;
+    }
+
+    fn slot_time(&self, slot: SubtitleSlot, pts_ns: u64) -> Option<u64> {
+        pts_ns.checked_add_signed(self.delays_ns[slot.index()].saturating_neg())
+    }
+
     fn shown_track(&mut self, slot: SubtitleSlot) -> Option<&mut Track> {
         if self.hidden[slot.index()] {
             return None;
@@ -121,10 +131,13 @@ impl Subtitles {
     }
 
     pub(crate) fn showing_at(&mut self, pts_ns: u64) -> ShowingCues {
-        let cues = SLOTS.map(|slot| match self.shown_track(slot) {
-            Some(Track::Cues(track)) => SlotCues::Cues(track.showing_at(pts_ns)),
-            Some(Track::Ass(track)) => SlotCues::Ass(track.poses_at(pts_ns)),
-            None => SlotCues::Cues(Vec::new()),
+        let cues = SLOTS.map(|slot| {
+            let time_ns = self.slot_time(slot, pts_ns);
+            match self.shown_track(slot).zip(time_ns) {
+                Some((Track::Cues(track), ns)) => SlotCues::Cues(track.showing_at(ns)),
+                Some((Track::Ass(track), ns)) => SlotCues::Ass(track.poses_at(ns)),
+                None => SlotCues::Cues(Vec::new()),
+            }
         });
         ShowingCues {
             generation: self.generation,
@@ -134,11 +147,12 @@ impl Subtitles {
 
     pub(crate) fn render(&mut self, rgba: &mut [u8], target: AssTarget, pts_ns: u64) {
         for slot in SLOTS {
-            match self.shown_track(slot) {
-                Some(Track::Cues(track)) => {
-                    track.render_onto(rgba, (target.width, target.height), pts_ns);
+            let time_ns = self.slot_time(slot, pts_ns);
+            match self.shown_track(slot).zip(time_ns) {
+                Some((Track::Cues(track), ns)) => {
+                    track.render_onto(rgba, (target.width, target.height), ns);
                 }
-                Some(Track::Ass(track)) => track.render_onto(rgba, target, pts_ns),
+                Some((Track::Ass(track), ns)) => track.render_onto(rgba, target, ns),
                 None => {}
             }
         }

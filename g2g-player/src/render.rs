@@ -9,8 +9,9 @@ use g2g_core::meta::HdrStaticMeta;
 use g2g_core::{Caps, Frame, G2gError};
 use g2g_plugins::assrender::AssTarget;
 use g2g_plugins::glnv12::{GlTarget, GlVideoRenderer};
+use g2g_plugins::pngenc::png_of_rgba;
 use g2g_plugins::software_render::{SoftwareTarget, SoftwareVideoRenderer};
-use g2g_plugins::{FilledRectangle, OverlayImage, ViewportRectangle};
+use g2g_plugins::{display_size, FilledRectangle, OverlayImage, ViewportRectangle};
 
 use crate::picture_filters::video_size_of;
 use crate::subtitles::ShowingCues;
@@ -24,6 +25,21 @@ struct FrameFeed {
     configured_caps: Option<Caps>,
     subtitle_image: Option<SubtitleImage>,
     subtitle_images_drawn: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screenshot {
+    pub width: u32,
+    pub height: u32,
+    // tightly packed, top row first
+    pub rgba: Vec<u8>,
+}
+
+impl Screenshot {
+    pub fn to_png(&self) -> Vec<u8> {
+        png_of_rgba(&self.rgba, (self.width, self.height))
+            .expect("the pixels fill the picture, and memory takes every write")
+    }
 }
 
 #[derive(Debug)]
@@ -43,7 +59,7 @@ impl FrameFeed {
         }
     }
 
-    fn latest(&mut self) -> Option<(&DueFrame, Option<&Caps>)> {
+    fn advance(&mut self) -> Option<&DueFrame> {
         let pending = self.shared.frames.take_for_render();
         if self
             .shared
@@ -56,12 +72,66 @@ impl FrameFeed {
         if let Some(frame) = pending {
             self.current = Some(frame);
         }
+        self.current.as_ref()
+    }
+
+    fn latest(&mut self) -> Option<(&DueFrame, Option<&Caps>)> {
+        self.advance()?;
         let current = self.current.as_ref()?;
         if self.configured_caps.as_ref() == Some(&current.caps) {
             return Some((current, None));
         }
         self.configured_caps = Some(current.caps.clone());
         Some((current, Some(&current.caps)))
+    }
+
+    fn screenshot(
+        &mut self,
+        draw: impl FnOnce(&mut Self, &Caps, (u32, u32)) -> Result<Vec<u8>, G2gError>,
+    ) -> Result<Option<Screenshot>, G2gError> {
+        let Some(frame) = self.advance() else {
+            return Ok(None);
+        };
+        let caps = frame.caps.clone();
+        let stored = video_size_of(&caps).expect("playervideosink caps have a fixed size");
+        let Caps::RawVideo { pixel_aspect, .. } = &caps else {
+            return Err(G2gError::CapsMismatch);
+        };
+        let (width, height) = display_size(stored.width, stored.height, *pixel_aspect);
+        let rgba = draw(self, &caps, (width, height));
+        // the host has not drawn the frame this took
+        self.shared.frames.request_redraw();
+        Ok(Some(Screenshot {
+            width,
+            height,
+            rgba: rgba?,
+        }))
+    }
+
+    fn draw_in_software(
+        &mut self,
+        renderer: &mut SoftwareVideoRenderer,
+        target: &mut SoftwareTarget<'_>,
+    ) -> Result<ViewportRectangle, G2gError> {
+        let frame = &self.current.as_ref().ok_or(G2gError::NotConfigured)?.frame;
+        renderer.set_stream_peak_nits(stream_peak_nits(frame));
+        let picture = renderer.draw(&frame.domain, target)?;
+        SoftwareVideoRenderer::draw_rectangles(&self.overlay_in_target(picture), target);
+        if let Some(subtitles) = self.subtitles_in_target(picture) {
+            SoftwareVideoRenderer::draw_image(subtitles, target);
+        }
+        Ok(picture)
+    }
+
+    fn software_screenshot(&mut self) -> Result<Option<Screenshot>, G2gError> {
+        self.screenshot(|feed, caps, (width, height)| {
+            let mut rgba = vec![0; width as usize * height as usize * 4];
+            let mut renderer = SoftwareVideoRenderer::new();
+            renderer.configure(caps)?;
+            let mut target = SoftwareTarget::new(&mut rgba, width, height);
+            feed.draw_in_software(&mut renderer, &mut target)?;
+            Ok(rgba)
+        })
     }
 
     fn overlay_in_target(&self, picture: ViewportRectangle) -> Vec<FilledRectangle> {
@@ -199,6 +269,10 @@ impl GlRenderContext {
         Ok(())
     }
 
+    pub fn screenshot(&mut self) -> Result<Option<Screenshot>, G2gError> {
+        self.feed.software_screenshot()
+    }
+
     /// # Safety
     /// The GL context `get_proc_address` resolves entry points for must be current.
     pub unsafe fn destroy(self) {
@@ -222,23 +296,23 @@ impl SoftwareRenderContext {
     }
 
     pub fn render(&mut self, mut target: SoftwareTarget<'_>) -> Result<(), G2gError> {
-        let Some((frame, new_caps)) = self.feed.latest() else {
+        let Some((_, new_caps)) = self.feed.latest() else {
             SoftwareVideoRenderer::clear(&mut target);
             return Ok(());
         };
         if let Some(caps) = new_caps {
             self.renderer.configure(caps)?;
         }
-        self.renderer
-            .set_stream_peak_nits(stream_peak_nits(&frame.frame));
-        let picture = self.renderer.draw(&frame.frame.domain, &mut target)?;
-        SoftwareVideoRenderer::draw_rectangles(&self.feed.overlay_in_target(picture), &mut target);
-        if let Some(subtitles) = self.feed.subtitles_in_target(picture) {
-            SoftwareVideoRenderer::draw_image(subtitles, &mut target);
-        }
+        let picture = self
+            .feed
+            .draw_in_software(&mut self.renderer, &mut target)?;
         self.feed
             .report_drawn(picture, (target.width(), target.height()));
         Ok(())
+    }
+
+    pub fn screenshot(&mut self) -> Result<Option<Screenshot>, G2gError> {
+        self.feed.software_screenshot()
     }
 }
 
@@ -248,10 +322,11 @@ pub use wgpu_target::WgpuRenderContext;
 #[cfg(feature = "wgpu")]
 mod wgpu_target {
     use g2g_core::G2gError;
-    use g2g_plugins::gpu::GpuContext;
+    use g2g_plugins::gpu::{read_texture_plane, whole_texture, GpuContext};
     use g2g_plugins::wgpusink::VideoRenderer;
+    use g2g_plugins::ViewportRectangle;
 
-    use super::{stream_peak_nits, FrameFeed};
+    use super::{stream_peak_nits, FrameFeed, Screenshot};
     use crate::Player;
 
     fn dither_bits(format: wgpu::TextureFormat) -> Option<u32> {
@@ -270,6 +345,30 @@ mod wgpu_target {
         renderer: Option<VideoRenderer>,
     }
 
+    fn sdr_renderer(context: &GpuContext, format: wgpu::TextureFormat) -> VideoRenderer {
+        let mut renderer = VideoRenderer::new(context.clone(), format, dither_bits(format));
+        // wgpu texture formats have no colour space, so every target is drawn as SDR
+        renderer.set_tone_map_to_sdr(true);
+        renderer
+    }
+
+    fn draw_frame(
+        feed: &mut FrameFeed,
+        renderer: &mut VideoRenderer,
+        target: &wgpu::Texture,
+    ) -> Result<ViewportRectangle, G2gError> {
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let target_size = (target.width(), target.height());
+        let frame = &feed.current.as_ref().ok_or(G2gError::NotConfigured)?.frame;
+        renderer.set_stream_peak_nits(stream_peak_nits(frame));
+        let picture = renderer.draw(&frame.domain, &view, target_size)?;
+        renderer.draw_rectangles(&feed.overlay_in_target(picture), &view, target_size);
+        if let Some(subtitles) = feed.subtitles_in_target(picture) {
+            renderer.draw_image(subtitles, &view)?;
+        }
+        Ok(picture)
+    }
+
     impl WgpuRenderContext {
         pub fn new(player: &Player, context: GpuContext) -> Self {
             Self {
@@ -286,31 +385,53 @@ mod wgpu_target {
                 .as_ref()
                 .is_none_or(|renderer| renderer.target_format() != format)
             {
-                let mut renderer =
-                    VideoRenderer::new(self.context.clone(), format, dither_bits(format));
-                // wgpu texture formats have no colour space, so every target is drawn as SDR
-                renderer.set_tone_map_to_sdr(true);
-                self.renderer = Some(renderer);
+                self.renderer = Some(sdr_renderer(&self.context, format));
                 self.feed.configured_caps = None;
             }
             let renderer = self.renderer.as_mut().expect("built above");
-            let view = target.create_view(&wgpu::TextureViewDescriptor::default());
-            let Some((frame, new_caps)) = self.feed.latest() else {
-                renderer.clear(&view);
+            let Some((_, new_caps)) = self.feed.latest() else {
+                renderer.clear(&target.create_view(&wgpu::TextureViewDescriptor::default()));
                 return Ok(());
             };
             if let Some(caps) = new_caps {
                 renderer.configure(caps)?;
             }
-            renderer.set_stream_peak_nits(stream_peak_nits(&frame.frame));
-            let target_size = (target.width(), target.height());
-            let picture = renderer.draw(&frame.frame.domain, &view, target_size)?;
-            renderer.draw_rectangles(&self.feed.overlay_in_target(picture), &view, target_size);
-            if let Some(subtitles) = self.feed.subtitles_in_target(picture) {
-                renderer.draw_image(subtitles, &view)?;
-            }
-            self.feed.report_drawn(picture, target_size);
+            let picture = draw_frame(&mut self.feed, renderer, target)?;
+            self.feed
+                .report_drawn(picture, (target.width(), target.height()));
             Ok(())
+        }
+
+        pub fn screenshot(&mut self) -> Result<Option<Screenshot>, G2gError> {
+            const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+            let context = self.context.clone();
+            self.feed.screenshot(|feed, caps, (width, height)| {
+                let texture = context.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("g2g-player screenshot"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: FORMAT,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let mut renderer = sdr_renderer(&context, FORMAT);
+                renderer.configure(caps)?;
+                draw_frame(feed, &mut renderer, &texture)?;
+                read_texture_plane(
+                    &context.device,
+                    &context.queue,
+                    &texture,
+                    wgpu::TextureAspect::All,
+                    whole_texture(width, height),
+                    4,
+                )
+            })
         }
     }
 
